@@ -12,6 +12,10 @@ from sqlalchemy import BigInteger, Column, DateTime, MetaData, Table, Text, Uuid
 
 
 MEMBERSHIP_PERMISSION = 'platform.organization.memberships.manage'
+SUBSCRIPTION_READ_PERMISSION = 'platform.organization.subscriptions.read'
+SUPPORTED_PERMISSIONS = frozenset((
+    MEMBERSHIP_PERMISSION, SUBSCRIPTION_READ_PERMISSION,
+))
 organization_permission_grants = Table('platform_organization_permission_grants', MetaData(),
     Column('id', Uuid, primary_key=True),
     Column('tenant_id', Uuid, nullable=False),
@@ -43,7 +47,8 @@ def validate_permission_grant(row):
     if (not isinstance(row, PlatformOrganizationPermissionGrant)
             or any(not isinstance(value, UUID) for value in (
                 row.id, row.tenant_id, row.user_id, row.granted_by_user_id))
-            or row.permission_code != MEMBERSHIP_PERMISSION
+            or type(row.permission_code) is not str
+            or row.permission_code not in SUPPORTED_PERMISSIONS
             or type(row.row_version) is not int or row.row_version < 1
             or not isinstance(row.granted_at, datetime) or row.granted_at.tzinfo is None
             or row.granted_at.utcoffset() is None
@@ -90,7 +95,24 @@ class PlatformOrganizationPermissionRepository:
                 t.c.permission_code == MEMBERSHIP_PERMISSION).order_by(t.c.id).with_for_update())
         return tuple(self._row(values) for values in result.mappings().all())
 
-    async def create_grant(self, *, tenant_id, user_id, granted_by_user_id, as_of):
+    async def list_for_user_permission(self, *, tenant_id, user_id, permission_code):
+        """Exact current-tenant/user/code projection; caller owns the transaction."""
+        self._context(tenant_id, user_id)
+        if type(permission_code) is not str or permission_code not in SUPPORTED_PERMISSIONS:
+            raise ValueError('Unsupported Platform organization permission.')
+        t = organization_permission_grants
+        with self.session.no_autoflush:
+            result = await self.session.execute(select(t).where(
+                t.c.tenant_id == tenant_id,
+                t.c.user_id == user_id,
+                t.c.permission_code == permission_code,
+            ).order_by(t.c.id))
+        return tuple(self._row(values) for values in result.mappings().all())
+
+    async def create_grant(
+        self, *, tenant_id, user_id, granted_by_user_id, as_of,
+        permission_code=MEMBERSHIP_PERMISSION,
+    ):
         """Storage only. No authority is derived from this method or caller JWT.
 
         The trusted Platform caller must authorize explicit issuance, take the
@@ -99,11 +121,13 @@ class PlatformOrganizationPermissionRepository:
         A unique active-row conflict is deliberately not swallowed or committed.
         """
         self._context(tenant_id, user_id, granted_by_user_id)
+        if type(permission_code) is not str or permission_code not in SUPPORTED_PERMISSIONS:
+            raise ValueError('Unsupported Platform organization permission.')
         instant = self._instant(as_of)
         t = organization_permission_grants
         with self.session.no_autoflush:
             result = await self.session.execute(insert(t).values(id=uuid4(), tenant_id=tenant_id,
-                user_id=user_id, permission_code=MEMBERSHIP_PERMISSION, status='active', row_version=1,
+                user_id=user_id, permission_code=permission_code, status='active', row_version=1,
                 granted_by_user_id=granted_by_user_id, granted_at=instant).returning(*t.c))
         return self._row(result.mappings().one())
 
@@ -115,7 +139,8 @@ class PlatformOrganizationPermissionRepository:
         with self.session.no_autoflush:
             result = await self.session.execute(update(t).where(
                 t.c.tenant_id == tenant_id, t.c.user_id == user_id,
-                t.c.permission_code == MEMBERSHIP_PERMISSION, t.c.status == 'active',
+                t.c.permission_code.in_(tuple(sorted(SUPPORTED_PERMISSIONS))),
+                t.c.status == 'active',
                 t.c.revoked_at.is_(None), t.c.revoked_by_user_id.is_(None))
                 .values(status='revoked', row_version=t.c.row_version + 1,
                     revoked_by_user_id=revoked_by_user_id, revoked_at=instant).returning(*t.c))

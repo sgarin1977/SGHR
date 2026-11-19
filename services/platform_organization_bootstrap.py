@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from uuid import UUID, uuid4
 
 from database.repositories.platform_organization_bootstrap import (
-    OPERATION, PlatformOrganizationBootstrapRepository,
+    OPERATION, BootstrapConstructionFreePool, PlatformOrganizationBootstrapRepository,
 )
 from services.api_idempotency import (
     ApiIdempotencyKeyReusedError, ApiIdempotencyReservation,
@@ -59,6 +59,7 @@ class PlatformOrganizationBootstrap:
             (repository, (
                 "require_runtime", "lock_creator", "find_receipt",
                 "require_language", "create_tenant", "ensure_creator_membership",
+                "ensure_initial_construction_free_pool",
             )),
             (grants, ("create_grant",)),
             (events, ("create_event",)),
@@ -267,6 +268,24 @@ class PlatformOrganizationBootstrap:
                 or grant.granted_by_user_id != user_id
             ):
                 raise OrganizationBootstrapError("First OWNER context is invalid.")
+            free_pool = await self.repository.ensure_initial_construction_free_pool(
+                tenant_id=tenant_id, user_id=user_id, as_of=self._now(),
+            )
+            self._transaction(transaction)
+            if (
+                not isinstance(free_pool, BootstrapConstructionFreePool)
+                or not isinstance(free_pool.id, UUID)
+                or not isinstance(free_pool.module_id, UUID)
+                or free_pool.tenant_id != tenant_id
+                or free_pool.created_by_user_id != user_id
+                or free_pool.created is not True
+                or free_pool.status != "FREE"
+                or type(free_pool.quota_override) is not int
+                or free_pool.quota_override != 10
+                or type(free_pool.row_version) is not int
+                or free_pool.row_version != 1
+            ):
+                raise OrganizationBootstrapError("Initial free-pool context is invalid.")
             response = self._receipt({
                 "id": str(tenant_id), "name": name.strip(),
                 "slug": "org-" + tenant_id.hex,
@@ -288,6 +307,8 @@ class PlatformOrganizationBootstrap:
                     "membership_id": response["membership_id"],
                     "owner_grant_id": str(grant.id),
                     "construction_role": "OWNER",
+                    "initial_free_pool_id": str(free_pool.id),
+                    "initial_free_quota": free_pool.quota_override,
                     "scope_type": "tenant", "scope_id": str(tenant_id),
                 },
             )

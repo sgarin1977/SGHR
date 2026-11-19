@@ -17,7 +17,7 @@ from database.models import (
 from database.repositories.api_idempotency import ApiIdempotencyRepository
 from database.repositories.construction import ConstructionAccessRepository
 from database.repositories.platform_organization_bootstrap import (
-    OPERATION, PlatformOrganizationBootstrapRepository,
+    OPERATION, BootstrapConstructionFreePool, PlatformOrganizationBootstrapRepository,
 )
 from services.api_idempotency import (
     ApiIdempotencyKeyReusedError, ApiIdempotencyResponseCodec,
@@ -74,6 +74,17 @@ class LocalRepository(PlatformOrganizationBootstrapRepository):
         assert self.session.in_transaction()
         assert self.session.get_nested_transaction() is None
 
+    async def ensure_initial_construction_free_pool(self, *, tenant_id, user_id, as_of):
+        # Explicit local collaborator for the original bootstrap fixture.
+        # Canonical ORM allocation is covered by the dedicated integration tests.
+        identifier = uuid4()
+        await self.session.execute(text(
+            "INSERT INTO probe_free_pool(id, tenant_id) VALUES (:id, :tenant)"
+        ), {"id": identifier.hex, "tenant": tenant_id.hex})
+        return BootstrapConstructionFreePool(
+            identifier, tenant_id, UUID(int=1), user_id, 10, "FREE", 1, True,
+        )
+
 
 @pytest.fixture
 def case():
@@ -90,7 +101,8 @@ def case():
             id CHAR(32) PRIMARY KEY, name TEXT NOT NULL, slug TEXT UNIQUE NOT NULL,
             default_language VARCHAR(10) NOT NULL, default_currency VARCHAR(3) NOT NULL,
             status TEXT NOT NULL, metadata JSON NOT NULL,
-            created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL
+            created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL,
+            row_version BIGINT NOT NULL DEFAULT 1
         )""",
         """CREATE TABLE user_roles (
             id CHAR(32) PRIMARY KEY, user_id CHAR(32) NOT NULL,
@@ -117,6 +129,7 @@ def case():
         )""",
         "CREATE TABLE probe_audit (payload TEXT NOT NULL)",
         "CREATE TABLE probe_product (tenant_id CHAR(32) PRIMARY KEY)",
+        "CREATE TABLE probe_free_pool (id CHAR(32) PRIMARY KEY, tenant_id CHAR(32) UNIQUE NOT NULL)",
     ]
     for statement in ddl:
         sync.execute(text(statement))

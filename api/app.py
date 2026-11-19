@@ -9,7 +9,32 @@ from starlette.exceptions import (
 )
 
 from api.errors import ApiHttpError
+from services.platform_module_usage import (
+    UsageAuthorizationDenied,
+    UsageModuleDisabled,
+    UsageNonFreeQuotaExhausted,
+    UsageNonFreeUnavailable,
+    UsagePoolUnavailable,
+    UsageQuotaExhausted,
+    UsageSubscriptionExpired,
+)
 from api.routes.platform_organization_membership import router as platform_organization_membership_router
+from api.routes.platform_subscription_plans import (
+    router as platform_subscription_plans_router,
+    install_subscription_plan_openapi_precision,
+)
+from api.routes.platform_module_entitlements import (
+    router as platform_module_entitlements_router,
+    install_module_entitlement_openapi_precision,
+)
+# CON_B007_MANUAL_ACCESS_HTTP_V1
+from api.routes.platform_manual_module_access import router as platform_manual_module_access_router
+# CON_B014_PAID_ACTIVATION_HTTP_V1
+from api.routes.platform_paid_module_activation import router as platform_paid_module_activation_router
+# CON_B017_LIFECYCLE_HTTP_V1
+from api.routes.platform_entitlement_lifecycle import router as platform_entitlement_lifecycle_router
+# CON_B018_ENTITLEMENT_HISTORY_HTTP_V1
+from api.routes.platform_entitlement_history import router as platform_entitlement_history_router
 from api.middleware import (
     PartnerApiRequestLoggingMiddleware,
 )
@@ -227,6 +252,47 @@ def create_app() -> FastAPI:
             request_id
         )
         return response
+
+    # CON_B006_FREE_QUOTA_EXHAUSTION_V1
+    @application.exception_handler(UsageAuthorizationDenied)
+    async def handle_usage_denial(
+        request: Request,
+        exception: UsageAuthorizationDenied,
+    ):
+        status_code = 403
+        if isinstance(exception, UsageQuotaExhausted):
+            code = "FREE_QUOTA_EXHAUSTED"
+            message = "The initial free estimate quota is exhausted."
+        elif isinstance(exception, UsageNonFreeQuotaExhausted):
+            code = "SUBSCRIPTION_QUOTA_EXHAUSTED"
+            message = "The subscription estimate quota is exhausted."
+        elif isinstance(exception, UsageSubscriptionExpired):
+            code = "SUBSCRIPTION_EXPIRED"
+            message = "The subscription has expired."
+        elif isinstance(exception, UsageNonFreeUnavailable):
+            code = "SUBSCRIPTION_REQUIRED"
+            message = "An active subscription is required."
+        elif isinstance(exception, UsageModuleDisabled):
+            code = "MODULE_DISABLED"
+            message = "Construction module is unavailable."
+        elif isinstance(exception, UsagePoolUnavailable):
+            status_code = 500
+            code = "internal_error"
+            message = "Internal server error."
+        else:
+            code = "forbidden"
+            message = "Construction access is not permitted."
+
+        return api_error_response(
+            request=request,
+            status_code=status_code,
+            code=code,
+            message=message,
+            headers={
+                "Cache-Control": "private, no-store",
+                "Pragma": "no-cache",
+            },
+        )
 
     @application.exception_handler(
         ApiHttpError
@@ -547,6 +613,14 @@ def create_app() -> FastAPI:
     application.include_router(platform_telegram_account_state_router, prefix=API_PREFIX, tags=['Platform Telegram'])
     application.include_router(construction_client_own_link_state_router, prefix=API_PREFIX, tags=['Construction'])
     application.include_router(platform_organization_membership_router, prefix=API_PREFIX, tags=["Platform organizations"])
+    application.include_router(platform_subscription_plans_router, prefix=API_PREFIX, tags=["Platform subscriptions"])
+    install_subscription_plan_openapi_precision(application)
+    application.include_router(platform_entitlement_history_router, prefix=API_PREFIX, tags=["Platform subscriptions"])
+    application.include_router(platform_module_entitlements_router, prefix=API_PREFIX, tags=["Platform subscriptions"])
+    application.include_router(platform_manual_module_access_router, prefix=API_PREFIX, tags=["Platform subscriptions"])
+    application.include_router(platform_paid_module_activation_router, prefix=API_PREFIX, tags=["Platform subscriptions"])
+    application.include_router(platform_entitlement_lifecycle_router, prefix=API_PREFIX, tags=["Platform subscriptions"])
+    install_module_entitlement_openapi_precision(application)
     application.include_router(platform_identity_router, prefix=API_PREFIX, tags=['Platform identity'])
     application.include_router(platform_organization_session_router, prefix=API_PREFIX, tags=['Platform organizations'])
     application.include_router(platform_bot_entry_router, prefix=API_PREFIX)

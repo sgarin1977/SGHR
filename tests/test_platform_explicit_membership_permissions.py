@@ -239,3 +239,147 @@ async def test_removal_clears_permission_only_debris_then_is_noop_and_does_not_r
     assert not repeat.changed and repeat.audit_id is None
     c.user.tenant_id=c.a;c.session.flush()
     assert permission_snapshot(c)[0].status=='revoked'
+
+
+# CON_B001_PERMISSION_SEPARATION_AND_ATOMIC_REMOVAL_V1
+from database.repositories.platform_organization_permissions import (
+    SUBSCRIPTION_READ_PERMISSION as SUBSCRIPTION_READ,
+)
+
+
+def test_subscription_read_never_authorizes_membership_removal(case):
+    c = case
+    read = record(c, permission_code=SUBSCRIPTION_READ)
+    context = access(c.actor, "ADMIN")
+    assert explicit(
+        actor=c.actor, construction_access_context=context,
+        permission_grants=(read,),
+    ) == frozenset()
+    manage = record(c)
+    assert explicit(
+        actor=c.actor, construction_access_context=context,
+        permission_grants=(read, manage),
+    ) == frozenset({MANAGE})
+
+
+@pytest.mark.asyncio
+async def test_two_permission_codes_keep_exact_reads_and_atomic_revocation(permission_store):
+    c = permission_store
+    manage = await create(c)
+
+    async def read_grant(tenant, user):
+        return await c.permission_repo.create_grant(
+            tenant_id=tenant, user_id=user, granted_by_user_id=c.actor_id,
+            as_of=c.now - timedelta(hours=1), permission_code=SUBSCRIPTION_READ,
+        )
+
+    own = await read_grant(c.a, c.user_id)
+    foreign = await read_grant(c.b, c.user_id)
+    other = await read_grant(c.a, c.other_id)
+    c.session.commit()
+    c.session.begin()
+
+    # Membership authorization evidence retains its original exact code filter.
+    assert await c.permission_repo.list_for_update(
+        tenant_id=c.a, user_ids=(c.user_id,),
+    ) == (manage,)
+    assert await c.permission_repo.list_for_user_permission(
+        tenant_id=c.a, user_id=c.user_id, permission_code=SUBSCRIPTION_READ,
+    ) == (own,)
+    assert "FOR UPDATE" not in str(c.bridge.statements[-1])
+
+    before = permission_snapshot(c)
+    revoked = await c.permission_repo.revoke_user_grants(
+        tenant_id=c.a, user_id=c.user_id,
+        revoked_by_user_id=c.actor_id, as_of=c.now,
+    )
+    assert {row.id for row in revoked} == {manage.id, own.id}
+    assert all(
+        row.status == "revoked" and row.row_version == 2
+        and row.revoked_by_user_id == c.actor_id and row.revoked_at == c.now
+        for row in revoked
+    )
+    after = permission_snapshot(c)
+    preserved = {foreign.id, other.id}
+    assert [row for row in before if row.id in preserved] == [
+        row for row in after if row.id in preserved
+    ]
+    assert await c.permission_repo.revoke_user_grants(
+        tenant_id=c.a, user_id=c.user_id,
+        revoked_by_user_id=c.actor_id, as_of=c.now,
+    ) == ()
+    c.bridge.commit.assert_not_called()
+    c.bridge.rollback.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", ["finance.invoices.manage", "", None, []])
+async def test_unknown_permission_code_is_rejected_before_sql(permission_store, code):
+    c = permission_store
+    before = len(c.bridge.statements)
+    with pytest.raises(ValueError):
+        await c.permission_repo.create_grant(
+            tenant_id=c.a, user_id=c.user_id, granted_by_user_id=c.actor_id,
+            as_of=c.now, permission_code=code,
+        )
+    with pytest.raises(ValueError):
+        await c.permission_repo.list_for_user_permission(
+            tenant_id=c.a, user_id=c.user_id, permission_code=code,
+        )
+    assert len(c.bridge.statements) == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [None, "audit", "commit"])
+async def test_removal_covers_both_permissions_in_one_business_transaction(removal_http, failure):
+    c = removal_http
+    repo, _ = await wire_native_projection(c)
+    assignments = []
+    for code in (MANAGE, SUBSCRIPTION_READ):
+        assignments.append(await repo.create_grant(
+            tenant_id=c.a, user_id=c.user_id, granted_by_user_id=c.actor_id,
+            as_of=c.now, permission_code=code,
+        ))
+    c.session.commit()
+    c.session.begin()
+    before = snapshot(c), permission_snapshot(c)
+
+    if failure == "audit":
+        original = c.operation.events.create_event
+
+        async def fail_after_real_audit(**values):
+            row = await original(**values)
+            if values["event_type"] == "platform_tenant_membership_removed":
+                raise RuntimeError("Mandatory audit failure after local SQL.")
+            return row
+
+        c.operation.events.create_event = fail_after_real_audit
+    elif failure == "commit":
+        c.bridge.commit.side_effect = RuntimeError("Commit failure before persistence.")
+
+    response = await post(c, key="two-platform-permissions")
+    if failure is not None:
+        assert response.status_code in (500, 503), response.text
+        assert (snapshot(c), permission_snapshot(c)) == before
+        assert receipt_count(c) == 0
+        return
+
+    assert response.status_code == 200, response.text
+    rows = {row.id: row for row in permission_snapshot(c)}
+    assert all(
+        rows[row.id].status == "revoked" and rows[row.id].row_version == 2
+        for row in assignments
+    )
+    audit = next(
+        row for row in events(c)
+        if row.event_type == "platform_tenant_membership_removed"
+    )
+    assert set(audit.payload["revoked_permission_grant_ids"]) == {
+        str(row.id) for row in assignments
+    }
+    assert receipt_count(c) == 1
+    committed = snapshot(c), permission_snapshot(c)
+    replay = await post(c, key="two-platform-permissions")
+    assert replay.status_code == 200, replay.text
+    assert replay.json()["data"] == response.json()["data"]
+    assert (snapshot(c), permission_snapshot(c)) == committed

@@ -1,0 +1,12 @@
+# CON_B011_ENTITLEMENT_EXPIRATION_RUNTIME_V1
+[Unit]
+Description=Run SGHR Platform Entitlement Expiration
+
+[Timer]
+OnBootSec=60s
+OnUnitInactiveSec=60s
+AccuracySec=1s
+Unit=sghr-platform-entitlement-expiration.service
+
+[Install]
+WantedBy=timers.target

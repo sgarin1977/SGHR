@@ -107,6 +107,8 @@ def resolve_platform_membership_explicit_permissions(*, actor, construction_acce
         if row.tenant_id != actor.tenant_id or row.id in identifiers:
             raise PlatformMembershipRemovalDeniedError('Explicit Platform permission scope is invalid.')
         identifiers.add(row.id)
+        if row.permission_code != PLATFORM_ORGANIZATION_MEMBERSHIP_MANAGE:
+            continue
         if row.status == 'active':
             if row.user_id in active_users:
                 raise PlatformMembershipRemovalDeniedError('Explicit Platform permission evidence is ambiguous.')

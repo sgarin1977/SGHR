@@ -6775,3 +6775,245 @@ class ConstructionContentTranslation(Base):
         onupdate=lambda: datetime.now(timezone.utc))
 
     __mapper_args__ = {"version_id_col": row_version, "eager_defaults": True}
+
+
+# CON_B001_PLATFORM_SUBSCRIPTION_PLAN_MODEL_V1
+class PlatformSubscriptionPlan(Base):
+    __tablename__ = "subscription_plans"
+    __table_args__ = (
+        PrimaryKeyConstraint("id", name="subscription_plans_pkey"),
+        UniqueConstraint(
+            "module_code", "code",
+            name="uq_subscription_plans_module_code"),
+        ForeignKeyConstraint(
+            ["created_by_user_id"], ["users.id"],
+            name="fk_subscription_plans_creator", ondelete="RESTRICT"),
+        CheckConstraint(
+            "module_code ~ '^[A-Z][A-Z0-9_]{0,63}$'",
+            name="ck_subscription_plans_module"),
+        CheckConstraint(
+            "code ~ '^[A-Z][A-Z0-9_]{0,63}$'",
+            name="ck_subscription_plans_code"),
+        CheckConstraint(
+            "length(name) BETWEEN 1 AND 255 AND length(btrim(name)) > 0",
+            name="ck_subscription_plans_name"),
+        CheckConstraint(
+            "description IS NULL OR length(description) <= 4000",
+            name="ck_subscription_plans_description"),
+        CheckConstraint(
+            "price >= 0 AND price::text NOT IN ('NaN', 'Infinity', '-Infinity')",
+            name="ck_subscription_plans_price"),
+        CheckConstraint(
+            "currency ~ '^[A-Z]{3}$'",
+            name="ck_subscription_plans_currency"),
+        CheckConstraint(
+            "billing_period IN ('month', 'quarter', 'year', 'one_time')",
+            name="ck_subscription_plans_period"),
+        CheckConstraint(
+            "(quota_mode = 'LIMITED' AND quota_limit IS NOT NULL "
+            "AND quota_limit >= 0) OR "
+            "(quota_mode = 'UNLIMITED' AND quota_limit IS NULL)",
+            name="ck_subscription_plans_quota"),
+        CheckConstraint(
+            "status IN ('active', 'inactive')",
+            name="ck_subscription_plans_status"),
+        CheckConstraint(
+            "row_version > 0", name="ck_subscription_plans_version"),
+        CheckConstraint(
+            "updated_at >= created_at",
+            name="ck_subscription_plans_timestamps"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        primary_key=True, default=uuid.uuid4,
+        server_default=text("gen_random_uuid()"))
+    module_code: Mapped[str] = mapped_column(Text, nullable=False)
+    code: Mapped[str] = mapped_column(Text, nullable=False)
+    name: Mapped[str] = mapped_column(Text, nullable=False)
+    description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    price: Mapped[Decimal] = mapped_column(Numeric(asdecimal=True), nullable=False)
+    currency: Mapped[str] = mapped_column(String(3), nullable=False)
+    billing_period: Mapped[str] = mapped_column(Text, nullable=False)
+    quota_mode: Mapped[str] = mapped_column(Text, nullable=False)
+    quota_limit: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+    status: Mapped[str] = mapped_column(Text, nullable=False)
+    row_version: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=1, server_default=text("1"))
+    created_by_user_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("now()"))
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("now()"))
+
+    __mapper_args__ = {"version_id_col": row_version, "eager_defaults": True}
+
+
+# CON_B002_PLATFORM_MODULE_ENTITLEMENT_MODEL_V1
+class PlatformModuleEntitlement(Base):
+    __tablename__ = "module_entitlements"
+    __table_args__ = (
+        PrimaryKeyConstraint("id", name="module_entitlements_pkey"),
+        UniqueConstraint(
+            "tenant_id", "module_code", "id",
+            name="uq_module_entitlements_tenant_module_id"),
+        ForeignKeyConstraint(
+            ["tenant_id"], ["tenants.id"],
+            name="fk_module_entitlements_tenant", ondelete="RESTRICT"),
+        ForeignKeyConstraint(
+            ["module_id"], ["modules.id"],
+            name="fk_module_entitlements_module", ondelete="RESTRICT"),
+        ForeignKeyConstraint(
+            ["plan_id"], ["subscription_plans.id"],
+            name="fk_module_entitlements_plan", ondelete="RESTRICT"),
+        ForeignKeyConstraint(
+            ["created_by_user_id"], ["users.id"],
+            name="fk_module_entitlements_creator", ondelete="RESTRICT"),
+        CheckConstraint(
+            "module_code ~ '^[A-Z][A-Z0-9_]{0,63}$'",
+            name="ck_module_entitlements_module_code"),
+        CheckConstraint(
+            "status IN ('FREE', 'ACTIVE', 'GRACE_PERIOD', "
+            "'EXPIRED', 'SUSPENDED', 'CANCELLED')",
+            name="ck_module_entitlements_status"),
+        CheckConstraint(
+            "source_type IN ('FREE', 'MANUAL_FREE', 'BARTER', 'PARTNER', "
+            "'PROMO', 'PAID_OFFLINE', 'PAID_AUTOMATIC', 'INTERNAL')",
+            name="ck_module_entitlements_source"),
+        CheckConstraint(
+            "valid_until IS NULL OR valid_until > valid_from",
+            name="ck_module_entitlements_period"),
+        CheckConstraint(
+            "quota_override IS NULL OR quota_override >= 0",
+            name="ck_module_entitlements_quota"),
+        CheckConstraint(
+            "module_code <> 'CONSTRUCTION' OR source_type <> 'FREE' OR "
+            "(quota_override IS NOT NULL AND quota_override = 10)",
+            name="ck_module_entitlements_construction_free_quota"),
+        CheckConstraint(
+            "post_expiry_policy IN "
+            "('REQUIRE_SUBSCRIPTION', 'FALLBACK_FREE_IF_QUOTA_REMAINS')",
+            name="ck_module_entitlements_post_expiry"),
+        CheckConstraint(
+            "reason IS NULL OR "
+            "(length(reason) BETWEEN 1 AND 4000 AND length(btrim(reason)) > 0)",
+            name="ck_module_entitlements_reason"),
+        CheckConstraint(
+            "notes IS NULL OR length(notes) <= 4000",
+            name="ck_module_entitlements_notes"),
+        CheckConstraint(
+            "row_version > 0", name="ck_module_entitlements_version"),
+        CheckConstraint(
+            "updated_at >= created_at", name="ck_module_entitlements_timestamps"),
+        Index(
+            "ix_module_entitlements_tenant_module_status",
+            "tenant_id", "module_code", "status",
+            text("valid_from DESC"), text("id DESC")),
+        Index(
+            "uq_module_entitlements_free_pool",
+            "tenant_id", "module_code", unique=True,
+            postgresql_where=text(
+                "module_code = 'CONSTRUCTION' AND source_type = 'FREE'")),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        primary_key=True, default=uuid.uuid4,
+        server_default=text("gen_random_uuid()"))
+    tenant_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    module_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    module_code: Mapped[str] = mapped_column(Text, nullable=False)
+    plan_id: Mapped[Optional[uuid.UUID]] = mapped_column(nullable=True)
+    status: Mapped[str] = mapped_column(Text, nullable=False)
+    source_type: Mapped[str] = mapped_column(Text, nullable=False)
+    valid_from: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False)
+    valid_until: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True)
+    quota_override: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+    post_expiry_policy: Mapped[str] = mapped_column(Text, nullable=False)
+    created_by_user_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    row_version: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=1, server_default=text("1"))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("now()"))
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("now()"))
+
+    __mapper_args__ = {"version_id_col": row_version, "eager_defaults": True}
+
+
+# CON_B004_PLATFORM_MODULE_USAGE_MODEL_V1
+class PlatformModuleUsage(Base):
+    __tablename__ = "module_usage"
+    __table_args__ = (
+        PrimaryKeyConstraint("id", name="module_usage_pkey"),
+        ForeignKeyConstraint(
+            ["tenant_id"], ["tenants.id"],
+            name="fk_module_usage_tenant", ondelete="RESTRICT"),
+        ForeignKeyConstraint(
+            ["tenant_id", "module_code", "entitlement_id"],
+            ["module_entitlements.tenant_id",
+             "module_entitlements.module_code", "module_entitlements.id"],
+            name="fk_module_usage_entitlement", ondelete="RESTRICT"),
+        ForeignKeyConstraint(
+            ["actor_user_id"], ["users.id"],
+            name="fk_module_usage_actor", ondelete="RESTRICT"),
+        ForeignKeyConstraint(
+            ["audit_event_id"], ["event_logs.id"],
+            name="fk_module_usage_audit", ondelete="RESTRICT"),
+        CheckConstraint(
+            "module_code ~ '^[A-Z][A-Z0-9_]{0,63}$'",
+            name="ck_module_usage_module"),
+        CheckConstraint(
+            "unit_type ~ '^[A-Z][A-Z0-9_]{0,63}$'",
+            name="ck_module_usage_unit_format"),
+        CheckConstraint(
+            "module_code <> 'CONSTRUCTION' OR "
+            "unit_type IN ('ROOT_ESTIMATE', 'CHANGE_ORDER')",
+            name="ck_module_usage_construction_unit"),
+        CheckConstraint(
+            "trigger_code ~ '^[A-Z][A-Z0-9_]{0,63}$'",
+            name="ck_module_usage_trigger_format"),
+        CheckConstraint(
+            "module_code <> 'CONSTRUCTION' OR trigger_code IN "
+            "('ESTIMATE_SUBMIT', 'OFFER_CREATE', 'OFFER_PUBLISH', 'CLIENT_EXPORT')",
+            name="ck_module_usage_construction_trigger"),
+        CheckConstraint(
+            "CASE WHEN module_code = 'CONSTRUCTION' THEN quantity >= 0 AND quantity <= 1 ELSE quantity > 0 END",
+            name="ck_module_usage_quantity"),
+        CheckConstraint(
+            "trace_id IS NULL OR "
+            "(length(trace_id) BETWEEN 1 AND 255 AND length(btrim(trace_id)) > 0)",
+            name="ck_module_usage_trace"),
+        CheckConstraint(
+            "isfinite(counted_at) AND isfinite(created_at)",
+            name="ck_module_usage_time"),
+        Index(
+            "uq_module_usage_construction_unit",
+            "tenant_id", "module_code", "unit_type", "unit_id",
+            unique=True, postgresql_where=text("module_code = 'CONSTRUCTION'")),
+        Index(
+            "ix_module_usage_entitlement",
+            "tenant_id", "module_code", "entitlement_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        primary_key=True, default=uuid.uuid4,
+        server_default=text("gen_random_uuid()"))
+    tenant_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    module_code: Mapped[str] = mapped_column(Text, nullable=False)
+    entitlement_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    unit_type: Mapped[str] = mapped_column(Text, nullable=False)
+    unit_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    trigger_code: Mapped[str] = mapped_column(Text, nullable=False)
+    quantity: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    actor_user_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    audit_event_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    counted_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False)
+    trace_id: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("now()"))
+
+    __mapper_args__ = {"eager_defaults": True}

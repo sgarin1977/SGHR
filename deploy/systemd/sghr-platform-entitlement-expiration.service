@@ -1,0 +1,20 @@
+# CON_B011_ENTITLEMENT_EXPIRATION_RUNTIME_V1
+[Unit]
+Description=SGHR Platform Entitlement Expiration Batch
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=sghr
+Group=sghr
+WorkingDirectory=/opt/sghr
+EnvironmentFile=/opt/sghr/.env
+Environment=PYTHONPATH=/opt/sghr
+ExecStart=/opt/sghr/venv/bin/python /opt/sghr/scripts/process_platform_entitlement_expiration.py --limit 100
+TimeoutStartSec=45s
+TimeoutStopSec=15s
+KillSignal=SIGTERM
+NoNewPrivileges=true
+PrivateTmp=true
+UMask=0077

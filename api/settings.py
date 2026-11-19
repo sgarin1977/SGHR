@@ -681,3 +681,45 @@ class ApiRateLimitSettings:
             environment=environment,
             redis_url=redis_url or None,
         )
+
+# CON_B010_EXPIRY_HTTP_CONFIG_V1
+@dataclass(frozen=True)
+class ApiSubscriptionSettings:
+    """Trusted server configuration; never a request selector."""
+    grace_period_seconds: int = 0
+
+    def __post_init__(self):
+        from datetime import timedelta
+
+        try:
+            if (
+                type(self.grace_period_seconds) is not int
+                or self.grace_period_seconds < 0
+            ):
+                raise ValueError
+            timedelta(seconds=self.grace_period_seconds)
+        except (ValueError, OverflowError):
+            raise ApiConfigurationError(
+                "Subscription grace duration must be a representable "
+                "nonnegative integer number of seconds."
+            ) from None
+
+    @classmethod
+    def from_env(cls, environ=None):
+        if environ is None:
+            load_dotenv()
+            values = os.environ
+        else:
+            values = environ
+        raw = values.get("PLATFORM_SUBSCRIPTION_GRACE_PERIOD_SECONDS", "0")
+        try:
+            if type(raw) is not str:
+                raise ValueError
+            raw = raw.strip()
+            if not raw or any(character not in "0123456789" for character in raw):
+                raise ValueError
+            return cls(grace_period_seconds=int(raw))
+        except (ValueError, OverflowError, ApiConfigurationError):
+            raise ApiConfigurationError(
+                "Subscription grace duration configuration is invalid."
+            ) from None
