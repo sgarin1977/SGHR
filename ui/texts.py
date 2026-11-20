@@ -15672,7 +15672,7 @@ translations = {
             "Примеры:\n"
             "• сантехник\n"
             "• мастер маникюра\n"
-            "• plumber Lisbon"
+            "• сантехник в Лиссабоне"
         ),
         "en": (
             "🔎 Find a specialist\n\n"
@@ -15931,13 +15931,13 @@ translations = {
         "nl": '🧰 Dashboard voor specialisten',
     },
     "spec_public_profile_btn": {
-        "ru": "👤 Карточка специалиста",
-        "en": "👤 Specialist card",
-        "pt": "👤 Cartão do especialista",
-        "uk": "👤 Картка спеціаліста",
-        "pl": '👤 Karta specjalisty',
-        "de": '👤 Spezialistenkarte',
-        "nl": '👤 Specialistkaart',
+        "ru": "👤 Предпросмотр профиля",
+        "en": "👤 Preview profile",
+        "pt": "👤 Pré-visualizar perfil",
+        "uk": "👤 Попередній перегляд профілю",
+        "pl": "👤 Podgląd profilu",
+        "de": "👤 Profilvorschau",
+        "nl": "👤 Profielvoorbeeld",
     },
     "spec_categories_directions_btn": {
         "ru": "📂 Профессии",
@@ -15985,7 +15985,7 @@ translations = {
         "nl": '🛡 Profielbeoordeling',
     },
     "search_text_query_prompt": {
-        "ru": "Введите, кто вам нужен. Например: сантехник, мастер маникюра или plumber Lisbon.",
+        "ru": "Введите, кто вам нужен. Например: сантехник, мастер маникюра или сантехник в Лиссабоне.",
         "en": "Enter who you need. For example: plumber, manicure specialist, or plumber Lisbon.",
         "pt": "Escreva quem você procura. Por exemplo: canalizador, especialista em manicure ou canalizador Lisboa.",
         "uk": "Введіть, хто вам потрібен. Наприклад: сантехнік, майстер манікюру або plumber Lisbon.",
@@ -23815,13 +23815,22 @@ translations = {
         ),
     },
     "specialist_cabinet_draft": {
-        "ru": "⚪ Профиль ещё не опубликован.",
-        "en": "⚪ Profile is not published yet.",
-        "pt": "⚪ O perfil ainda não foi publicado.",
-        "uk": "⚪ Профіль ще не опубліковано.",
-        "pl": '⚪ Profil nie został jeszcze opublikowany.',
-        "de": '⚪ Das Profil wurde noch nicht veröffentlicht.',
-        "nl": '⚪ Het profiel is nog niet gepubliceerd.',
+        "ru": "⚪ Черновик. Профиль ещё не отправлен на модерацию.",
+        "en": "⚪ Draft. The profile has yet to be submitted for review.",
+        "pt": "⚪ Rascunho. O perfil ainda não foi enviado para revisão.",
+        "uk": "⚪ Чернетка. Профіль ще не відправлено на модерацію.",
+        "pl": "⚪ Wersja robocza. Profil nie został jeszcze wysłany do weryfikacji.",
+        "de": "⚪ Entwurf. Das Profil wurde noch nicht zur Prüfung eingereicht.",
+        "nl": "⚪ Concept. Het profiel is nog niet ter beoordeling ingediend.",
+    },
+    "spec_moderation_draft_entry_btn": {
+        "ru": "Проверить и отправить профиль",
+        "en": "Review and submit profile",
+        "pt": "Rever e enviar o perfil",
+        "uk": "Перевірити й відправити профіль",
+        "pl": "Sprawdź i wyślij profil",
+        "de": "Profil prüfen und einreichen",
+        "nl": "Profiel controleren en indienen",
     },
     "specialist_cabinet_rejected": {
         "ru": "⚠️ Профилю нужны изменения перед публикацией.",

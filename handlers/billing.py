@@ -6,7 +6,11 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, Message, ReplyKeyboardMarkup
 from database.session import get_session
 from handlers.start import normalize_language
-from handlers.search import SpecialistSearchFSM, complaint_reason_keyboard
+from handlers.search import (
+    SpecialistSearchFSM,
+    complaint_reason_keyboard,
+    work_format_label,
+)
 from services.specialist import (
     SpecialistActiveCabinetProfile,
     SpecialistRegistrationError,
@@ -156,9 +160,21 @@ def client_cabinet_keyboard(
 
 def specialist_public_profile_preview_keyboard(
     language: str,
+    *,
+    moderation_status: str | None = None,
 ) -> InlineKeyboardMarkup:
+    moderation_rows = []
+    if moderation_status == "draft":
+        moderation_rows.append([
+            InlineKeyboardButton(
+                text=t("spec_moderation_draft_entry_btn", language),
+                callback_data="SPEC_MODERATION",
+            )
+        ])
+
     return InlineKeyboardMarkup(
         inline_keyboard=[
+            *moderation_rows,
             [
                 InlineKeyboardButton(
                     text=t(
@@ -330,9 +346,17 @@ def profile_visibility_label(value: str | None, language: str) -> str:
         return t("spec_contact_visibility_private", language)
     return t("search_filter_not_set", language)
 
+def specialist_profile_preview_button(language: str) -> InlineKeyboardButton:
+    return InlineKeyboardButton(
+        text=t("spec_public_profile_btn", language),
+        callback_data="SPEC_PUBLIC_PROFILE",
+    )
+
+
 def specialist_edit_keyboard(language: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
+            [specialist_profile_preview_button(language)],
             [
                 InlineKeyboardButton(
                     text=t("cabinet_edit_name", language),
@@ -429,9 +453,13 @@ def location_edit_keyboard(language: str) -> InlineKeyboardMarkup:
 
 def location_and_format_keyboard(
     language: str,
+    *,
+    show_preview: bool = False,
 ) -> InlineKeyboardMarkup:
+    preview_rows = [[specialist_profile_preview_button(language)]] if show_preview else []
     return InlineKeyboardMarkup(
         inline_keyboard=[
+            *preview_rows,
             [
                 InlineKeyboardButton(
                     text=t(
@@ -480,7 +508,7 @@ def profile_work_format_keyboard(language: str) -> InlineKeyboardMarkup:
             [
                 InlineKeyboardButton(
                     text=t("billing_back", language),
-                    callback_data="CAB_EDIT_LOCATION",
+                    callback_data="SPEC_PUBLIC_PROFILE",
                 )
             ],
         ]
@@ -1396,6 +1424,11 @@ def format_specialist_profile_text(
         )
 
     lines.append(rating_text)
+
+    if profile.work_format:
+        label = t("cabinet_edit_work_format", language)
+        value = work_format_label(profile.work_format, language)
+        lines.append(f"{label}: {value}")
 
     if profile.location != "-":
         lines.append(
@@ -2531,7 +2564,8 @@ async def show_specialist_profile_menu(
         ),
         reply_markup=(
             specialist_public_profile_preview_keyboard(
-                language
+                language,
+                moderation_status=profile.moderation_status,
             )
         ),
     )
@@ -2621,7 +2655,8 @@ async def show_specialist_card_full_description(
         text=text,
         reply_markup=(
             specialist_public_profile_preview_keyboard(
-                language
+                language,
+                moderation_status=profile.moderation_status,
             )
         ),
     )
@@ -3318,7 +3353,8 @@ async def set_edit_specialist_work_format(
             ),
             reply_markup=(
                 location_and_format_keyboard(
-                    language
+                    language,
+                    show_preview=True,
                 )
             ),
         )

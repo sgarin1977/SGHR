@@ -830,6 +830,7 @@ class ModerationService:
             dialogs_unread = await (
                 contact_repository
                 .count_unread_messages_for_user(
+                    tenant_id=tenant_id,
                     user_id=target_user_id,
                     participant_role="specialist",
                     professional_cabinet_id=(

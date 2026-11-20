@@ -1078,6 +1078,7 @@ class SpecialistService:
         unread_count = await ContactChatRepository(
             self.repository.session
         ).count_unread_messages_for_user(
+            tenant_id=user_context.tenant_id,
             user_id=user_context.user.id,
             participant_role="specialist",
             professional_cabinet_id=cabinet.id,

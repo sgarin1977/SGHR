@@ -1547,6 +1547,37 @@ async def test_save_work_format_uses_actor_scope():
     ]
 
 
+@pytest.mark.parametrize(
+    ("work_format", "label_key"),
+    [
+        ("at_client", "search_work_at_client"),
+        ("at_specialist", "search_work_at_specialist"),
+        ("remote", "search_work_remote"),
+        ("mixed", "search_work_mixed"),
+        (None, None),
+    ],
+)
+def test_specialist_profile_shows_saved_work_format(work_format, label_key):
+    from handlers.billing import format_specialist_profile_text
+    from ui.texts import t
+
+    profile = SimpleNamespace(
+        display_name="Test specialist",
+        profession_name="Disinsector",
+        rating=0.0,
+        reviews_count=0,
+        location="-",
+        availability_status="available",
+        description=None,
+        work_format=work_format,
+    )
+    lines = format_specialist_profile_text(profile, "ru").splitlines()
+    prefix = t("cabinet_edit_work_format", "ru") + ": "
+    actual = [line for line in lines if line.startswith(prefix)]
+    expected = [prefix + t(label_key, "ru")] if label_key else []
+    assert actual == expected
+
+
 def test_work_format_handlers_use_application_service():
     import ast
     from pathlib import Path

@@ -14,6 +14,7 @@ def cabinet_menu_keyboard(
     *,
     show_role_switch: bool = False,
     show_moderation: bool = False,
+    moderation_status: str | None = None,
 ) -> InlineKeyboardMarkup:
     rows = [
         [
@@ -87,14 +88,18 @@ def cabinet_menu_keyboard(
     ]
 
     if show_moderation:
-        rows.append(
-            [
-                InlineKeyboardButton(
-                    text=t("spec_moderation_btn", language),
-                    callback_data="SPEC_MODERATION",
-                )
-            ]
-        )
+        is_draft = moderation_status == "draft"
+        label = "spec_moderation_draft_entry_btn" if is_draft else "spec_moderation_btn"
+        moderation_row = [
+            InlineKeyboardButton(
+                text=t(label, language),
+                callback_data="SPEC_MODERATION",
+            )
+        ]
+        if is_draft:
+            rows.insert(0, moderation_row)
+        else:
+            rows.append(moderation_row)
 
     if show_role_switch:
         rows.append(
@@ -273,6 +278,7 @@ async def build_specialist_cabinet_payload(
         show_moderation=(
             context.show_moderation
         ),
+        moderation_status=context.status,
     )
 
     return language, text, keyboard

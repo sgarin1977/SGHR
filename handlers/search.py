@@ -17,7 +17,7 @@ from aiogram.types import (
     ReplyKeyboardRemove,
 )
 from database.session import get_session
-from handlers.start import send_global_main_menu
+from handlers.start import main_menu_transition_lock, send_global_main_menu
 from services.contact_chat import ContactChatError
 from services.geo_search import SpecialistPublicCard
 from services.geo_service import GeoServiceError
@@ -3299,6 +3299,15 @@ async def open_contact_thread_from_notification(
     )
 
 
+def has_search_radius(data: dict) -> bool:
+    return (
+        data.get("location_state") != "without"
+        and data.get("work_format") != "remote"
+        and data.get("latitude") is not None
+        and data.get("longitude") is not None
+    )
+
+
 def format_search_filters_summary(data: dict, language: str) -> str:
     category = (
         data.get("category_name")
@@ -3318,25 +3327,30 @@ def format_search_filters_summary(data: dict, language: str) -> str:
             or t("search_location_without", language)
         )
 
-    if data.get("country_wide"):
-        radius = t("search_radius_country", language)
-    else:
-        radius = f"{data.get('radius_km') or DEFAULT_RADIUS_KM} km"
+    lines = [
+        t("search_filters_title", language),
+        "",
+        f"{t('search_filter_category_label', language)}: {category}",
+        f"{t('search_filter_profession_label', language)}: {professions}",
+        f"{t('search_filter_location_label', language)}: {location}",
+    ]
+    if has_search_radius(data):
+        if data.get("country_wide"):
+            radius = t("search_radius_country", language)
+        else:
+            radius = f"{data.get('radius_km') or DEFAULT_RADIUS_KM} km"
+        lines.append(f"{t('search_filter_radius_label', language)}: {radius}")
 
-    return "\n".join(
-        [
-            t("search_filters_title", language),
-            "",
-            f"{t('search_filter_category_label', language)}: {category}",
-            f"{t('search_filter_profession_label', language)}: {professions}",
-            f"{t('search_filter_location_label', language)}: {location}",
-            f"{t('search_filter_radius_label', language)}: {radius}",
-            (
-                f"{t('search_filter_sort_label', language)}: "
-                f"{sort_label(data.get('sort_by'), language)}"
-            ),
-        ]
-    )
+    sort_by = data.get("sort_by") or "distance"
+    sort_text = sort_label(sort_by, language)
+    has_coordinates = data.get("latitude") is not None and data.get("longitude") is not None
+    if sort_by == "distance":
+        if data.get("work_format") == "remote" or not (has_coordinates or data.get("city_id")):
+            sort_text = sort_label("relevance", language)
+        elif not has_coordinates:
+            sort_text = t("search_filter_rating_label", language)
+    lines.append(f"{t('search_filter_sort_label', language)}: {sort_text}")
+    return "\n".join(lines)
 
 
 def search_start_keyboard(language: str) -> InlineKeyboardMarkup:
@@ -3899,7 +3913,7 @@ def empty_results_keyboard(data: dict, language: str) -> InlineKeyboardMarkup:
         )
     )
 
-    if has_location_filter:
+    if has_search_radius(data):
         next_radius, next_country_wide = next_empty_radius_suggestion(data)
 
         if next_radius is not None:
@@ -3923,6 +3937,7 @@ def empty_results_keyboard(data: dict, language: str) -> InlineKeyboardMarkup:
                 ]
             )
 
+    if has_location_filter:
         rows.append(
             [
                 InlineKeyboardButton(
@@ -4249,6 +4264,7 @@ async def render_results(
     state: FSMContext,
     page: int,
 ):
+    search_state = await state.get_state()
     data = await state.get_data()
     language = await get_search_language(
         state,
@@ -4303,51 +4319,26 @@ async def render_results(
             )
         return
 
-    if isinstance(event, CallbackQuery):
+    from_button = isinstance(event, CallbackQuery)
+    source_message = event.message if from_button else event
+    processing_message = None
+    if from_button:
         await event.answer()
-
-        processing_message = await event.message.answer(
-            t(
-                "search_searching_specialists",
-                language,
-            )
-        )
+        if source_message is None:
+            return
     else:
-        processing_message = await event.answer(
-            t("search_searching_specialists", language)
-        )
-    source_message = (
-        event.message
-        if isinstance(event, CallbackQuery)
-        else event
-    )
+        processing_message = await event.answer(t("search_searching_specialists", language))
 
     messages_to_delete = [
-        *(
-            data.get(
-                "last_search_result_message_ids"
-            )
-            or []
-        ),
+        *(data.get("last_search_result_message_ids") or []),
         data.get("last_menu_message_id"),
         source_message.message_id,
     ]
+    messages_to_delete = list(dict.fromkeys(
+        int(message_id) for message_id in messages_to_delete if message_id
+    ))
 
-    await delete_telegram_messages(
-        bot=source_message.bot,
-        chat_id=source_message.chat.id,
-        message_ids=[
-            int(message_id)
-            for message_id in messages_to_delete
-            if message_id
-        ],
-    )
-
-    await state.update_data(
-        last_search_result_message_ids=[],
-        last_menu_message_id=None,
-    )
-
+    error_key = None
     try:
         async with get_session() as session:
             search_page = await (
@@ -4368,53 +4359,22 @@ async def render_results(
                     ),
                 )
             )
-    except UserSearchAccessError:
-        try:
-            await processing_message.delete()
-        except TelegramBadRequest:
-            pass
+    except (UserSearchAccessError, UserSearchSelectionError) as error:
+        error_key = (
+            "auth_required_start" if isinstance(error, UserSearchAccessError)
+            else "search_category_not_found"
+        )
+    finally:
+        if processing_message is not None:
+            await delete_telegram_messages(
+                bot=source_message.bot, chat_id=source_message.chat.id,
+                message_ids=[processing_message.message_id],
+            )
 
-        if isinstance(
-            event,
-            CallbackQuery,
-        ):
-            await event.message.answer(
-                t(
-                    "auth_required_start",
-                    language,
-                )
-            )
-        else:
-            await event.answer(
-                t(
-                    "auth_required_start",
-                    language,
-                )
-            )
+    if await state.get_state() != search_state or await state.get_data() != data:
         return
-    except UserSearchSelectionError:
-        try:
-            await processing_message.delete()
-        except TelegramBadRequest:
-            pass
-
-        if isinstance(
-            event,
-            CallbackQuery,
-        ):
-            await event.message.answer(
-                t(
-                    "search_category_not_found",
-                    language,
-                )
-            )
-        else:
-            await event.answer(
-                t(
-                    "search_category_not_found",
-                    language,
-                )
-            )
+    if error_key is not None:
+        await source_message.answer(t(error_key, language))
         return
 
     language = search_page.actor.language
@@ -4529,112 +4489,49 @@ async def render_results(
 
     await state.set_state(SpecialistSearchFSM.viewing_results)
 
-    rendered_message_ids: list[int] = []
+    if from_button and not visible_results:
+        empty_message = await show_callback_message(event, text, keyboard)
+        keep_ids = {source_message.message_id, empty_message.message_id}
+        await delete_telegram_messages(
+            bot=source_message.bot, chat_id=source_message.chat.id,
+            message_ids=[message_id for message_id in messages_to_delete if message_id not in keep_ids],
+        )
+        await state.update_data(
+            last_menu_message_id=None, last_search_result_message_ids=[empty_message.message_id],
+        )
+        return
 
-    if isinstance(event, CallbackQuery):
-        if visible_results:
-            header_message = await event.message.answer(text)
-            rendered_message_ids.append(
-                header_message.message_id,
-            )
-
-            for index, result in enumerate(visible_results):
-                card_message = await event.message.answer(
-                    format_specialist_result(
-                        result,
-                        start_number + index,
-                        language,
-                    ),
-                reply_markup=result_card_keyboard(
-                    index,
-                    language,
-                    is_saved=(
-                        bool(
-                            result.professional_cabinet
-                        )
-                        and (
-                            result.professional_cabinet.id
-                            in saved_professional_cabinet_ids
-                        )
-                    ),
-                ),
-                )
-                rendered_message_ids.append(
-                    card_message.message_id,
-                )
-
-            navigation_message = await event.message.answer(
-                t("search_results_navigation", language),
-                reply_markup=keyboard,
-            )
-            rendered_message_ids.append(
-                navigation_message.message_id,
-            )
-        else:
-            empty_message = await show_callback_message(
-                event,
-                text,
-                keyboard,
-            )
-            rendered_message_ids.append(
-                empty_message.message_id,
-            )
-
-    else:
-        if visible_results:
-            header_message = await event.answer(text)
-            rendered_message_ids.append(
-                header_message.message_id,
-            )
-
-            for index, result in enumerate(visible_results):
-                card_message = await event.answer(
-                    format_specialist_result(
-                        result,
-                        start_number + index,
-                        language,
-                    ),
-                reply_markup=result_card_keyboard(
-                    index,
-                    language,
-                    is_saved=(
-                        bool(
-                            result.professional_cabinet
-                        )
-                        and (
-                            result.professional_cabinet.id
-                            in saved_professional_cabinet_ids
-                        )
-                    ),
-                ),
-                )
-                rendered_message_ids.append(
-                    card_message.message_id,
-                )
-
-            navigation_message = await event.answer(
-                t("search_results_navigation", language),
-                reply_markup=keyboard,
-            )
-            rendered_message_ids.append(
-                navigation_message.message_id,
-            )
-        else:
-            empty_message = await event.answer(
-                text,
-                reply_markup=keyboard,
-            )
-            rendered_message_ids.append(
-                empty_message.message_id,
-            )
-
-    await state.update_data(
-        last_search_result_message_ids=rendered_message_ids,
+    await delete_telegram_messages(
+        bot=source_message.bot, chat_id=source_message.chat.id,
+        message_ids=messages_to_delete,
     )
-    try:
-        await processing_message.delete()
-    except TelegramBadRequest:
-        pass
+    await state.update_data(last_menu_message_id=None, last_search_result_message_ids=[])
+
+    if not visible_results:
+        empty_message = await source_message.answer(text, reply_markup=keyboard)
+        await state.update_data(last_search_result_message_ids=[empty_message.message_id])
+        return
+
+    header_message = await source_message.answer(text)
+    rendered_message_ids = [header_message.message_id]
+    for index, result in enumerate(visible_results):
+        card_message = await source_message.answer(
+            format_specialist_result(result, start_number + index, language),
+            reply_markup=result_card_keyboard(
+                index, language,
+                is_saved=bool(
+                    result.professional_cabinet
+                    and result.professional_cabinet.id in saved_professional_cabinet_ids
+                ),
+            ),
+        )
+        rendered_message_ids.append(card_message.message_id)
+
+    navigation_message = await source_message.answer(
+        t("search_results_navigation", language), reply_markup=keyboard,
+    )
+    rendered_message_ids.append(navigation_message.message_id)
+    await state.update_data(last_search_result_message_ids=rendered_message_ids)
 
 
 @search_router.callback_query(F.data.in_({"M_FIND", "search_start"}))
@@ -4642,64 +4539,70 @@ async def start_search(
     callback: CallbackQuery,
     state: FSMContext,
 ):
-    await state.clear()
+    async with main_menu_transition_lock(state):
+        if callback.data == "M_FIND":
+            menu_id = (await state.get_data()).get("last_menu_message_id")
+            if menu_id and menu_id != callback.message.message_id:
+                await callback.answer()
+                await delete_telegram_messages(
+                    bot=callback.bot,
+                    chat_id=callback.message.chat.id,
+                    message_ids=[callback.message.message_id],
+                )
+                return
 
-    async with get_session() as session:
-        actor = await UserSearchService(
-            session
-        ).open_search(
-            platform_user_id=(
-                callback.from_user.id
-            ),
-            fallback_language=(
-                callback.from_user.language_code
-            ),
-            source=callback.data,
+        await state.clear()
+
+        async with get_session() as session:
+            actor = await UserSearchService(
+                session
+            ).open_search(
+                platform_user_id=(
+                    callback.from_user.id
+                ),
+                fallback_language=(
+                    callback.from_user.language_code
+                ),
+                source=callback.data,
+            )
+
+        language = actor.language
+
+        await state.update_data(
+            user_language=language,
+            category_id=None,
+            category_name=None,
+            country_wide=False,
+            profession_id=None,
+            profession_name=None,
+            country_id=None,
+            city_id=None,
+            city_name=None,
+            latitude=None,
+            longitude=None,
+            radius_km=DEFAULT_RADIUS_KM,
+            work_format=None,
+            language_code=None,
+            location_state=None,
+            sort_by="distance",
+            page=0,
+            search_category_source="start",
         )
 
-    language = actor.language
+        await show_search_start(callback, state, language)
+        await callback.answer()
 
-    await state.update_data(
-        user_language=language,
-        category_id=None,
-        category_name=None,
-        country_wide=False,
-        profession_id=None,
-        profession_name=None,
-        country_id=None,
-        city_id=None,
-        city_name=None,
-        latitude=None,
-        longitude=None,
-        radius_km=DEFAULT_RADIUS_KM,
-        work_format=None,
-        language_code=None,
-        location_state=None,
-        sort_by="distance",
-        page=0,
-        search_category_source="start",
-    )
 
+async def show_search_start(
+    callback: CallbackQuery, state: FSMContext, language: str,
+) -> Message:
     menu_message = await show_callback_message(
-        callback,
-        t(
-            "search_start_screen",
-            language,
-        ),
-        search_start_keyboard(
-            language
-        ),
+        callback, t("search_start_screen", language), search_start_keyboard(language),
     )
+    await state.update_data(last_menu_message_id=menu_message.message_id)
+    await state.set_state(SpecialistSearchFSM.entering_text_query)
+    return menu_message
 
-    await state.update_data(
-        last_menu_message_id=(
-            menu_message.message_id
-        ),
-    )
-    await state.set_state(
-        SpecialistSearchFSM.entering_text_query
-    )
-    await callback.answer()
 
 @search_router.callback_query(F.data == "SEARCH_AI")
 async def ask_text_search_query(callback: CallbackQuery, state: FSMContext):
@@ -6801,41 +6704,52 @@ async def choose_sort_filter(callback: CallbackQuery, state: FSMContext):
 
 @search_router.callback_query(F.data == "search_reset_filters")
 async def reset_search_filters(callback: CallbackQuery, state: FSMContext):
+    await callback.answer()
+    if await state.get_state() not in {
+        SpecialistSearchFSM.choosing_category.state,
+        SpecialistSearchFSM.choosing_filters.state,
+        SpecialistSearchFSM.viewing_results.state,
+    }:
+        return
+
     data = await state.get_data()
     language = await get_search_language(state, callback)
+    previous_message_ids = [
+        data.pop("last_menu_message_id", None),
+        *(data.pop("last_search_result_message_ids", None) or []),
+    ]
+    for key in (
+        "category_id", "category_ids", "category_name", "category_page",
+        "profession_id", "profession_ids", "profession_name", "profession_page",
+        "selected_profession_ids", "selected_profession_names", "search_text_query",
+        "country_id", "country_name", "country_wide", "city_id", "city_name",
+        "latitude", "longitude", "location_state", "radius_km", "search_geo_candidates",
+        "work_format", "language_code", "verified_only", "premium_only",
+        "available_only", "rating_min", "results_page", "result_distances",
+        "result_specialist_ids", "result_professional_cabinet_ids", "result_profession_ids",
+    ):
+        data.pop(key, None)
+    data.update(user_language=language, sort_by="distance", page=0, search_category_source="start")
+    await state.set_data(data)
 
-    await state.update_data(
-        user_language=language,
-        category_id=None,
-        category_name=None,
-        profession_id=None,
-        profession_name=None,
-        country_id=None,
-        country_wide=False,
-        city_id=None,
-        city_name=None,
-        latitude=None,
-        longitude=None,
-        radius_km=DEFAULT_RADIUS_KM,
-        work_format=None,
-        language_code=None,
-        verified_only=False,
-        available_only=False,
-        rating_min=None,
-        sort_by="distance",
-        page=0,
+    menu = await show_search_start(callback, state, language)
+    await delete_telegram_messages(
+        bot=callback.bot,
+        chat_id=callback.message.chat.id,
+        message_ids=[
+            message_id for message_id in previous_message_ids
+            if message_id and message_id not in {callback.message.message_id, menu.message_id}
+        ],
     )
-    await log_search_filters_changed(
-        callback,
-        filter_name="reset",
-        value="all",
-    )
-    await render_results(event=callback, state=state, page=0)
+    await log_search_filters_changed(callback, filter_name="reset", value="all")
 
 
 @search_router.callback_query(F.data == "search_empty_increase_radius")
 async def empty_increase_radius(callback: CallbackQuery, state: FSMContext):
     data = await state.get_data()
+    if not has_search_radius(data):
+        await callback.answer()
+        return
     next_radius, next_country_wide = next_empty_radius_suggestion(data)
 
     if next_radius is not None:

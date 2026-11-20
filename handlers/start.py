@@ -1,3 +1,6 @@
+from asyncio import Lock
+from weakref import WeakValueDictionary
+
 from aiogram import F, Router
 from aiogram.filters import CommandStart
 from aiogram.fsm.context import FSMContext
@@ -13,6 +16,15 @@ from utils.telegram_cleanup import (
 )
 from database.repositories.user import PlatformTelegramAccountUnlinkedError
 start_router = Router()
+_main_menu_locks = WeakValueDictionary()
+
+
+def main_menu_transition_lock(state: FSMContext) -> Lock:
+    lock = _main_menu_locks.get(state.key)
+    if lock is None:
+        lock = Lock()
+        _main_menu_locks[state.key] = lock
+    return lock
 
 
 def normalize_language(language_code: str | None) -> str:
@@ -439,38 +451,22 @@ async def replace_main_menu_message(
     user_id: int,
     language: str,
     previous_message_id: int | None = None,
-) -> Message:
-    if previous_message_id is None:
-        state_data = await state.get_data()
-        previous_message_id = state_data.get(
-            "last_menu_message_id"
+    text: str | None = None,
+) -> int:
+    if text is None:
+        text = await get_main_menu_text(language)
+    keyboard = await get_main_menu_keyboard_for_user(user_id, language)
+    async with main_menu_transition_lock(state):
+        if previous_message_id is None:
+            state_data = await state.get_data()
+            previous_message_id = state_data.get("last_menu_message_id")
+
+        menu_message_id = await edit_or_replace_tracked_menu_message(
+            message=message, menu_message_id=previous_message_id,
+            text=text, reply_markup=keyboard,
         )
-
-    await delete_telegram_messages(
-        bot=message.bot,
-        chat_id=message.chat.id,
-        message_ids=(
-            [previous_message_id]
-            if previous_message_id
-            else []
-        ),
-    )
-
-    menu_message = await message.answer(
-        await get_main_menu_text(language),
-        reply_markup=(
-            await get_main_menu_keyboard_for_user(
-                user_id,
-                language,
-            )
-        ),
-    )
-
-    await state.update_data(
-        last_menu_message_id=menu_message.message_id
-    )
-
-    return menu_message
+        await state.update_data(last_menu_message_id=menu_message_id)
+        return menu_message_id
 
 async def send_global_main_menu(
     callback: CallbackQuery,
@@ -1035,7 +1031,6 @@ async def cmd_start(message: Message, state: FSMContext):
     )
     telegram_language = normalize_language(message.from_user.language_code)
     language = telegram_language
-    first_name = message.from_user.first_name or t("start_default_first_name", language)
     try:
         async with get_session() as session:
             start_action = await (
@@ -1098,11 +1093,13 @@ async def cmd_start(message: Message, state: FSMContext):
 
 
     if result.is_new:
+        first_name = message.from_user.first_name or t("start_default_first_name", language)
         await replace_main_menu_message(
             message=message,
             state=state,
             language=language,
             user_id=message.from_user.id,
+            text=t("start_welcome_new", language).format(first_name=first_name),
         )
 
         from handlers.search import resume_post_auth_action

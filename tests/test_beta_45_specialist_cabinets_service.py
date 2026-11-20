@@ -525,6 +525,47 @@ async def test_open_cabinet_requires_user_context():
     assert domain.calls == []
 
 
+@pytest.mark.asyncio
+async def test_open_cabinet_counts_unread_for_current_tenant(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from services import specialist as domain
+
+    tenant_id, user_id, specialist_id, cabinet_id = (uuid4() for _ in range(4))
+    cabinet = SimpleNamespace(
+        id=cabinet_id, profession_id=uuid4(), title="Draft", moderation_status="draft",
+    )
+    context = SimpleNamespace(
+        tenant_id=tenant_id,
+        user=SimpleNamespace(id=user_id),
+        specialist=SimpleNamespace(id=specialist_id),
+    )
+    user_service = SimpleNamespace(
+        get_specialist_context_by_telegram_id=AsyncMock(return_value=context),
+        get_role_switch_context=AsyncMock(return_value=None),
+    )
+    monkeypatch.setattr(domain, "UserService", lambda session: user_service)
+
+    session = SimpleNamespace(
+        execute=AsyncMock(return_value=SimpleNamespace(scalar_one=lambda: 2)),
+    )
+    repository = SimpleNamespace(
+        session=session,
+        get_active_professional_cabinet=AsyncMock(return_value=cabinet),
+        get_active_profession=AsyncMock(return_value=SimpleNamespace(name="Disinsector")),
+    )
+    service = domain.SpecialistService(repository, rate_limit_service=object())
+    monkeypatch.setattr(service, "record_cabinet_opened", AsyncMock())
+
+    result = await service.open_specialist_cabinet(telegram_id=123, language="en")
+
+    assert result.status == "draft"
+    assert result.unread_count == 2
+    session.execute.assert_awaited_once()
+    statement = session.execute.await_args.args[0]
+    assert {tenant_id, user_id, cabinet_id} <= set(statement.compile().params.values())
+
+
 def test_cabinet_payload_uses_application_service():
     import ast
 
