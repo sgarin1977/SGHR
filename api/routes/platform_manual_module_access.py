@@ -4,7 +4,7 @@ from dataclasses import asdict
 from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, Request, Response
+from fastapi import APIRouter, Depends, Header, Query, Request, Response
 from pydantic import (
     AwareDatetime, BaseModel, ConfigDict, Field, StrictInt, StrictStr, model_validator,
 )
@@ -22,7 +22,7 @@ from services.api_identity import ApiIdentityAccessError
 from services.platform_manual_module_access import (
     ManualModuleAccessRequest, ManualModuleAccessResult, ManualModuleAccessConflict,
     ManualModuleAccessValidationError, ManualModuleAccessTargetUnavailable,
-    _request_values,
+    _request_values, build_manual_access_targets_reader,
 )
 from services.platform_module_entitlements import PlatformModuleEntitlementState
 from services.platform_manual_module_access_workflow import (
@@ -224,3 +224,66 @@ async def grant_manual_module_access(
     return success_envelope(data=data, meta=meta, request_id=request.state.request_id)
 
 # CON_B009_ACTIVATION_WINDOW_INTEGRATION_20261118_V1
+
+
+class ManualAccessOrganization(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: UUID
+    name: StrictStr
+    status: Literal["active", "paused", "suspended"]
+
+
+class ManualAccessOrganizationCursor(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    next_cursor: UUID | None
+
+
+class ManualAccessOrganizationsMeta(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    pagination: ManualAccessOrganizationCursor
+
+
+class ManualAccessOrganizationsEnvelope(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    data: list[ManualAccessOrganization]
+    meta: ManualAccessOrganizationsMeta
+    request_id: StrictStr
+
+
+async def get_manual_access_targets_reader(session=Depends(get_api_session)):
+    if not session.in_transaction():
+        await session.begin()
+    return build_manual_access_targets_reader(session)
+
+
+@router.get(
+    "/{module_code}/organizations",
+    response_model=ManualAccessOrganizationsEnvelope,
+    openapi_extra={"x-required-platform-role": "super_admin"},
+)
+async def list_manual_access_organizations(
+    module_code: ModuleCode, request: Request, response: Response,
+    limit: int = Query(default=10, ge=1, le=20),
+    cursor: UUID | None = Query(default=None),
+    actor=Depends(require_super_admin_actor),
+    reader=Depends(get_manual_access_targets_reader),
+):
+    if module_code != "CONSTRUCTION":
+        raise http_error(403, "forbidden", "Manual module access is unavailable.")
+    if set(request.query_params) - {"limit", "cursor"} or any(
+        len(request.query_params.getlist(name)) != 1 for name in request.query_params
+    ):
+        raise http_error(422, "validation_error", "Organization query is invalid.")
+    try:
+        items, after = await reader.read(actor=actor, after_id=cursor, limit=limit)
+    except (SubscriptionAdminDenied, ApiIdentityAccessError):
+        raise http_error(403, "forbidden", "Organization selection is not permitted.") from None
+    except ManualModuleAccessValidationError:
+        raise http_error(422, "validation_error", "Organization query is invalid.") from None
+    except Exception:
+        raise http_error(500, "internal_error", "Organization selection failed.") from None
+    response.headers.update(private_headers())
+    return success_envelope(
+        data=items, meta={"pagination": {"next_cursor": after}},
+        request_id=request.state.request_id,
+    )

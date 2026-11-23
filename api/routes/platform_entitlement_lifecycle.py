@@ -2,10 +2,10 @@
 # CON_B017_LIFECYCLE_HTTP_V1
 from dataclasses import asdict
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, Request, Response
+from fastapi import APIRouter, Depends, Header, Query, Request, Response
 from pydantic import (
     AwareDatetime, BaseModel, ConfigDict, Field,
     StrictBool, StrictInt, StrictStr, field_validator, model_validator,
@@ -29,6 +29,7 @@ from services.platform_entitlement_lifecycle import (
     EntitlementSuspendRequest, EntitlementResumeRequest, EntitlementRevokeRequest,
     EntitlementLifecycleResult, EntitlementLifecycleValidationError,
     EntitlementLifecycleUnavailable, EntitlementLifecycleConflict,
+    build_entitlement_management_reader,
 )
 from services.platform_entitlement_period import EntitlementPeriodRequest
 from services.platform_entitlement_lifecycle_workflow import (
@@ -336,3 +337,77 @@ async def change_entitlement_period(
         request=request, response=response, body=body,
         actor=actor, workflow=workflow, key=key,
     )
+
+
+class EntitlementManagementCursor(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    next_cursor: UUID | None
+
+
+class EntitlementManagementMeta(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    tenant_id: UUID
+    module_id: UUID
+    module_code: Literal["CONSTRUCTION"]
+    pagination: EntitlementManagementCursor
+
+
+class EntitlementManagementEnvelope(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    data: list[PlatformModuleEntitlementData]
+    meta: EntitlementManagementMeta
+    request_id: StrictStr
+
+
+async def get_entitlement_management_reader(session=Depends(get_api_session)):
+    if not session.in_transaction():
+        await session.begin()
+    return build_entitlement_management_reader(session)
+
+
+@router.get(
+    "/{module_code}/organizations/{tenant_id}/entitlements",
+    response_model=EntitlementManagementEnvelope,
+    openapi_extra={"x-required-platform-role": "super_admin"},
+)
+async def list_entitlements_for_management(
+    module_code: ModuleCode, tenant_id: UUID, request: Request, response: Response,
+    limit: int = Query(default=10, ge=1, le=20), cursor: UUID | None = Query(default=None),
+    actor=Depends(require_super_admin_actor),
+    reader=Depends(get_entitlement_management_reader),
+):
+    if module_code != "CONSTRUCTION":
+        raise http_error(403, "forbidden", "Entitlement management is unavailable.")
+    if set(request.query_params) - {"limit", "cursor"} or any(
+        len(request.query_params.getlist(name)) != 1 for name in request.query_params
+    ):
+        raise http_error(422, "validation_error", "Entitlement page query is invalid.")
+    try:
+        module_id, items, after_id = await reader.read(
+            actor=actor, tenant_id=tenant_id, after_id=cursor, limit=limit,
+        )
+        fields = PlatformModuleEntitlementData.model_fields
+        data = [
+            PlatformModuleEntitlementData.model_validate({
+                name: getattr(item, name) for name in fields
+            }).model_dump(mode="python")
+            for item in items
+        ]
+        payload = EntitlementManagementEnvelope.model_validate(success_envelope(
+            data=data,
+            meta={
+                "tenant_id": tenant_id, "module_id": module_id, "module_code": module_code,
+                "pagination": {"next_cursor": after_id},
+            },
+            request_id=request.state.request_id,
+        ))
+    except (SubscriptionAdminDenied, ApiIdentityAccessError):
+        raise http_error(403, "forbidden", "Entitlement management is not permitted.") from None
+    except EntitlementLifecycleUnavailable:
+        raise http_error(404, "not_found", "Organization is unavailable.") from None
+    except EntitlementLifecycleValidationError:
+        raise http_error(422, "validation_error", "Entitlement page query is invalid.") from None
+    except Exception:
+        raise http_error(500, "internal_error", "Entitlement management read failed.") from None
+    response.headers.update(private_headers())
+    return payload.model_dump(mode="python")

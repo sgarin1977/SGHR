@@ -17,6 +17,9 @@ from database.repositories.platform_subscription_admin import (
 from database.repositories.platform_module_payments import instant
 
 
+MANUAL_TARGET_STATUSES = ("active", "paused", "suspended")
+
+
 class EntitlementWindowConflict(Exception):
     """Another non-FREE entitlement occupies the proposed usable window."""
 
@@ -40,10 +43,30 @@ class PlatformManualModuleAccessRepository(PlatformModuleEntitlementRepository):
         result = await self.session.execute(
             select(t.c.id, t.c.status).where(
                 t.c.id == tenant_id,
-                t.c.status.in_(("active", "paused", "suspended")),
+                t.c.status.in_(MANUAL_TARGET_STATUSES),
             ).with_for_update().execution_options(autoflush=False)
         )
         return result.mappings().one_or_none()
+
+    async def list_targets(self, *, after_id, limit):
+        if (
+            after_id is not None and not isinstance(after_id, UUID)
+            or type(limit) is not int or not 1 <= limit <= 21
+        ):
+            raise ValueError("Organization page selectors are invalid.")
+        transaction = await self.require_runtime()
+        tenants = self.tenants
+        statement = select(tenants.c.id, tenants.c.name, tenants.c.status).where(
+            tenants.c.status.in_(MANUAL_TARGET_STATUSES),
+        )
+        if after_id is not None:
+            statement = statement.where(tenants.c.id > after_id)
+        result = await self.session.execute(
+            statement.order_by(tenants.c.id).limit(limit).execution_options(autoflush=False)
+        )
+        if self.session.get_transaction() is not transaction:
+            raise ValueError("Organization page transaction changed.")
+        return result.mappings().all()
 
     async def lock_registration(self):
         await self.require_runtime()

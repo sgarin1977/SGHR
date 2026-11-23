@@ -307,3 +307,58 @@ def test_openapi_preserves_get_and_describes_guarded_post_with_exact_bigint(manu
     )
     assert type(quota["maximum"]) is int and quota["maximum"] == 2**63 - 1
     assert "201" in write["responses"] and "409" in write["responses"]
+
+
+@pytest.mark.asyncio
+async def test_admin_organization_selector_uses_existing_role_and_manual_access_statuses(manual_http, monkeypatch):
+    from uuid import UUID
+
+    from sqlalchemy import Column, MetaData, Table, Text, Uuid, insert
+
+    from services.platform_manual_module_access import ManualAccessTargetsReader
+
+    c = manual_http
+    metadata = MetaData()
+    targets = Table(
+        "manual_access_selector_test", metadata,
+        Column("id", Uuid, primary_key=True),
+        Column("name", Text, nullable=False),
+        Column("status", Text, nullable=False),
+    )
+    metadata.create_all(c.sync.connection())
+    ids = [UUID(int=i) for i in range(1, 5)]
+    statuses = ("active", "deleted", "paused", "suspended")
+    c.sync.execute(insert(targets), [
+        {"id": identifier, "name": f"Organization {index}", "status": status}
+        for index, (identifier, status) in enumerate(zip(ids, statuses), 1)
+    ])
+    monkeypatch.setattr(c.access_repository, "tenants", targets)
+    reader = ManualAccessTargetsReader(repository=c.access_repository, admin_policy=c.policy)
+    c.app.dependency_overrides[routes.get_manual_access_targets_reader] = lambda: reader
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=c.app, raise_app_exceptions=False),
+        base_url="https://testserver",
+    ) as client:
+        endpoint = BASE + "/organizations"
+        first = await client.get(endpoint, params={"limit": 2})
+        assert first.status_code == 200, first.text
+        assert first.headers["cache-control"] == "private, no-store"
+        assert first.json()["data"] == [
+            {"id": str(ids[0]), "name": "Organization 1", "status": "active"},
+            {"id": str(ids[2]), "name": "Organization 3", "status": "paused"},
+        ]
+        cursor = first.json()["meta"]["pagination"]["next_cursor"]
+        assert cursor == str(ids[2])
+        second = await client.get(endpoint, params={"limit": 2, "cursor": cursor})
+        assert second.status_code == 200, second.text
+        assert [row["id"] for row in second.json()["data"]] == [str(ids[3])]
+        assert second.json()["meta"]["pagination"]["next_cursor"] is None
+        assert c.commits == 0
+
+        duplicate = await client.get(endpoint, params=[("limit", "1"), ("limit", "2")])
+        assert duplicate.status_code == 422
+        c.fresh = replace(c.actor, roles=("admin",), active_role="admin")
+        refused = await client.get(endpoint, params={"cursor": cursor})
+        assert refused.status_code == 403
+        assert "data" not in refused.json()

@@ -616,8 +616,9 @@ def create_app() -> FastAPI:
     application.include_router(platform_subscription_plans_router, prefix=API_PREFIX, tags=["Platform subscriptions"])
     install_subscription_plan_openapi_precision(application)
     application.include_router(platform_entitlement_history_router, prefix=API_PREFIX, tags=["Platform subscriptions"])
-    application.include_router(platform_module_entitlements_router, prefix=API_PREFIX, tags=["Platform subscriptions"])
+    # Register the static organizations route before the entitlement-id route.
     application.include_router(platform_manual_module_access_router, prefix=API_PREFIX, tags=["Platform subscriptions"])
+    application.include_router(platform_module_entitlements_router, prefix=API_PREFIX, tags=["Platform subscriptions"])
     application.include_router(platform_paid_module_activation_router, prefix=API_PREFIX, tags=["Platform subscriptions"])
     application.include_router(platform_entitlement_lifecycle_router, prefix=API_PREFIX, tags=["Platform subscriptions"])
     install_module_entitlement_openapi_precision(application)

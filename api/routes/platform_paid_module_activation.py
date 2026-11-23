@@ -5,7 +5,7 @@ from decimal import Decimal
 from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, Request, Response
+from fastapi import APIRouter, Depends, Header, Query, Request, Response
 from pydantic import (
     AwareDatetime, BaseModel, ConfigDict, Field, StrictStr, model_validator,
 )
@@ -19,6 +19,9 @@ from api.responses import success_envelope
 from api.settings import ApiConfigurationError, ApiIdempotencySettings, ApiSubscriptionSettings
 from api.routes.platform_module_entitlements import (
     ModuleCode, PlatformModuleEntitlementData,
+)
+from api.routes.platform_subscription_plans import (
+    MAX_CURSOR_LENGTH, SubscriptionPlanListEnvelope, list_subscription_plans,
 )
 from services.api_idempotency import ApiIdempotencyKeyReusedError
 from services.api_identity import ApiIdentityAccessError
@@ -34,7 +37,9 @@ from services.platform_paid_module_activation_workflow import (
     PaidModuleActivationInProgress, activation_payload,
     build_platform_paid_module_activation_workflow,
 )
-from services.platform_subscription_admin import SubscriptionAdminDenied
+from services.platform_subscription_admin import (
+    SubscriptionAdminDenied, build_bank_transfer_plan_catalog,
+)
 
 
 def private_headers():
@@ -221,6 +226,36 @@ router = APIRouter(
         Depends(require_admin_api_rate_limit()),
     ],
 )
+
+
+async def get_bank_transfer_plan_catalog(session=Depends(get_api_session)):
+    try:
+        catalog = build_bank_transfer_plan_catalog(session)
+        if not session.in_transaction():
+            await session.begin()
+        return catalog
+    except ValueError:
+        raise http_error(503, "service_unavailable", "Payment plan catalog is unavailable.") from None
+
+
+@router.get(
+    "/{module_code}/bank-transfer/plans",
+    response_model=SubscriptionPlanListEnvelope,
+    openapi_extra={"x-required-platform-role": "super_admin"},
+)
+async def list_bank_transfer_plans(
+    module_code: ModuleCode, request: Request, response: Response,
+    limit: int = Query(default=20, ge=1, le=100),
+    cursor: str | None = Query(default=None, max_length=MAX_CURSOR_LENGTH),
+    actor=Depends(require_super_admin_actor),
+    service=Depends(get_bank_transfer_plan_catalog),
+):
+    if module_code != "CONSTRUCTION":
+        raise http_error(403, "forbidden", "Payment plan catalog is unavailable.")
+    return await list_subscription_plans(
+        request=request, response=response, module_code=module_code,
+        limit=limit, cursor=cursor, actor=actor, service=service,
+    )
 
 
 @router.post(

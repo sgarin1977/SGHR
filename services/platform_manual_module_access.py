@@ -8,7 +8,9 @@ from uuid import UUID, uuid4
 from sqlalchemy import event
 from sqlalchemy.orm import Session
 
-from database.repositories.platform_manual_module_access import EntitlementWindowConflict
+from database.repositories.platform_manual_module_access import (
+    EntitlementWindowConflict, MANUAL_TARGET_STATUSES,
+)
 
 from services.api_identity import ApiActorContext
 # CON_B009_ENTITLEMENT_LIMITS_V1
@@ -374,3 +376,49 @@ def build_platform_manual_module_access_service(
     )
 
 # CON_B009_ACTIVATION_WINDOW_INTEGRATION_20261118_V1
+
+
+class ManualAccessTargetsReader:
+    """Read organizations eligible for manual access under the existing Platform policy."""
+
+    def __init__(self, *, repository, admin_policy):
+        if repository.session is not admin_policy.session:
+            raise ValueError("Organization selection requires a shared Platform session.")
+        self.repository = repository
+        self.admin_policy = admin_policy
+
+    async def read(self, *, actor, after_id=None, limit=10):
+        if (
+            after_id is not None and not isinstance(after_id, UUID)
+            or type(limit) is not int or not 1 <= limit <= 20
+        ):
+            raise ManualModuleAccessValidationError("Organization page selectors are invalid.")
+        authority = await self.admin_policy.require_actor(actor=actor)
+        rows = await self.repository.list_targets(after_id=after_id, limit=limit + 1)
+        fresh = await self.admin_policy.require_actor(actor=actor)
+        if authority.transaction is not fresh.transaction or len(rows) > limit + 1:
+            raise ManualModuleAccessOperationError("Organization page context differs.")
+
+        items = []
+        previous = after_id
+        for row in rows:
+            if (
+                not isinstance(row, Mapping) or set(row) != {"id", "name", "status"}
+                or not isinstance(row["id"], UUID)
+                or not isinstance(row["name"], str)
+                or row["status"] not in MANUAL_TARGET_STATUSES
+                or previous is not None and row["id"] <= previous
+            ):
+                raise ManualModuleAccessOperationError("Organization page item differs.")
+            items.append(dict(row))
+            previous = row["id"]
+        return items[:limit], items[limit - 1]["id"] if len(items) > limit else None
+
+
+def build_manual_access_targets_reader(session):
+    from database.repositories.platform_manual_module_access import PlatformManualModuleAccessRepository
+
+    return ManualAccessTargetsReader(
+        repository=PlatformManualModuleAccessRepository(session),
+        admin_policy=build_platform_subscription_admin_policy(session),
+    )

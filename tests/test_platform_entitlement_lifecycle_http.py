@@ -425,3 +425,46 @@ def test_openapi_describes_four_operations_and_preserves_existing_routes(lifecyc
         assert "expected_row_version" in component["required"]
         assert component["additionalProperties"] is False
     assert "valid_until" in schema["components"]["schemas"]["EntitlementPeriodBody"]["required"]
+
+
+@pytest.mark.asyncio
+async def test_management_read_returns_only_selected_construction_versions(lifecycle_http):
+    from services.platform_entitlement_lifecycle import EntitlementManagementReader
+
+    c = lifecycle_http
+    prepare(c, row_version=7)
+    seed(c, tenant_id=c.actor.tenant_id, row_version=9)
+    seed(c, module_id=uuid4(), row_version=12)
+    reader = EntitlementManagementReader(
+        repository=c.lifecycle_repository, admin_policy=c.policy, clock=lambda: NOW,
+    )
+    c.app.dependency_overrides[routes.get_entitlement_management_reader] = lambda: reader
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=c.app, raise_app_exceptions=False),
+        base_url="https://testserver",
+    ) as client:
+        endpoint = f"{ROOT}/CONSTRUCTION/organizations/{c.target}/entitlements"
+        first = await client.get(endpoint, params={"limit": 1})
+        assert first.status_code == 200, first.text
+        assert first.headers["cache-control"] == "private, no-store"
+        meta = first.json()["meta"]
+        assert meta["tenant_id"] == str(c.target) and meta["module_id"] == str(c.module)
+        cursor = meta["pagination"]["next_cursor"]
+        assert cursor == first.json()["data"][0]["id"]
+        second = await client.get(endpoint, params={"limit": 1, "cursor": cursor})
+        assert second.status_code == 200, second.text
+        items = first.json()["data"] + second.json()["data"]
+        assert {row["id"]: row["row_version"] for row in items} == {
+            str(c.free_id): 1, str(c.before["id"]): 7,
+        }
+        assert all(row["tenant_id"] == str(c.target) for row in items)
+        assert all("reason" not in row and "notes" not in row for row in items)
+        assert second.json()["meta"]["pagination"]["next_cursor"] is None
+
+        missing = await client.get(f"{ROOT}/CONSTRUCTION/organizations/{uuid4()}/entitlements")
+        assert missing.status_code == 404
+        c.fresh = replace(c.actor, roles=("admin",), active_role="admin")
+        denied = await client.get(endpoint, params={"cursor": cursor})
+        assert denied.status_code == 403
+        assert c.commits == 0 and not audits(c) and not receipts(c)

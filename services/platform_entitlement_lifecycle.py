@@ -4,7 +4,7 @@
 # CON_B017_ENTITLEMENT_REVOKE_V1
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from sqlalchemy import event
@@ -491,3 +491,64 @@ def build_platform_entitlement_lifecycle_service(
     )
 
 # CON_B017_WINDOW_INTEGRATION_20261118_V1
+
+
+class EntitlementManagementReader:
+    """Read current entitlement versions for a Platform super-admin's selected organization."""
+
+    def __init__(self, *, repository, admin_policy, clock=None):
+        if repository.session is not admin_policy.session:
+            raise ValueError("Entitlement management requires one Platform session.")
+        self.repository = repository
+        self.admin_policy = admin_policy
+        self.clock = clock or (lambda: datetime.now(UTC))
+
+    async def read(self, *, actor, tenant_id, after_id=None, limit=10):
+        if (
+            not isinstance(tenant_id, UUID)
+            or after_id is not None and not isinstance(after_id, UUID)
+            or type(limit) is not int or not 1 <= limit <= 20
+        ):
+            raise EntitlementLifecycleValidationError("Entitlement page selectors are invalid.")
+
+        authority = await self.admin_policy.require_actor(actor=actor)
+        target = await self.repository.lock_target(tenant_id=tenant_id)
+        if target is None:
+            raise EntitlementLifecycleUnavailable("Organization is unavailable.")
+        if not isinstance(target, Mapping) or target.get("id") != tenant_id:
+            raise EntitlementLifecycleOperationError("Organization context differs.")
+
+        registration = await self.repository.lock_registration()
+        if (
+            not isinstance(registration, Mapping)
+            or not isinstance(registration.get("module_id"), UUID)
+            or registration.get("registry_module_code") != "construction.core"
+            or registration.get("suite_code") != "construction"
+        ):
+            raise EntitlementLifecycleOperationError("Construction registration differs.")
+
+        module_id = registration["module_id"]
+        rows = await self.repository.list_for_management(
+            tenant_id=tenant_id, module_id=module_id, after_id=after_id, limit=limit + 1,
+        )
+        fresh = await self.admin_policy.require_actor(actor=actor)
+        if authority.transaction is not fresh.transaction or len(rows) > limit + 1:
+            raise EntitlementLifecycleOperationError("Entitlement page context differs.")
+        now = instant(self.clock())
+        items = [
+            entitlement_state(row, tenant_id=tenant_id, module_id=module_id, now=now)
+            for row in rows
+        ]
+        ids = [item.id for item in items]
+        if ids != sorted(set(ids)) or after_id is not None and any(value <= after_id for value in ids):
+            raise EntitlementLifecycleOperationError("Entitlement page ordering differs.")
+        return module_id, items[:limit], ids[limit - 1] if len(ids) > limit else None
+
+
+def build_entitlement_management_reader(session):
+    from database.repositories.platform_entitlement_lifecycle import PlatformEntitlementLifecycleRepository
+
+    return EntitlementManagementReader(
+        repository=PlatformEntitlementLifecycleRepository(session),
+        admin_policy=build_platform_subscription_admin_policy(session),
+    )

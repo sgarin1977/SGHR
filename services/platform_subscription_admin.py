@@ -145,3 +145,30 @@ def build_platform_subscription_admin_policy(session):
         repository=PlatformSubscriptionAdminRepository(session),
         identity=ApiIdentityService(session),
     )
+
+
+
+class BankTransferPlanAuthorizer:
+    """Authorize reads of the shared plan catalog for bank-transfer confirmation."""
+
+    def __init__(self, policy):
+        self.policy = policy
+        self.session = policy.session
+
+    async def require_catalog_read(self, *, actor, module_code):
+        if module_code != "CONSTRUCTION":
+            return False
+        try:
+            await self.policy.require_actor(actor=actor)
+        except SubscriptionAdminDenied:
+            return False
+        return True
+
+
+def build_bank_transfer_plan_catalog(session):
+    from services.platform_subscription_plans import build_platform_subscription_plan_catalog
+
+    return build_platform_subscription_plan_catalog(
+        session,
+        authorizer=BankTransferPlanAuthorizer(build_platform_subscription_admin_policy(session)),
+    )

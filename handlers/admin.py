@@ -17,6 +17,8 @@ from database.models import (
     EventLog,
 )
 from database.session import get_session
+from handlers import platform_subscription_admin_ui as subscription_admin_ui
+from handlers import platform_manual_access_form as manual_access_form
 from handlers.admin_specialists import (
     admin_specialist_filter_keyboard,
     show_pending_specialist,
@@ -95,6 +97,8 @@ admin_router.callback_query.outer_middleware(
 admin_router.message.outer_middleware(
     AdminInterfaceLanguageMiddleware()
 )
+admin_router.callback_query.outer_middleware(subscription_admin_ui.invalidate_navigation)
+admin_router.callback_query.outer_middleware(manual_access_form.invalidate_navigation)
 
 
 normalize_language = normalize_admin_language
@@ -1577,22 +1581,27 @@ async def show_admin_panel(
         ],
     )
 
-    await state.clear()
+    async with manual_access_form.lock_for(callback.bot, user.id):
+        pending = manual_access_form.operations(await state.get_data())
+        if pending:
+            await state.set_state(None)
+            await state.set_data({manual_access_form.PENDING: pending})
+        else:
+            await state.clear()
 
     if panel.panel_type == "super_admin":
-        await send_panel(
-            format_super_admin_menu(
-                panel.payload,
-                language,
-            ),
-            reply_markup=super_admin_menu_keyboard(
-                panel.payload,
-                language,
-                show_role_switch=(
-                    panel.show_role_switch
-                ),
-            ),
+        keyboard = super_admin_menu_keyboard(
+            panel.payload, language, show_role_switch=panel.show_role_switch,
         )
+        selector = subscription_admin_ui.menu_context(callback, panel, language)
+        if selector is not None:
+            keyboard.inline_keyboard.insert(
+                0, [subscription_admin_ui.organization_button(language, selector)],
+            )
+        sent = await send_panel(format_super_admin_menu(panel.payload, language), keyboard)
+        if selector is not None:
+            selector["menu_id"] = sent.message_id
+            await state.update_data(**{subscription_admin_ui.VIEW: selector})
         return
 
     if panel.panel_type == "admin":
@@ -1824,6 +1833,21 @@ async def super_admin_panel_callback(
     state: FSMContext,
 ):
     await show_admin_panel(callback, state)
+
+
+@admin_router.callback_query(F.data.startswith(subscription_admin_ui.PREFIX))
+async def super_admin_construction_organizations(callback, state, bot=None, event_update=None):
+    await subscription_admin_ui.dispatch(callback, state, bot=bot, event_update=event_update)
+
+
+@admin_router.callback_query(F.data.startswith(manual_access_form.PREFIX))
+async def super_admin_manual_access_form(callback, state, bot=None, event_update=None):
+    await manual_access_form.dispatch(callback, state, bot=bot, event_update=event_update)
+
+
+@admin_router.message(manual_access_form.ManualAccessForm.entering_text, F.text)
+async def super_admin_manual_access_form_text(message, state, bot=None):
+    await manual_access_form.receive(message, state, bot=bot)
 
 
 @admin_router.callback_query(F.data.in_({"SA_FINANCE", "SA_REGIONS"}))

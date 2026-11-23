@@ -164,6 +164,10 @@ async def dispatch_construction(callback, state, *, entry, bot=None, event_updat
                 rows.append([InlineKeyboardButton(
                     text=stage2_tr("title", language), callback_data="C2:open",
                 )])
+                from ui.construction_subscription import tr as subscription_tr
+                rows.append([InlineKeyboardButton(
+                    text=subscription_tr("title", language), callback_data="SUB:open",
+                )])
                 from ui.construction_company_profile import tr as company_tr
                 rows.append([InlineKeyboardButton(
                     text=company_tr("button", language), callback_data="CP:open",
@@ -498,3 +502,11 @@ construction_suite_router.callback_query.outer_middleware(
     organization_templates_navigation_middleware,
 )
 construction_suite_router.include_router(construction_organization_templates_bot_router)
+
+
+from handlers.construction.construction_subscription import (
+    router as construction_subscription_router,
+    navigation_middleware as subscription_navigation_middleware,
+)
+construction_suite_router.callback_query.outer_middleware(subscription_navigation_middleware)
+construction_suite_router.include_router(construction_subscription_router)

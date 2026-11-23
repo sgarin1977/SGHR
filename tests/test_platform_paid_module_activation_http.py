@@ -1,11 +1,13 @@
 """Registered paid activation HTTP using the real local atomic workflow."""
 # CON_B014_PAID_ACTIVATION_HTTP_V1
 from dataclasses import replace
+from datetime import datetime, timedelta
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import httpx
+import jwt.api_jwt as pyjwt_impl
 import pytest
 from fastapi import Depends
 from sqlalchemy import select, update
@@ -18,7 +20,7 @@ from api.settings import ApiConfigurationError
 from api.routes import platform_paid_module_activation as routes
 from services.api_rate_limits import ApiRequestRateLimitExceededError
 from test_platform_subscription_admin import admin_case
-from test_platform_manual_module_access import access_case
+from test_platform_manual_module_access import NOW, access_case
 from test_platform_module_bank_transfer import bank_case
 from test_platform_paid_module_activation import paid_case
 from test_platform_manual_module_access_workflow import workflow_case
@@ -230,8 +232,13 @@ async def test_existing_admin_rate_limit_blocks_financial_workflow(paid_http):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["missing", "invalid", "identity_only", "valid"])
-async def test_standard_platform_bearer_is_preserved(paid_http, kind):
+@pytest.mark.parametrize("kind", ["missing", "invalid", "identity_only", "expired", "valid"])
+async def test_standard_platform_bearer_is_preserved(paid_http, kind, monkeypatch):
+    class PaidJwtDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromtimestamp(NOW.timestamp(), tz)
+
     c = paid_http
     c.app.dependency_overrides.pop(get_current_actor)
     codec = AccessTokenCodec(
@@ -244,15 +251,21 @@ async def test_standard_platform_bearer_is_preserved(paid_http, kind):
     headers = {}
     if kind == "invalid":
         headers["Authorization"] = "Bearer invalid"
-    elif kind in ("identity_only", "valid"):
+    elif kind in ("identity_only", "expired", "valid"):
+        issued_at = NOW
+        if kind == "expired":
+            issued_at -= timedelta(seconds=codec.access_ttl_seconds + 1)
         token = codec.issue_access_token(
             user_id=c.actor.user_id,
             tenant_id=None if kind == "identity_only" else c.actor.tenant_id,
+            now=issued_at,
         )
         headers["Authorization"] = "Bearer " + token
+    monkeypatch.setattr(pyjwt_impl, "datetime", PaidJwtDatetime)
     response = await post(c, headers=headers)
     assert response.status_code == (201 if kind == "valid" else 401), response.text
     if kind != "valid":
+        c.paid_workflow.create.assert_not_awaited()
         assert counts(c) == (0, 1, 0, 0)
 
 

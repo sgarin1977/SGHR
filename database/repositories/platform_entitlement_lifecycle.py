@@ -16,6 +16,28 @@ MAX_VERSION = 2**63 - 1
 
 
 class PlatformEntitlementLifecycleRepository(PlatformManualModuleAccessRepository):
+    async def list_for_management(self, *, tenant_id, module_id, after_id, limit):
+        if (
+            any(not isinstance(value, UUID) for value in (tenant_id, module_id))
+            or after_id is not None and not isinstance(after_id, UUID)
+            or type(limit) is not int or not 1 <= limit <= 21
+        ):
+            raise ValueError("Canonical entitlement page selectors are required.")
+        transaction = await self.require_runtime()
+        table = self.table
+        statement = select(*table.c).where(
+            table.c.tenant_id == tenant_id, table.c.module_id == module_id,
+            table.c.module_code == "CONSTRUCTION",
+        )
+        if after_id is not None:
+            statement = statement.where(table.c.id > after_id)
+        result = await self.session.execute(
+            statement.order_by(table.c.id).limit(limit).execution_options(autoflush=False)
+        )
+        if self.session.get_transaction() is not transaction:
+            raise ValueError("Entitlement read transaction changed.")
+        return result.mappings().all()
+
     def entitlement_for_update_statement(
         self, *, tenant_id, entitlement_id, module_id,
     ):
