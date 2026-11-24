@@ -6239,6 +6239,255 @@ class ConstructionCalculationSetting(Base):
 # onboarding_explicit_tax_profile_v1
 
 
+# CON_021_MASTER_WORK_TYPE_MODELS_V1
+class ConstructionMasterWorkType(Base):
+    __tablename__ = "master_work_types"
+    __table_args__ = (
+        UniqueConstraint("code", name="master_work_types_code_key"),
+        CheckConstraint("code = btrim(code) AND code <> ''"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, server_default=text("gen_random_uuid()"))
+    code: Mapped[str] = mapped_column(Text, nullable=False)
+    active: Mapped[bool] = mapped_column(Boolean, nullable=False)
+
+
+class ConstructionMasterWorkTypeVersion(Base):
+    __tablename__ = "master_work_type_versions"
+    __table_args__ = (
+        UniqueConstraint("master_work_type_id", "version", name="uq_con_021_master_version"),
+        UniqueConstraint("master_work_type_id", "id", name="uq_con_021_master_version_id"),
+        CheckConstraint("version > 0"),
+        CheckConstraint("btrim(category_code) <> ''"),
+        CheckConstraint("btrim(survey_phase_code) <> ''"),
+        CheckConstraint("btrim(name) <> ''"),
+        CheckConstraint("source_language ~ '^[a-z]{2,3}([-_][A-Za-z0-9]{2,6})?$'"),
+        CheckConstraint("jsonb_typeof(applicable_area_types) = 'array'"),
+        CheckConstraint("jsonb_typeof(applicable_element_types) = 'array'"),
+        CheckConstraint("appearance_rule <> 'null'::jsonb"),
+        CheckConstraint("structural_risk IN ('NONE', 'POTENTIAL', 'STRUCTURAL')"),
+        CheckConstraint("requires_engineer_rule <> 'null'::jsonb"),
+        CheckConstraint("requires_design_rule <> 'null'::jsonb"),
+        CheckConstraint("photo_policy IN ('NONE', 'OPTIONAL', 'REQUIRED')"),
+        CheckConstraint("status IN ('DRAFT', 'PUBLISHED')"),
+        CheckConstraint(
+            "(status = 'DRAFT' AND published_at IS NULL) OR "
+            "(status = 'PUBLISHED' AND published_at IS NOT NULL AND isfinite(published_at))",
+            name="ck_con_021_master_publication",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, server_default=text("gen_random_uuid()"))
+    master_work_type_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("master_work_types.id", ondelete="RESTRICT"), nullable=False,
+    )
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    category_code: Mapped[str] = mapped_column(Text, nullable=False)
+    survey_phase_code: Mapped[str] = mapped_column(Text, nullable=False)
+    name: Mapped[str] = mapped_column(Text, nullable=False)
+    source_language: Mapped[str] = mapped_column(String(10), nullable=False)
+    applicable_area_types: Mapped[list] = mapped_column(JSONB(none_as_null=True), nullable=False)
+    applicable_element_types: Mapped[list] = mapped_column(JSONB(none_as_null=True), nullable=False)
+    appearance_rule: Mapped[Optional[object]] = mapped_column(JSONB(none_as_null=True), nullable=True)
+    structural_risk: Mapped[str] = mapped_column(Text, nullable=False)
+    requires_engineer_rule: Mapped[Optional[object]] = mapped_column(JSONB(none_as_null=True), nullable=True)
+    requires_design_rule: Mapped[Optional[object]] = mapped_column(JSONB(none_as_null=True), nullable=True)
+    photo_policy: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(Text, nullable=False)
+    published_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class ConstructionMasterWorkTypeParameter(Base):
+    __tablename__ = "master_work_type_parameters"
+    __table_args__ = (
+        UniqueConstraint("work_type_version_id", "parameter_code", name="uq_con_021_master_parameter"),
+        CheckConstraint("parameter_code = btrim(parameter_code) AND parameter_code <> ''"),
+        CheckConstraint("btrim(label) <> ''"),
+        CheckConstraint(
+            "value_type IN ('NUMBER','BOOLEAN','TEXT','SINGLE_CHOICE','MULTI_CHOICE','ELEMENT','PHOTO','DOCUMENT')",
+        ),
+        CheckConstraint("btrim(unit_code) <> ''"),
+        CheckConstraint("source IN ('MEASURED','DERIVED','PROJECT','USER_CONFIRMATION')"),
+        CheckConstraint("required_rule <> 'null'::jsonb"),
+        CheckConstraint("show_if <> 'null'::jsonb"),
+        CheckConstraint("validation_schema <> 'null'::jsonb"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, server_default=text("gen_random_uuid()"))
+    work_type_version_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("master_work_type_versions.id", ondelete="RESTRICT"), nullable=False,
+    )
+    parameter_code: Mapped[str] = mapped_column(Text, nullable=False)
+    label: Mapped[str] = mapped_column(Text, nullable=False)
+    value_type: Mapped[str] = mapped_column(Text, nullable=False)
+    unit_code: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    source: Mapped[str] = mapped_column(Text, nullable=False)
+    required_rule: Mapped[object] = mapped_column(JSONB(none_as_null=True), nullable=False)
+    show_if: Mapped[Optional[object]] = mapped_column(JSONB(none_as_null=True), nullable=True)
+    validation_schema: Mapped[object] = mapped_column(JSONB(none_as_null=True), nullable=False)
+    sort_order: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
+# CON_021_ORGANIZATION_WORK_TYPE_SETTING_MODEL_V1
+class ConstructionOrganizationWorkTypeSetting(Base):
+    __tablename__ = "organization_work_type_settings"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "master_work_type_id", name="uq_con_021_org_work_type_setting"),
+        CheckConstraint(
+            "label_override IS NULL OR btrim(label_override) <> ''",
+            name="ck_con_021_work_type_setting_label",
+        ),
+        CheckConstraint("row_version > 0", name="ck_con_021_work_type_setting_version"),
+        CheckConstraint(
+            "isfinite(created_at) AND isfinite(updated_at) AND updated_at >= created_at",
+            name="ck_con_021_work_type_setting_times",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, server_default=text("gen_random_uuid()"))
+    tenant_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("tenants.id", name="fk_con_021_work_type_setting_tenant", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    master_work_type_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("master_work_types.id", name="fk_con_021_work_type_setting_master", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    display_order: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    preferred: Mapped[Optional[bool]] = mapped_column(Boolean, nullable=True)
+    label_override: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    row_version: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default=text("1"))
+    created_by: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", name="fk_con_021_work_type_setting_creator", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=text("now()"))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=text("now()"))
+
+
+# CON_021_ORGANIZATION_WORK_TYPE_MODELS_V1
+class ConstructionOrganizationWorkType(Base):
+    __tablename__ = "organization_work_types"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "code", name="uq_con_021_org_work_type_code"),
+        UniqueConstraint("tenant_id", "id", name="uq_con_021_org_work_type_id"),
+        CheckConstraint("code = btrim(code) AND code <> ''"),
+        CheckConstraint("row_version > 0"),
+        CheckConstraint(
+            "isfinite(created_at) AND isfinite(updated_at) AND updated_at >= created_at",
+            name="ck_con_021_org_work_type_times",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, server_default=text("gen_random_uuid()"))
+    tenant_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("tenants.id", ondelete="RESTRICT"), nullable=False)
+    code: Mapped[str] = mapped_column(Text, nullable=False)
+    source_master_work_type_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        ForeignKey("master_work_types.id", ondelete="RESTRICT"), nullable=True,
+    )
+    active: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    row_version: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default=text("1"))
+    created_by: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=text("now()"))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=text("now()"))
+
+
+class ConstructionOrganizationWorkTypeVersion(Base):
+    __tablename__ = "organization_work_type_versions"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["tenant_id", "organization_work_type_id"],
+            ["organization_work_types.tenant_id", "organization_work_types.id"],
+            name="fk_con_021_org_version_work_type", ondelete="RESTRICT",
+        ),
+        UniqueConstraint("tenant_id", "organization_work_type_id", "version", name="uq_con_021_org_work_type_version"),
+        UniqueConstraint("tenant_id", "id", name="uq_con_021_org_work_type_version_id"),
+        CheckConstraint("version > 0"),
+        CheckConstraint("btrim(category_code) <> ''"),
+        CheckConstraint("btrim(survey_phase_code) <> ''"),
+        CheckConstraint("btrim(name) <> ''"),
+        CheckConstraint("source_language ~ '^[a-z]{2,3}([-_][A-Za-z0-9]{2,6})?$'"),
+        CheckConstraint("jsonb_typeof(applicable_area_types) = 'array'"),
+        CheckConstraint("jsonb_typeof(applicable_element_types) = 'array'"),
+        CheckConstraint("appearance_rule <> 'null'::jsonb"),
+        CheckConstraint("structural_risk IN ('NONE', 'POTENTIAL', 'STRUCTURAL')"),
+        CheckConstraint("requires_engineer_rule <> 'null'::jsonb"),
+        CheckConstraint("requires_design_rule <> 'null'::jsonb"),
+        CheckConstraint("photo_policy IN ('NONE', 'OPTIONAL', 'REQUIRED')"),
+        CheckConstraint("row_version > 0"),
+        CheckConstraint(
+            "(status = 'DRAFT' AND published_at IS NULL) OR "
+            "(status = 'PUBLISHED' AND published_at IS NOT NULL AND isfinite(published_at))",
+            name="ck_con_021_org_work_type_publication",
+        ),
+        CheckConstraint(
+            "isfinite(created_at) AND isfinite(updated_at) AND updated_at >= created_at",
+            name="ck_con_021_org_work_type_version_times",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, server_default=text("gen_random_uuid()"))
+    tenant_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    organization_work_type_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    category_code: Mapped[str] = mapped_column(Text, nullable=False)
+    survey_phase_code: Mapped[str] = mapped_column(Text, nullable=False)
+    name: Mapped[str] = mapped_column(Text, nullable=False)
+    source_language: Mapped[str] = mapped_column(String(10), nullable=False)
+    applicable_area_types: Mapped[list] = mapped_column(JSONB(none_as_null=True), nullable=False)
+    applicable_element_types: Mapped[list] = mapped_column(JSONB(none_as_null=True), nullable=False)
+    appearance_rule: Mapped[Optional[object]] = mapped_column(JSONB(none_as_null=True), nullable=True)
+    structural_risk: Mapped[str] = mapped_column(Text, nullable=False)
+    requires_engineer_rule: Mapped[Optional[object]] = mapped_column(JSONB(none_as_null=True), nullable=True)
+    requires_design_rule: Mapped[Optional[object]] = mapped_column(JSONB(none_as_null=True), nullable=True)
+    photo_policy: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(Text, nullable=False)
+    published_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    row_version: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default=text("1"))
+    created_by: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=text("now()"))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=text("now()"))
+
+
+class ConstructionOrganizationWorkTypeParameter(Base):
+    __tablename__ = "organization_work_type_parameters"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["tenant_id", "organization_work_type_version_id"],
+            ["organization_work_type_versions.tenant_id", "organization_work_type_versions.id"],
+            name="fk_con_021_org_parameter_version", ondelete="RESTRICT",
+        ),
+        UniqueConstraint(
+            "tenant_id", "organization_work_type_version_id", "parameter_code",
+            name="uq_con_021_org_work_type_parameter",
+        ),
+        CheckConstraint("parameter_code = btrim(parameter_code) AND parameter_code <> ''"),
+        CheckConstraint("btrim(label) <> ''"),
+        CheckConstraint(
+            "value_type IN ('NUMBER','BOOLEAN','TEXT','SINGLE_CHOICE','MULTI_CHOICE','ELEMENT','PHOTO','DOCUMENT')",
+        ),
+        CheckConstraint("btrim(unit_code) <> ''"),
+        CheckConstraint("source IN ('MEASURED','DERIVED','PROJECT','USER_CONFIRMATION')"),
+        CheckConstraint("required_rule <> 'null'::jsonb"),
+        CheckConstraint("show_if <> 'null'::jsonb"),
+        CheckConstraint("validation_schema <> 'null'::jsonb"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, server_default=text("gen_random_uuid()"))
+    tenant_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    organization_work_type_version_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    parameter_code: Mapped[str] = mapped_column(Text, nullable=False)
+    label: Mapped[str] = mapped_column(Text, nullable=False)
+    value_type: Mapped[str] = mapped_column(Text, nullable=False)
+    unit_code: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    source: Mapped[str] = mapped_column(Text, nullable=False)
+    required_rule: Mapped[object] = mapped_column(JSONB(none_as_null=True), nullable=False)
+    show_if: Mapped[Optional[object]] = mapped_column(JSONB(none_as_null=True), nullable=True)
+    validation_schema: Mapped[object] = mapped_column(JSONB(none_as_null=True), nullable=False)
+    sort_order: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
 class ConstructionStarterMeasurementTemplate(Base):
     """Platform-owned starter identity; Construction runtime reads only."""
     __tablename__ = "construction_starter_measurement_templates"

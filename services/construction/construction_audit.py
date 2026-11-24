@@ -62,6 +62,14 @@ CONSTRUCTION_STAGE_2_AUDIT_EVENT_TYPES = frozenset({
 })
 
 
+CONSTRUCTION_STAGE_3_AUDIT_EVENT_TYPES = frozenset({
+    "construction_work_type_settings_updated",
+    "construction_organization_work_type_draft_created",
+    "construction_organization_work_type_draft_updated",
+    "construction_organization_work_type_published",
+})
+
+
 class ConstructionAuditContractError(
     ValueError
 ):
@@ -140,6 +148,7 @@ class ConstructionAuditLogger:
                 CONSTRUCTION_AUDIT_EVENT_TYPES
                 | CONSTRUCTION_STAGE_1A_AUDIT_EVENT_TYPES
                 | CONSTRUCTION_STAGE_2_AUDIT_EVENT_TYPES
+                | CONSTRUCTION_STAGE_3_AUDIT_EVENT_TYPES
             )
         ):
             raise ConstructionAuditContractError(
