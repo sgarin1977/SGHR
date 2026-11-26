@@ -49,6 +49,7 @@ def _time(value):
 
 
 class ConstructionSettingsKeyedWorkflow:
+    authorizer_type = ConstructionOnboardingService
     operation_namespace = "organization_work_type"
     resource_name = "organization work type"
     key_reused_error = ConstructionSettingsIdempotencyKeyReusedError
@@ -59,7 +60,7 @@ class ConstructionSettingsKeyedWorkflow:
         operation, response_status, encode_result, decode_result,
     ):
         if (
-            not isinstance(authorizer, ConstructionOnboardingService)
+            not isinstance(authorizer, self.authorizer_type)
             or authorizer.session is not session
             or not isinstance(idempotency_service, ApiIdempotencyService)
             or getattr(idempotency_service.repository, "session", None) is not session

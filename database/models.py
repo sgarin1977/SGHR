@@ -6366,6 +6366,45 @@ class ConstructionOrganizationWorkTypeSetting(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=text("now()"))
 
 
+class ConstructionOrganizationWorkItem(Base):
+    __tablename__ = "organization_work_items"
+    __table_args__ = (
+        PrimaryKeyConstraint("id", name="organization_work_items_pkey"),
+        UniqueConstraint("tenant_id", "id", name="uq_con_022_work_items_tenant_id"),
+        CheckConstraint("name ~ '[^[:space:]]'", name="ck_con_022_work_items_name"),
+        CheckConstraint("unit_code ~ '[^[:space:]]'", name="ck_con_022_work_items_unit"),
+        CheckConstraint("work_phase_code ~ '[^[:space:]]'", name="ck_con_022_work_items_phase"),
+        CheckConstraint(
+            "source_language ~ '^[a-z]{2,3}([-_][A-Za-z0-9]{2,6})?$'",
+            name="ck_con_022_work_items_language",
+        ),
+        CheckConstraint("row_version > 0", name="ck_con_022_work_items_version"),
+        CheckConstraint(
+            "isfinite(created_at) AND isfinite(updated_at) AND updated_at >= created_at",
+            name="ck_con_022_work_items_timestamps",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, server_default=text("gen_random_uuid()"))
+    tenant_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("tenants.id", name="organization_work_items_tenant_id_fkey", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    name: Mapped[str] = mapped_column(Text, nullable=False)
+    unit_code: Mapped[str] = mapped_column(Text, nullable=False)
+    work_phase_code: Mapped[str] = mapped_column(Text, nullable=False)
+    source_language: Mapped[str] = mapped_column(String(10), nullable=False)
+    active: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    row_version: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default=text("1"))
+    created_by: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", name="organization_work_items_created_by_fkey", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=text("now()"))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=text("now()"))
+    __mapper_args__ = {"version_id_col": row_version}
+
+
 # CON_021_ORGANIZATION_WORK_TYPE_MODELS_V1
 class ConstructionOrganizationWorkType(Base):
     __tablename__ = "organization_work_types"

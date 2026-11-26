@@ -129,6 +129,7 @@ def install_settings_openapi_precision(application):
         "ProjectPricingAdjustmentWriteData": "row_version",
         "ProjectPricingAdjustmentPatchRequest": "expected_row_version",
         "OrganizationWorkTypeIdentityState": "row_version",
+        "WorkItemReadData": "row_version",
         "OrganizationWorkTypeDraftVersionState": "row_version",
         "OrganizationWorkTypeDefinitionPatchRequest": "expected_row_version",
         "OrganizationWorkTypeParameterWriteRequest": "expected_row_version",

@@ -67,6 +67,8 @@ CONSTRUCTION_STAGE_3_AUDIT_EVENT_TYPES = frozenset({
     "construction_organization_work_type_draft_created",
     "construction_organization_work_type_draft_updated",
     "construction_organization_work_type_published",
+    "construction_work_item_created",
+    "construction_work_item_updated",
 })
 
 
