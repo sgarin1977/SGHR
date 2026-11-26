@@ -4,12 +4,61 @@ from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database.models import City, Country
-from services.geo_provider import GeoPlaceCandidate
+from services.geo_provider import GeoPlaceCandidate, localized_place_names
 
 
 class GeoRepository:
     def __init__(self, session: AsyncSession):
         self.session = session
+
+    async def list_active_country_names(self, *, language, excluded_country_codes=()):
+        country = Country.__table__.c
+        translation = country[f"name_{language}"].label("translated_name")
+        statement = select(country.id, country.code, country.name, translation).where(
+            country.is_active.is_(True)
+        )
+        if excluded_country_codes:
+            statement = statement.where(func.upper(func.trim(country.code)).not_in(excluded_country_codes))
+        result = await self.session.execute(statement.execution_options(autoflush=False))
+        return tuple(dict(row) for row in result.mappings())
+
+    async def list_active_place_options(
+        self, *, country_id, query, offset, limit, language=None, excluded_country_codes=(),
+    ):
+        countries, cities = Country.__table__, City.__table__
+        places = countries if country_id is None else cities
+        place = places.c
+        name = place.name
+        if country_id is not None and language is not None:
+            recorded = place.metadata["localized_names"][language].as_string()
+            name = func.coalesce(
+                func.nullif(func.trim(place[f"name_{language}"]), ""),
+                func.nullif(func.trim(recorded), ""),
+                place.name,
+            )
+
+        statement = select(place.id, name.label("name")).select_from(places).where(place.is_active.is_(True))
+        if country_id is not None:
+            statement = statement.join(countries, place.country_id == countries.c.id).where(
+                countries.c.id == country_id, countries.c.is_active.is_(True),
+            )
+        if excluded_country_codes:
+            statement = statement.where(func.upper(func.trim(countries.c.code)).not_in(excluded_country_codes))
+        if query:
+            match = name.icontains(query, autoescape=True)
+            if country_id is not None and language is not None:
+                match = or_(match, place.name.icontains(query, autoescape=True))
+            statement = statement.where(match)
+        statement = statement.order_by(func.lower(name), place.id).offset(offset).limit(limit)
+        result = await self.session.execute(statement.execution_options(autoflush=False))
+        return tuple(dict(row) for row in result.mappings())
+
+    async def get_active_country(self, country_id: UUID, *, lock=False) -> Country | None:
+        statement = select(Country).where(Country.id == country_id, Country.is_active.is_(True))
+        if lock:
+            statement = statement.with_for_update(key_share=True).execution_options(populate_existing=True)
+        result = await self.session.execute(statement)
+        return result.scalar_one_or_none()
 
     async def get_country_by_code(self, code: str) -> Country | None:
         normalized_code = (code or "").strip().upper()[:2]
@@ -295,6 +344,25 @@ class GeoRepository:
         await self.session.flush()
         return country
 
+    def _fill_city_names(self, city, candidate, *, language):
+        selected_language = self._normalize_language(language)
+        labels = localized_place_names(candidate.localized_names)
+        if candidate.provider != "nominatim":
+            labels.setdefault(selected_language, candidate.name)
+
+        metadata = city.extra_metadata or {}
+        recorded = metadata.get("localized_names")
+        recorded = recorded if isinstance(recorded, dict) else {}
+        for lang, supplied in labels.items():
+            if (getattr(city, f"name_{lang}", None) or "").strip():
+                continue
+            previous = recorded.get(lang)
+            value = previous.strip() if isinstance(previous, str) else ""
+            self._apply_localized_name(
+                city, language=lang, name=value or supplied,
+                display_name=candidate.display_name if lang == selected_language else None,
+            )
+
     async def ensure_city(
         self,
         *,
@@ -325,14 +393,7 @@ class GeoRepository:
                     candidate.longitude
                 )
 
-            self._apply_localized_name(
-                by_provider,
-                language=language,
-                name=candidate.name,
-                display_name=(
-                    candidate.display_name
-                ),
-            )
+            self._fill_city_names(by_provider, candidate, language=language)
             return by_provider
 
         by_name = (
@@ -389,14 +450,7 @@ class GeoRepository:
             if not by_name.is_active:
                 by_name.is_active = True
 
-            self._apply_localized_name(
-                by_name,
-                language=language,
-                name=candidate.name,
-                display_name=(
-                    candidate.display_name
-                ),
-            )
+            self._fill_city_names(by_name, candidate, language=language)
             return by_name
 
         city = City(
@@ -420,12 +474,7 @@ class GeoRepository:
             },
         )
 
-        self._apply_localized_name(
-            city,
-            language=language,
-            name=candidate.name,
-            display_name=candidate.display_name,
-        )
+        self._fill_city_names(city, candidate, language=language)
 
         self.session.add(city)
         await self.session.flush()

@@ -159,8 +159,14 @@ from api.routes.construction_client_link_requests import router as construction_
 from api.routes.construction_client_unlink import router as construction_client_unlink_router
 
 from api.routes.platform_telegram_binding import router as platform_telegram_binding_router
+from api.routes.marketplace_job_vacancies import bot_router as marketplace_job_bot_router
+from api.routes.marketplace_job_vacancies import router as marketplace_job_router
 from api.routes.platform_bot_entry import router as platform_bot_entry_router
+from api.routes.marketplace_job_applications import router as marketplace_job_application_router
+from api.routes.marketplace_rental_bookings import router as marketplace_rental_booking_router
+from api.routes.marketplace_rental_listings import bot_router as marketplace_rental_bot_router
 from api.routes.platform_identity import router as platform_identity_router
+from api.routes.marketplace_rental_listings import router as marketplace_rentals_router
 from api.routes.platform_organization_session import router as platform_organization_session_router
 from api.routes.platform_bot_client_links import router as platform_bot_client_links_router
 from api.routes.platform_organization_create import router as platform_organization_create_router
@@ -623,8 +629,14 @@ def create_app() -> FastAPI:
     application.include_router(platform_entitlement_lifecycle_router, prefix=API_PREFIX, tags=["Platform subscriptions"])
     install_module_entitlement_openapi_precision(application)
     application.include_router(platform_identity_router, prefix=API_PREFIX, tags=['Platform identity'])
+    application.include_router(marketplace_rentals_router, prefix=API_PREFIX, tags=["Marketplace rentals"])
     application.include_router(platform_organization_session_router, prefix=API_PREFIX, tags=['Platform organizations'])
     application.include_router(platform_bot_entry_router, prefix=API_PREFIX)
+    application.include_router(marketplace_job_router, prefix=API_PREFIX, tags=["Marketplace jobs"])
+    application.include_router(marketplace_job_bot_router, prefix=API_PREFIX)
+    application.include_router(marketplace_rental_bot_router, prefix=API_PREFIX)
+    application.include_router(marketplace_job_application_router, prefix=API_PREFIX)
+    application.include_router(marketplace_rental_booking_router, prefix=API_PREFIX)
     application.include_router(platform_bot_client_links_router, prefix=API_PREFIX)
     application.include_router(platform_organization_create_router, prefix=API_PREFIX, tags=["Platform organizations"])
     application.include_router(platform_bot_organization_create_router, prefix=API_PREFIX)

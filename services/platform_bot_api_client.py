@@ -194,6 +194,440 @@ class PlatformBotApiClient:
         )
 
 
+    async def search_job_professions(self, *, query, language):
+        from api.routes.marketplace_job_vacancies import ProfessionQuery, ProfessionResponse
+
+        criteria = ProfessionQuery(query=query, language=language)
+        result = await self._bootstrap(
+            "GET", "marketplace/job-vacancies/professions", params=criteria.model_dump(mode="json"),
+        )
+        try:
+            response = ProfessionResponse.model_validate_json(json.dumps(vars(result)))
+            if response.meta or len(response.data) > 8:
+                raise ValueError("Unexpected profession search result.")
+        except (ValueError, TypeError):
+            raise failure() from None
+        return response.data
+
+    async def search_job_vacancies(
+        self, *, country_id=None, city_id=None, profession_id=None, profession_text=None,
+        title_query=None, cursor=None, limit=20, work_mode="office",
+    ):
+        from api.routes.marketplace_job_vacancies import VacancySearchQuery, VacancySearchResponse
+
+        query = VacancySearchQuery(
+            country_id=country_id, city_id=city_id, profession_id=profession_id,
+            cursor=cursor, limit=limit, work_mode=work_mode,
+            profession_text=profession_text, title_query=title_query,
+        )
+        result = await self._bootstrap(
+            "GET", "marketplace/job-vacancies/search", params=query.model_dump(mode="json", exclude_none=True),
+        )
+        try:
+            page = VacancySearchResponse.model_validate_json(json.dumps(vars(result)))
+            if page.meta.limit != limit or len(page.data) > limit or any(
+                item.work_mode != query.work_mode or item.country_id != query.country_id or item.city_id != query.city_id
+                or (query.profession_id is not None and item.profession_id != query.profession_id)
+                for item in page.data
+            ):
+                raise ValueError("Vacancy page differs from the requested filters.")
+        except (ValueError, TypeError):
+            raise failure() from None
+        return page
+
+    async def publish_job_vacancy(
+        self, *, title, description, profession_id=None, profession_text=None,
+        country_id=None, city_id=None, work_mode="office", salary_text=None,
+        work_schedule=None, experience_years=None,
+    ):
+        from api.routes.marketplace_job_vacancies import VacancyPublicationRequest, VacancyPublicationResponse
+
+        body = VacancyPublicationRequest(
+            country_id=country_id, city_id=city_id, profession_id=profession_id,
+            title=title, description=description, work_mode=work_mode, profession_text=profession_text,
+            salary_text=salary_text, work_schedule=work_schedule, experience_years=experience_years,
+        )
+        result = await self._bootstrap("POST", "marketplace/job-vacancies/publish", json=body.model_dump(mode="json"))
+        try:
+            response = VacancyPublicationResponse.model_validate_json(json.dumps(vars(result)))
+            if response.meta or response.data.row_version != 1:
+                raise ValueError("Unexpected vacancy publication result.")
+        except (ValueError, TypeError):
+            raise failure() from None
+        return response.data
+
+    async def my_job_vacancies(self, *, language, cursor=None, limit=5):
+        from api.routes.marketplace_job_vacancies import OwnedVacancyQuery, OwnedVacancyResponse
+
+        query = OwnedVacancyQuery(language=language, cursor=cursor, limit=limit)
+        result = await self._bootstrap(
+            "GET", "marketplace/job-vacancies/mine", params=query.model_dump(mode="json", exclude_none=True),
+        )
+        try:
+            page = OwnedVacancyResponse.model_validate_json(json.dumps(vars(result)))
+            if page.meta.limit != limit or len(page.data) > limit:
+                raise ValueError("Unexpected owned vacancy page.")
+        except (ValueError, TypeError):
+            raise failure() from None
+        return page
+
+    async def change_my_job_vacancy(self, *, vacancy_id, expected_row_version, fields=None):
+        from api.routes.marketplace_job_vacancies import (
+            VacancyEditRequest, VacancyPublicationResponse, VacancyWithdrawRequest,
+        )
+
+        if not isinstance(vacancy_id, UUID):
+            raise ValueError("Invalid vacancy identifier.")
+        path = f"marketplace/job-vacancies/mine/{vacancy_id}"
+        if fields is None:
+            method, path = "POST", path + "/withdraw"
+            body = VacancyWithdrawRequest(expected_row_version=expected_row_version)
+        else:
+            method = "PATCH"
+            body = VacancyEditRequest(expected_row_version=expected_row_version, **fields)
+        result = await self._bootstrap(method, path, json=body.model_dump(mode="json"))
+        try:
+            response = VacancyPublicationResponse.model_validate_json(json.dumps(vars(result)))
+            valid_versions = {expected_row_version + 1}
+            if fields is not None:
+                valid_versions.add(expected_row_version)
+            if response.meta or response.data.id != vacancy_id or response.data.row_version not in valid_versions:
+                raise ValueError("Unexpected owned vacancy result.")
+        except (ValueError, TypeError):
+            raise failure() from None
+        return response.data
+
+    async def _job_application_request(self, method, suffix, schema, **kwargs):
+        result = await self._bootstrap(method, "marketplace/job-applications" + suffix, **kwargs)
+        try:
+            return schema.model_validate_json(json.dumps(vars(result)))
+        except (ValueError, TypeError):
+            raise failure() from None
+
+    async def submit_job_application(self, *, vacancy_id):
+        from api.routes.marketplace_job_applications import ApplicationApplyRequest, ApplicationResponse
+
+        body = ApplicationApplyRequest(vacancy_id=vacancy_id)
+        response = await self._job_application_request(
+            "POST", "", ApplicationResponse, json=body.model_dump(mode="json"),
+        )
+        if response.data.vacancy_id != body.vacancy_id or response.data.viewer_role != "applicant":
+            raise failure()
+        return response.data
+
+    async def job_applications(self, *, role, cursor=None, limit=5):
+        from api.routes.marketplace_job_applications import ApplicationListQuery, ApplicationListResponse
+
+        query = ApplicationListQuery(role=role, cursor=cursor, limit=limit)
+        response = await self._job_application_request(
+            "GET", "", ApplicationListResponse, params=query.model_dump(mode="json", exclude_none=True),
+        )
+        if len(response.data) > query.limit or any(item.viewer_role != query.role for item in response.data):
+            raise failure()
+        return response
+
+    async def job_application(self, *, application_id):
+        from api.routes.marketplace_job_applications import ApplicationResponse
+
+        if not isinstance(application_id, UUID):
+            raise ValueError("Invalid application identifier.")
+        response = await self._job_application_request("GET", f"/{application_id}", ApplicationResponse)
+        if response.data.id != application_id:
+            raise failure()
+        return response.data
+
+    async def decide_job_application(self, *, application_id, expected_row_version, decision):
+        from api.routes.marketplace_job_applications import ApplicationDecisionInput, ApplicationResponse
+
+        if not isinstance(application_id, UUID):
+            raise ValueError("Invalid application identifier.")
+        body = ApplicationDecisionInput(expected_row_version=expected_row_version, decision=decision)
+        response = await self._job_application_request(
+            "POST", f"/{application_id}/decision", ApplicationResponse, json=body.model_dump(mode="json"),
+        )
+        if (
+            response.data.id != application_id or response.data.viewer_role != "employer"
+            or response.data.row_version != expected_row_version + 1 or response.data.status != decision
+        ):
+            raise failure()
+        return response.data
+
+    async def job_application_messages(self, *, application_id, before_id=None, limit=6):
+        from api.routes.marketplace_job_applications import ApplicationMessageListResponse, ApplicationMessageQuery
+
+        if not isinstance(application_id, UUID):
+            raise ValueError("Invalid application identifier.")
+        query = ApplicationMessageQuery(before_id=before_id, limit=limit)
+        response = await self._job_application_request(
+            "GET", f"/{application_id}/messages", ApplicationMessageListResponse,
+            params=query.model_dump(mode="json", exclude_none=True),
+        )
+        cursor = response.meta.next_before_id
+        if len(response.data) > query.limit or (
+            cursor is not None and (not response.data or cursor != response.data[0].id)
+        ):
+            raise failure()
+        return response
+
+    async def send_job_application_message(self, *, application_id, message_id, body):
+        from api.routes.marketplace_job_applications import ApplicationMessageInput, ApplicationMessageResponse
+
+        if not isinstance(application_id, UUID):
+            raise ValueError("Invalid application identifier.")
+        message = ApplicationMessageInput(message_id=message_id, body=body)
+        response = await self._job_application_request(
+            "POST", f"/{application_id}/messages", ApplicationMessageResponse, json=message.model_dump(mode="json"),
+        )
+        if response.data.id != message.message_id or response.data.body != message.body:
+            raise failure()
+        return response.data
+
+    async def rental_listing_detail(self, *, listing_id):
+        from api.routes.marketplace_rental_listings import RentalListingDetailResponse
+
+        if not isinstance(listing_id, UUID):
+            raise ValueError("Rental listing identifier must be a UUID.")
+        result = await self._bootstrap("GET", "marketplace/rental-listings/details/" + str(listing_id))
+        try:
+            parsed = RentalListingDetailResponse.model_validate_json(json.dumps({
+                "data": result.data, "meta": result.meta, "request_id": result.request_id,
+            }))
+            if parsed.meta or parsed.data.id != listing_id:
+                raise ValueError("Unexpected rental listing.")
+        except (ValueError, TypeError):
+            raise failure() from None
+        return parsed.data
+
+    async def publish_rental(
+        self, *, country_id, city_id, property_type, rental_term, description=None, public_contact=None,
+    ):
+        from api.routes.marketplace_rental_listings import PublishRentalRequest, RentalPublicationResponse
+
+        body = PublishRentalRequest(
+            country_id=country_id, city_id=city_id, property_type=property_type,
+            rental_term=rental_term, description=description, public_contact=public_contact,
+        )
+        result = await self._bootstrap(
+            "POST", "marketplace/rental-listings/publish",
+            json=body.model_dump(mode="json", exclude_none=True),
+        )
+        try:
+            parsed = RentalPublicationResponse.model_validate_json(json.dumps({
+                "data": result.data, "meta": result.meta, "request_id": result.request_id,
+            }))
+            if parsed.meta or parsed.data.row_version != 1:
+                raise ValueError("Unexpected rental publication result.")
+        except (TypeError, ValueError):
+            raise failure() from None
+        return parsed.data
+
+    async def search_rentals(
+        self, *, country_id, city_id, property_type=None, rental_term=None, cursor=None, limit=5,
+    ):
+        from api.routes.marketplace_rental_listings import RentalSearchQuery, RentalSearchResponse
+
+        query = RentalSearchQuery(
+            country_id=country_id, city_id=city_id, property_type=property_type,
+            rental_term=rental_term, cursor=cursor, limit=limit,
+        )
+        result = await self._bootstrap(
+            "GET", "marketplace/rental-listings/search",
+            params=query.model_dump(mode="json", exclude_none=True),
+        )
+        try:
+            page = RentalSearchResponse.model_validate_json(json.dumps({
+                "data": result.data, "meta": result.meta, "request_id": result.request_id,
+            }))
+            if page.meta.limit != query.limit or len(page.data) > query.limit or any(
+                item.country_id != query.country_id or item.city_id != query.city_id
+                or (query.property_type is not None and item.property_type != query.property_type)
+                or (query.rental_term is not None and item.rental_term != query.rental_term)
+                for item in page.data
+            ):
+                raise ValueError("Unexpected rental search page.")
+        except (ValueError, TypeError):
+            raise failure() from None
+        return page
+
+    async def change_my_rental_listing(self, *, listing_id, expected_row_version, fields=None):
+        from api.routes.marketplace_rental_listings import (
+            EditRentalRequest, RentalPublicationResponse, WithdrawRentalRequest,
+        )
+
+        path = f"marketplace/rental-listings/mine/{listing_id}"
+        if fields is None:
+            body = WithdrawRentalRequest(expected_row_version=expected_row_version)
+            method, path = "POST", path + "/withdraw"
+        else:
+            body = EditRentalRequest(expected_row_version=expected_row_version, **fields)
+            method = "PATCH"
+        result = await self._bootstrap(method, path, json=body.model_dump(mode="json"))
+        try:
+            parsed = RentalPublicationResponse.model_validate(vars(result))
+            if parsed.data.id != listing_id or parsed.data.row_version != expected_row_version + 1:
+                raise ValueError("Unexpected rental listing version.")
+        except ValueError:
+            raise failure() from None
+        return parsed.data
+
+    async def rental_bookings(self, *, role, cursor=None, limit=5):
+        from api.routes.marketplace_rental_bookings import BookingListResponse, BookingQuery
+
+        query = BookingQuery(role=role, cursor=cursor, limit=limit)
+        result = await self._bootstrap(
+            "GET", "marketplace/rental-bookings", params=query.model_dump(mode="json", exclude_none=True),
+        )
+        try:
+            page = BookingListResponse.model_validate(vars(result))
+            if len(page.data) > limit or any(item.viewer_role != role for item in page.data):
+                raise ValueError("Unexpected booking page.")
+        except ValueError:
+            raise failure() from None
+        return page
+
+    async def request_rental_booking(self, *, booking_id, listing_id, check_in, check_out):
+        from api.routes.marketplace_rental_bookings import BookingRequestInput, BookingResponse
+
+        request = BookingRequestInput(
+            booking_id=booking_id, listing_id=listing_id, check_in=check_in, check_out=check_out,
+        )
+        result = await self._bootstrap("POST", "marketplace/rental-bookings", json=request.model_dump(mode="json"))
+        try:
+            booking = BookingResponse.model_validate(vars(result)).data
+            if (
+                booking.viewer_role != "guest" or booking.listing_id != listing_id
+                or booking.check_in != request.check_in or booking.check_out != request.check_out
+            ):
+                raise ValueError("Unexpected booking request.")
+        except ValueError:
+            raise failure() from None
+        return booking
+
+    async def decide_rental_booking(self, *, booking_id, expected_row_version, decision):
+        from api.routes.marketplace_rental_bookings import BookingDecisionInput, BookingResponse
+
+        request = BookingDecisionInput(expected_row_version=expected_row_version, decision=decision)
+        result = await self._bootstrap(
+            "POST", f"marketplace/rental-bookings/{booking_id}/decision", json=request.model_dump(mode="json"),
+        )
+        try:
+            booking = BookingResponse.model_validate(vars(result)).data
+            if (
+                booking.id != booking_id or booking.viewer_role != "owner" or booking.status != decision
+                or booking.row_version != expected_row_version + 1
+            ):
+                raise ValueError("Unexpected booking decision.")
+        except ValueError:
+            raise failure() from None
+        return booking
+
+    async def rental_booking(self, *, booking_id):
+        from api.routes.marketplace_rental_bookings import BookingResponse
+
+        result = await self._bootstrap("GET", f"marketplace/rental-bookings/{booking_id}")
+        try:
+            item = BookingResponse.model_validate(vars(result)).data
+            if item.id != booking_id:
+                raise ValueError("Unexpected booking identifier.")
+        except ValueError:
+            raise failure() from None
+        return item
+
+    async def rental_booking_messages(self, *, booking_id, before_id=None, limit=6):
+        from api.routes.marketplace_rental_bookings import MessageListResponse, MessageQuery
+
+        query = MessageQuery(before_id=before_id, limit=limit)
+        result = await self._bootstrap(
+            "GET", f"marketplace/rental-bookings/{booking_id}/messages",
+            params=query.model_dump(mode="json", exclude_none=True),
+        )
+        try:
+            page = MessageListResponse.model_validate(vars(result))
+            if len(page.data) > limit:
+                raise ValueError("Unexpected booking chat page.")
+        except ValueError:
+            raise failure() from None
+        return page
+
+    async def send_rental_booking_message(self, *, booking_id, message_id, body):
+        from api.routes.marketplace_rental_bookings import BookingMessageInput, MessageResponse
+
+        message = BookingMessageInput(message_id=message_id, body=body)
+        result = await self._bootstrap(
+            "POST", f"marketplace/rental-bookings/{booking_id}/messages", json=message.model_dump(mode="json"),
+        )
+        try:
+            item = MessageResponse.model_validate(vars(result)).data
+            if item.id != message_id:
+                raise ValueError("Unexpected booking message identifier.")
+        except ValueError:
+            raise failure() from None
+        return item
+
+    async def my_rental_listings(self, *, language, cursor=None, limit=5):
+        from api.routes.marketplace_rental_listings import OwnedRentalListingQuery, OwnedRentalListingResponse
+
+        query = OwnedRentalListingQuery(language=language, cursor=cursor, limit=limit)
+        result = await self._bootstrap(
+            "GET", "marketplace/rental-listings/mine",
+            params=query.model_dump(mode="json", exclude_none=True),
+        )
+        try:
+            page = OwnedRentalListingResponse.model_validate({
+                "data": result.data, "meta": result.meta, "request_id": result.request_id,
+            })
+            if page.meta.limit != limit or len(page.data) > limit:
+                raise ValueError("Unexpected owned rental listing page.")
+        except ValueError:
+            raise failure() from None
+        return page
+
+    async def rental_locations(self, *, country_id=None, q=None, cursor=None, limit=8, language=None):
+        from api.routes.marketplace_rental_listings import BotRentalLocationQuery, RentalLocationResponse
+
+        query = BotRentalLocationQuery(
+            country_id=country_id, q=q, cursor=cursor, limit=limit, language=language,
+        )
+        result = await self._bootstrap(
+            "GET", "marketplace/rental-listings/locations",
+            params=query.model_dump(mode="json", exclude_none=True),
+        )
+        try:
+            parsed = RentalLocationResponse.model_validate({
+                "data": result.data, "meta": result.meta, "request_id": result.request_id,
+            })
+            if parsed.meta.limit != limit or len(parsed.data) > limit:
+                raise ValueError("Unexpected rental location page.")
+        except ValueError:
+            raise failure() from None
+        return parsed
+
+    async def discover_rental_cities(self, *, country_id, query, language):
+        from api.routes.marketplace_rental_listings import (
+            RentalCityDiscoveryQuery, RentalCityDiscoveryResponse,
+        )
+
+        filters = RentalCityDiscoveryQuery(country_id=country_id, query=query, language=language)
+        result = await self._bootstrap(
+            "GET", "marketplace/rental-listings/city-candidates", params=filters.model_dump(mode="json"),
+        )
+        try:
+            return RentalCityDiscoveryResponse.model_validate(vars(result)).data
+        except ValueError:
+            raise failure() from None
+
+    async def confirm_rental_city(self, *, country_id, query, language, key):
+        from api.routes.marketplace_rental_listings import RentalCitySelection, RentalCitySelectionResponse
+
+        form = RentalCitySelection(country_id=country_id, query=query, language=language, key=key)
+        result = await self._bootstrap(
+            "POST", "marketplace/rental-listings/city-selection", json=form.model_dump(mode="json"),
+        )
+        try:
+            return RentalCitySelectionResponse.model_validate(vars(result)).data
+        except ValueError:
+            raise failure() from None
+
     async def organizations(self, *, after=None, limit=10):
         if type(limit) is not int or not 1 <= limit <= 20:
             raise ValueError("Organization limit must be between 1 and 20.")

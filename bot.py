@@ -22,6 +22,7 @@ from config import (
 )
 from logger import configure_logging
 from handlers.start import start_router
+from handlers.marketplace_rental import rental_navigation_middleware, router as marketplace_rental_router
 from handlers.construction.construction_suite import construction_suite_router
 from handlers.platform_telegram_binding import platform_telegram_binding_router
 from handlers.legal import legal_router
@@ -122,6 +123,8 @@ async def main():
 
     bot = Bot(token=BOT_TOKEN)
     dp = Dispatcher()
+    dp.callback_query.outer_middleware(rental_navigation_middleware)
+    dp.message.outer_middleware(rental_navigation_middleware)
     from handlers.platform_organization_create import organization_navigation_middleware
     dp.callback_query.outer_middleware(organization_navigation_middleware)
     from handlers.construction.construction_project_catalog import catalog_navigation_middleware
@@ -147,6 +150,7 @@ async def main():
 
     dp.include_router(platform_telegram_binding_router)
     dp.include_router(start_router)
+    dp.include_router(marketplace_rental_router)
     dp.include_router(construction_suite_router)
     dp.include_router(legal_router)
     dp.include_router(specialist_form_router)

@@ -784,6 +784,197 @@ class City(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow_naive)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow_naive)
 
+class MarketplaceJobVacancy(Base):
+    __tablename__ = "marketplace_job_vacancies"
+    __table_args__ = (
+        CheckConstraint(
+            "profession_text IS NULL OR (profession_id IS NULL "
+            "AND char_length(profession_text) <= 100 AND profession_text ~ '[^[:space:]]')",
+            name="marketplace_job_vacancy_profession_ck",
+        ),
+        CheckConstraint(
+            "char_length(title) <= 160 AND title ~ '[^[:space:]]'",
+            name="marketplace_job_vacancy_title_ck",
+        ),
+        CheckConstraint(
+            "char_length(description) <= 4000 AND description ~ '[^[:space:]]'",
+            name="marketplace_job_vacancy_description_ck",
+        ),
+        CheckConstraint(
+            "salary_text IS NULL OR (char_length(salary_text) <= 120 AND salary_text ~ '[^[:space:]]')",
+            name="marketplace_job_vacancy_salary_ck",
+        ),
+        CheckConstraint(
+            "work_schedule IS NULL OR (char_length(work_schedule) <= 300 AND work_schedule ~ '[^[:space:]]')",
+            name="marketplace_job_vacancy_schedule_ck",
+        ),
+        CheckConstraint(
+            "experience_years IS NULL OR experience_years >= 0",
+            name="marketplace_job_vacancy_experience_ck",
+        ),
+        CheckConstraint("status IN ('published', 'withdrawn')", name="marketplace_job_vacancy_status_ck"),
+        CheckConstraint("row_version > 0", name="marketplace_job_vacancy_version_ck"),
+        CheckConstraint(
+            "isfinite(created_at) AND isfinite(updated_at) AND updated_at >= created_at",
+            name="marketplace_job_vacancy_timestamps_ck",
+        ),
+        Index(
+            "marketplace_job_vacancies_search_idx", "city_id", text("created_at DESC"), text("id DESC"),
+            postgresql_where=text("status = 'published'"),
+        ),
+        Index(
+            "marketplace_job_vacancies_owner_idx", "owner_user_id", text("created_at DESC"), text("id DESC"),
+            postgresql_where=text("status = 'published'"),
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, server_default=text("gen_random_uuid()"))
+    owner_user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    city_id: Mapped[Optional[uuid.UUID]] = mapped_column(ForeignKey("cities.id", ondelete="RESTRICT"))
+    profession_id: Mapped[Optional[uuid.UUID]] = mapped_column(ForeignKey("professions.id", ondelete="RESTRICT"))
+    profession_text: Mapped[Optional[str]] = mapped_column(Text)
+    title: Mapped[str] = mapped_column(Text)
+    description: Mapped[str] = mapped_column(Text)
+    salary_text: Mapped[Optional[str]] = mapped_column(Text)
+    work_schedule: Mapped[Optional[str]] = mapped_column(Text)
+    experience_years: Mapped[Optional[int]] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(Text)
+    row_version: Mapped[int] = mapped_column(BigInteger, server_default=text("1"))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
+
+
+class MarketplaceJobApplication(Base):
+    __tablename__ = "marketplace_job_applications"
+    __table_args__ = (
+        UniqueConstraint("vacancy_id", "applicant_user_id", name="marketplace_job_applications_one_per_candidate"),
+        CheckConstraint("status IN ('pending', 'accepted', 'declined')", name="marketplace_job_applications_status_ck"),
+        CheckConstraint("row_version > 0", name="marketplace_job_applications_version_ck"),
+        CheckConstraint(
+            "isfinite(created_at) AND isfinite(updated_at) AND updated_at >= created_at",
+            name="marketplace_job_applications_dates_ck",
+        ),
+        Index("marketplace_job_applications_applicant_idx", "applicant_user_id", text("created_at DESC"), text("id DESC")),
+        Index("marketplace_job_applications_vacancy_idx", "vacancy_id", text("created_at DESC"), text("id DESC")),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, server_default=text("gen_random_uuid()"))
+    vacancy_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("marketplace_job_vacancies.id", ondelete="CASCADE"))
+    applicant_user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    status: Mapped[str] = mapped_column(Text)
+    row_version: Mapped[int] = mapped_column(BigInteger, server_default=text("1"))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
+
+
+class MarketplaceJobApplicationMessage(Base):
+    __tablename__ = "marketplace_job_application_messages"
+    __table_args__ = (
+        CheckConstraint("sender_role IN ('applicant', 'employer')", name="marketplace_job_application_messages_sender_ck"),
+        CheckConstraint(
+            "char_length(body) <= 4000 AND body ~ '[^[:space:]]'",
+            name="marketplace_job_application_messages_body_ck",
+        ),
+        CheckConstraint("isfinite(created_at)", name="marketplace_job_application_messages_date_ck"),
+        Index("marketplace_job_application_messages_timeline_idx", "application_id", "created_at", "id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, server_default=text("gen_random_uuid()"))
+    application_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("marketplace_job_applications.id", ondelete="CASCADE"))
+    sender_role: Mapped[str] = mapped_column(Text)
+    body: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
+
+
+class MarketplaceRentalListing(Base):
+    __tablename__ = "marketplace_rental_listings"
+    __table_args__ = (
+        CheckConstraint("property_type ~ '^[a-z][a-z0-9_]{0,63}$'"),
+        CheckConstraint(
+            "rental_term IN ('under_one_month', 'one_to_under_three_months', 'three_months_to_one_year')"
+        ),
+        CheckConstraint("description IS NULL OR btrim(description) <> ''"),
+        CheckConstraint("public_contact IS NULL OR btrim(public_contact) <> ''"),
+        CheckConstraint("status IN ('published', 'withdrawn')"),
+        CheckConstraint("row_version > 0"),
+        CheckConstraint("isfinite(created_at) AND isfinite(updated_at) AND updated_at >= created_at"),
+        Index(
+            "idx_marketplace_rental_published_city",
+            "city_id", text("created_at DESC"), text("id DESC"),
+            postgresql_where=text("status = 'published'"),
+        ),
+        Index(
+            "idx_marketplace_rental_owner",
+            "owner_user_id", text("created_at DESC"), text("id DESC"),
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, server_default=text("gen_random_uuid()"))
+    owner_user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    city_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("cities.id", ondelete="RESTRICT"), nullable=False)
+    property_type: Mapped[str] = mapped_column(Text, nullable=False)
+    rental_term: Mapped[str] = mapped_column(Text, nullable=False)
+    description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    public_contact: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(Text, nullable=False)
+    row_version: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default=text("1"))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=text("now()"))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=text("now()"))
+
+
+class MarketplaceRentalBooking(Base):
+    __tablename__ = "marketplace_rental_bookings"
+    __table_args__ = (
+        CheckConstraint("guest_user_id <> owner_user_id", name="rental_booking_different_participants"),
+        CheckConstraint(
+            "isfinite(check_in) AND isfinite(check_out) AND check_in < check_out",
+            name="rental_booking_valid_dates",
+        ),
+        CheckConstraint(
+            "status IN ('pending', 'confirmed', 'declined', 'cancelled')",
+            name="rental_booking_valid_status",
+        ),
+        CheckConstraint("row_version > 0", name="rental_booking_positive_version"),
+        ExcludeConstraint(
+            ("listing_id", "="), (text("daterange(check_in, check_out, '[)')"), "&&"),
+            using="gist", where=text("status = 'confirmed'"), name="rental_booking_no_confirmed_overlap",
+        ),
+        Index(
+            "uq_rental_booking_active_exact_request", "listing_id", "guest_user_id", "check_in", "check_out",
+            unique=True, postgresql_where=text("status IN ('pending', 'confirmed')"),
+        ),
+        Index("idx_rental_booking_guest", "guest_user_id", text("created_at DESC"), text("id DESC")),
+        Index("idx_rental_booking_owner", "owner_user_id", text("created_at DESC"), text("id DESC")),
+        Index("idx_rental_booking_listing", "listing_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, server_default=text("gen_random_uuid()"))
+    listing_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("marketplace_rental_listings.id", ondelete="CASCADE"))
+    guest_user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    owner_user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    check_in: Mapped[date] = mapped_column(Date)
+    check_out: Mapped[date] = mapped_column(Date)
+    status: Mapped[str] = mapped_column(Text)
+    row_version: Mapped[int] = mapped_column(BigInteger, server_default=text("1"))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
+
+
+class MarketplaceRentalBookingMessage(Base):
+    __tablename__ = "marketplace_rental_booking_messages"
+    __table_args__ = (
+        CheckConstraint("sender_role IN ('guest', 'owner')", name="rental_booking_message_valid_sender"),
+        CheckConstraint("length(btrim(body)) > 0 AND length(body) <= 4000", name="rental_booking_message_valid_body"),
+        Index("idx_rental_booking_message_timeline", "booking_id", "created_at", "id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, server_default=text("gen_random_uuid()"))
+    booking_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("marketplace_rental_bookings.id", ondelete="CASCADE"))
+    sender_role: Mapped[str] = mapped_column(Text)
+    body: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
+
+
 class UserLocation(Base):
     __tablename__ = "user_locations"
 

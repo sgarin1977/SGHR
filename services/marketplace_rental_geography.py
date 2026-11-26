@@ -1,0 +1,137 @@
+"""Read the Platform geography used in rental filters and publication."""
+from dataclasses import dataclass
+from functools import lru_cache
+import gettext
+from uuid import UUID
+
+import pycountry
+from pydantic import BaseModel
+
+from database.repositories.geo_repository import GeoRepository
+from database.repositories.marketplace_rental_listings import RENTAL_EXCLUDED_COUNTRY_CODES
+from services.api_platform_principal import ApiPlatformPrincipal
+from services.geo_provider import NominatimGeoProvider
+
+
+@lru_cache(maxsize=8)
+def translated_country_names(language):
+    catalog = gettext.translation(
+        "iso3166-1", pycountry.LOCALES_DIR, languages=[language], fallback=True,
+    )
+    names = {}
+    for country in pycountry.countries:
+        label = catalog.gettext(country.name)
+        if language == "en" or label != country.name:
+            names[country.alpha_2] = label
+    return names
+
+
+def localized_country_options(rows, *, language, query, offset, limit):
+    names = translated_country_names(language)
+    needle = (query or "").casefold()
+    options = []
+    for row in rows:
+        preferred = (row["translated_name"] or "").strip()
+        canonical = row["name"]
+        label = preferred or names.get(row["code"].strip().upper()) or canonical
+        if needle and needle not in label.casefold() and needle not in canonical.casefold():
+            continue
+        options.append({"id": row["id"], "name": label})
+    options.sort(key=lambda item: (item["name"].casefold(), item["id"]))
+    return options[offset:offset + limit]
+
+
+class RentalLocationItem(BaseModel):
+    id: UUID
+    name: str
+
+
+@dataclass(frozen=True)
+class RentalLocationPage:
+    items: tuple[RentalLocationItem, ...]
+    next_page: int | None
+
+
+class RentalCityCandidate(BaseModel):
+    key: str
+    label: str
+
+
+class MarketplaceRentalLocationService:
+    def __init__(self, session):
+        self.repository = GeoRepository(session)
+
+    async def _search_external_cities(self, *, country_id, query, language):
+        country = await self.repository.get_active_country(country_id)
+        code = country.code.strip().upper() if country else ""
+        if not code or code in RENTAL_EXCLUDED_COUNTRY_CODES:
+            return code, {}
+        matches = await NominatimGeoProvider().search(
+            query=query, language=language, country_code=code, limit=5,
+        )
+        candidates = {}
+        for place in matches:
+            if (
+                place.country_code != code or place.osm_type not in ("node", "way", "relation")
+                or not place.osm_id or not place.osm_id.isascii() or not place.osm_id.isdecimal()
+                or not (-90 <= place.latitude <= 90 and -180 <= place.longitude <= 180)
+            ):
+                continue
+            candidates.setdefault(f"{place.osm_type}:{place.osm_id}", place)
+        return code, candidates
+
+    async def discover_cities(self, *, principal, country_id, query, language):
+        if not isinstance(principal, ApiPlatformPrincipal):
+            raise PermissionError("Marketplace user is unavailable.")
+        _, candidates = await self._search_external_cities(
+            country_id=country_id, query=query, language=language,
+        )
+        return tuple(
+            RentalCityCandidate(key=key, label=place.display_name[:160])
+            for key, place in candidates.items()
+        )
+
+    async def confirm_city(self, *, principal, country_id, query, language, key):
+        if not isinstance(principal, ApiPlatformPrincipal):
+            raise PermissionError("Marketplace user is unavailable.")
+        code, candidates = await self._search_external_cities(
+            country_id=country_id, query=query, language=language,
+        )
+        place = candidates.get(key)
+        if place is None:
+            raise ValueError("City result is unavailable.")
+        country = await self.repository.get_active_country(country_id, lock=True)
+        if country is None or country.code.strip().upper() != code:
+            raise ValueError("Country is unavailable.")
+        city = await self.repository.ensure_city(country=country, candidate=place, language=language)
+        if city.country_id != country_id:
+            raise ValueError("City belongs to another country.")
+        name = (getattr(city, f"name_{language}", None) or "").strip() or city.name
+        result = RentalLocationItem(id=city.id, name=name)
+        await self.repository.session.commit()
+        return result
+
+    async def read(self, *, principal, country_id, query, page, limit, language=None):
+        if not isinstance(principal, ApiPlatformPrincipal):
+            raise PermissionError("Marketplace user is unavailable.")
+        if type(page) is not int or type(limit) is not int or not 1 <= limit <= 50:
+            raise ValueError("Invalid rental geography page.")
+        if not 0 <= page < (2**63 - 1) // limit:
+            raise ValueError("Invalid rental geography page.")
+        offset = page * limit
+        if country_id is None and language is not None:
+            rows = await self.repository.list_active_country_names(
+                language=language, excluded_country_codes=RENTAL_EXCLUDED_COUNTRY_CODES,
+            )
+            rows = localized_country_options(
+                rows, language=language, query=query, offset=offset, limit=limit + 1,
+            )
+        else:
+            rows = await self.repository.list_active_place_options(
+                country_id=country_id, query=query, offset=offset, limit=limit + 1,
+                language=language, excluded_country_codes=RENTAL_EXCLUDED_COUNTRY_CODES,
+            )
+        return RentalLocationPage(
+            items=tuple(RentalLocationItem.model_validate(row) for row in rows[:limit]),
+            next_page=page + 1 if len(rows) > limit else None,
+        )

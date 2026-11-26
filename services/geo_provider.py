@@ -1,7 +1,10 @@
 import os
+from asyncio import Lock, sleep, wait_for
+from contextlib import asynccontextmanager
+from urllib.parse import urlsplit
 from collections import OrderedDict
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from math import asin, cos, radians, sin, sqrt
 from time import monotonic
 from typing import Any
@@ -35,6 +38,28 @@ _GEO_RESPONSE_CACHE: OrderedDict[
     ],
     tuple[float, Any],
 ] = OrderedDict()
+
+
+_public_geo_lock = Lock()
+_next_public_geo_request = 0.0
+
+
+@asynccontextmanager
+async def geocoding_request_slot(base_url):
+    global _next_public_geo_request
+    if urlsplit(base_url).hostname != "nominatim.openstreetmap.org":
+        yield
+        return
+    try:
+        await wait_for(_public_geo_lock.acquire(), timeout=3)
+    except TimeoutError:
+        raise GeoProviderError("Public geocoder is busy.") from None
+    try:
+        await sleep(max(0.0, _next_public_geo_request - monotonic()))
+        _next_public_geo_request = monotonic() + 1.0
+        yield
+    finally:
+        _public_geo_lock.release()
 
 
 def clear_geo_response_cache() -> None:
@@ -73,6 +98,20 @@ class GeoProviderError(Exception):
     pass
 
 
+CITY_NAME_LANGUAGES = ("de", "en", "es", "nl", "pl", "pt", "ru", "uk")
+
+
+def localized_place_names(raw, *, prefix=""):
+    if not isinstance(raw, dict):
+        return {}
+    names = {}
+    for language in CITY_NAME_LANGUAGES:
+        value = raw.get(prefix + language)
+        if isinstance(value, str) and value.strip():
+            names[language] = value.strip()
+    return names
+
+
 @dataclass(frozen=True)
 class GeoPlaceCandidate:
     name: str
@@ -86,6 +125,7 @@ class GeoPlaceCandidate:
     osm_type: str | None = None
     osm_id: str | None = None
     place_type: str | None = None
+    localized_names: dict[str, str] = field(default_factory=dict)
 
     def to_state(self) -> dict[str, Any]:
         return {
@@ -100,6 +140,7 @@ class GeoPlaceCandidate:
             "osm_type": self.osm_type,
             "osm_id": self.osm_id,
             "place_type": self.place_type,
+            "localized_names": dict(self.localized_names),
         }
 
 
@@ -121,6 +162,7 @@ class GeoPlaceCandidate:
             osm_type=str(data["osm_type"]) if data.get("osm_type") is not None else None,
             osm_id=str(data["osm_id"]) if data.get("osm_id") is not None else None,
             place_type=str(data["place_type"]) if data.get("place_type") is not None else None,
+            localized_names=localized_place_names(data.get("localized_names")),
         )
 
 def distance_km(
@@ -177,6 +219,7 @@ class NominatimGeoProvider:
         query: str,
         language: str = "ru",
         limit: int = 5,
+        country_code: str | None = None,
     ) -> list[GeoPlaceCandidate]:
         normalized_query = (query or "").strip()
         if len(normalized_query) < 2:
@@ -188,10 +231,12 @@ class NominatimGeoProvider:
                 "q": normalized_query,
                 "format": "jsonv2",
                 "addressdetails": 1,
+                "namedetails": 1,
                 "dedupe": 1,
                 "limit": max(1, min(int(limit), 10)),
                 "featuretype": "settlement",
                 "accept-language": language,
+                **({"countrycodes": country_code.lower()} if country_code else {}),
             },
         )
 
@@ -200,9 +245,23 @@ class NominatimGeoProvider:
 
         candidates = []
         for item in payload:
+            if not isinstance(item, dict):
+                continue
             candidate = self._candidate_from_payload(item)
-            if candidate:
-                candidates.append(candidate)
+            if candidate is None:
+                continue
+            if country_code is not None:
+                place_type = item.get("addresstype") or candidate.place_type
+                if (
+                    candidate.country_code != country_code.upper()
+                    or place_type not in ("city", "town", "village", "hamlet")
+                ):
+                    continue
+                details = item.get("namedetails")
+                canonical = details.get("name") if isinstance(details, dict) else None
+                name = canonical.strip() if isinstance(canonical, str) else ""
+                candidate = replace(candidate, name=name or candidate.name, place_type=place_type)
+            candidates.append(candidate)
 
         return candidates
     
@@ -220,6 +279,7 @@ class NominatimGeoProvider:
                 "lon": longitude,
                 "format": "jsonv2",
                 "addressdetails": 1,
+                "namedetails": 1,
                 "zoom": 10,
                 "accept-language": language,
             },
@@ -252,6 +312,7 @@ class NominatimGeoProvider:
             params={
                 "format": "jsonv2",
                 "addressdetails": 1,
+                "namedetails": 1,
                 "limit": max(limit * 4, 12),
                 "accept-language": language,
                 "dedupe": 1,
@@ -361,15 +422,16 @@ class NominatimGeoProvider:
                 self.client
                 or _get_geo_http_client()
             )
-            response = await client.get(
-                f"{self.base_url}{path}",
-                params=params,
-                headers=headers,
-                timeout=self.timeout_seconds,
-            )
+            async with geocoding_request_slot(self.base_url):
+                response = await client.get(
+                    f"{self.base_url}{path}",
+                    params=params,
+                    headers=headers,
+                    timeout=self.timeout_seconds,
+                )
             response.raise_for_status()
             payload = response.json()
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, ValueError) as exc:
             raise GeoProviderError(
                 f"Nominatim request failed: {exc}"
             ) from exc
@@ -428,6 +490,7 @@ class NominatimGeoProvider:
             osm_type=str(payload["osm_type"]) if payload.get("osm_type") is not None else None,
             osm_id=str(payload["osm_id"]) if payload.get("osm_id") is not None else None,
             place_type=str(payload.get("type") or payload.get("category") or ""),
+            localized_names=localized_place_names(payload.get("namedetails"), prefix="name:"),
         )
 
     def _address_name(self, address: dict[str, Any]) -> str | None:

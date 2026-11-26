@@ -240,24 +240,23 @@ class SpecialistSearchTextService:
             query,
             language=language,
         )
-        professions = await self.repository.search_professions_by_text(
-            parsed_query.profession_query,
-            limit=limit,
-        )
-
         return SpecialistTextSearchResult(
             parsed_query=parsed_query,
-            professions=tuple(
-                SearchProfessionOption(
-                    id=profession.id,
-                    category_id=profession.category_id,
-                    name=_localized_model_name(
-                        profession,
-                        language,
-                    ),
-                )
-                for profession in professions
+            professions=await self.search_profession_options(
+                parsed_query.profession_query, language=language, limit=limit,
             ),
+        )
+
+    async def search_profession_options(
+        self, query: str, *, language: str, limit: int,
+    ) -> tuple[SearchProfessionOption, ...]:
+        professions = await self.repository.search_professions_by_text(query, limit=limit)
+        return tuple(
+            SearchProfessionOption(
+                id=profession.id, category_id=profession.category_id,
+                name=_localized_model_name(profession, language),
+            )
+            for profession in professions
         )
 
     def _strip_location_tail(self, query: str) -> str:
@@ -305,6 +304,10 @@ class SpecialistSearchTextService:
             if word.lower() not in {"в", "во", "у", "in", "em"}
         ]
         return " ".join(words).strip()
+
+def build_specialist_text_search_service(session):
+    return SpecialistSearchTextService(SpecialistRepository(session))
+
 
 class SpecialistSearchSelectionService:
     def __init__(

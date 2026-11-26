@@ -345,6 +345,18 @@ def get_main_menu_keyboard(
             ],
             [
                 InlineKeyboardButton(
+                    text=t("rental_title", language),
+                    callback_data="M_RENTAL",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text=t("menu_jobs", language),
+                    callback_data="M_JOBS",
+                )
+            ],
+            [
+                InlineKeyboardButton(
                     text=t("menu_all_services", language),
                     callback_data="M_ALL_SERVICES",
                 )
