@@ -304,12 +304,12 @@ class PlatformBotApiClient:
         except (ValueError, TypeError):
             raise failure() from None
 
-    async def submit_job_application(self, *, vacancy_id):
+    async def submit_job_application(self, *, vacancy_id, introduction=None):
         from api.routes.marketplace_job_applications import ApplicationApplyRequest, ApplicationResponse
 
-        body = ApplicationApplyRequest(vacancy_id=vacancy_id)
+        body = ApplicationApplyRequest(vacancy_id=vacancy_id, introduction=introduction)
         response = await self._job_application_request(
-            "POST", "", ApplicationResponse, json=body.model_dump(mode="json"),
+            "POST", "", ApplicationResponse, json=body.model_dump(mode="json", exclude_none=True),
         )
         if response.data.vacancy_id != body.vacancy_id or response.data.viewer_role != "applicant":
             raise failure()
@@ -399,13 +399,14 @@ class PlatformBotApiClient:
         return parsed.data
 
     async def publish_rental(
-        self, *, country_id, city_id, property_type, rental_term, description=None, public_contact=None,
+        self, *, country_id, city_id, property_type, rental_term,
+        description=None, public_contact=None, price_text=None,
     ):
         from api.routes.marketplace_rental_listings import PublishRentalRequest, RentalPublicationResponse
 
         body = PublishRentalRequest(
             country_id=country_id, city_id=city_id, property_type=property_type,
-            rental_term=rental_term, description=description, public_contact=public_contact,
+            rental_term=rental_term, description=description, public_contact=public_contact, price_text=price_text,
         )
         result = await self._bootstrap(
             "POST", "marketplace/rental-listings/publish",
@@ -461,7 +462,8 @@ class PlatformBotApiClient:
         else:
             body = EditRentalRequest(expected_row_version=expected_row_version, **fields)
             method = "PATCH"
-        result = await self._bootstrap(method, path, json=body.model_dump(mode="json"))
+        payload = body.model_dump(mode="json") if fields is None else body.edit_values(mode="json")
+        result = await self._bootstrap(method, path, json=payload)
         try:
             parsed = RentalPublicationResponse.model_validate(vars(result))
             if parsed.data.id != listing_id or parsed.data.row_version != expected_row_version + 1:
@@ -470,10 +472,10 @@ class PlatformBotApiClient:
             raise failure() from None
         return parsed.data
 
-    async def rental_bookings(self, *, role, cursor=None, limit=5):
+    async def rental_bookings(self, *, role, cursor=None, limit=5, language=None):
         from api.routes.marketplace_rental_bookings import BookingListResponse, BookingQuery
 
-        query = BookingQuery(role=role, cursor=cursor, limit=limit)
+        query = BookingQuery(role=role, cursor=cursor, limit=limit, language=language)
         result = await self._bootstrap(
             "GET", "marketplace/rental-bookings", params=query.model_dump(mode="json", exclude_none=True),
         )

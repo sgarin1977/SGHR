@@ -59,7 +59,7 @@ def rental_database():
         "marketplace_rental_listings", metadata,
         Column("id", Uuid, primary_key=True), Column("city_id", Uuid),
         Column("property_type", Text), Column("rental_term", Text), Column("description", Text),
-        Column("public_contact", Text), Column("status", Text), Column("owner_user_id", Uuid),
+        Column("public_contact", Text), Column("price_text", Text), Column("status", Text), Column("owner_user_id", Uuid),
         Column("created_at", LocalUTC(), server_default=func.now()),
         Column("updated_at", LocalUTC(), server_default=func.now()),
         Column("row_version", Integer, server_default=text("1")),
@@ -173,7 +173,7 @@ def publication(rental_database):
 async def test_owner_can_edit_then_withdraw_a_listing(rental_database, service):
     publisher, authority = publication(rental_database)
     fields = filters(property_type="apartment", rental_term="under_one_month", description="Before edit")
-    created = await publisher.publish(principal=principal(), fields=fields)
+    created = await publisher.publish(principal=principal(), fields=fields | {"price_text": " 650 EUR / місяць "})
     authority.return_value = identifier(13)
     with pytest.raises(OwnedRentalListingNotFound):
         await publisher.change_owned(principal=principal(13), listing_id=created.id, expected_row_version=1)
@@ -189,11 +189,20 @@ async def test_owner_can_edit_then_withdraw_a_listing(rental_database, service):
     )
     assert updated.row_version == 2
     public = await service.read_listing(principal=principal(13), listing_id=created.id)
-    assert public.description == "After edit" and public.public_contact == "@owner"
+    assert public.description == "After edit" and "public_contact" not in public.model_dump()
+    assert public.price_text == "650 EUR / місяць"
+    owned, = (await service.list_owned(principal=principal(), language="uk")).items
+    assert owned.price_text == public.price_text
+    cleared = await publisher.change_owned(
+        principal=principal(), listing_id=created.id, expected_row_version=2,
+        fields=fields | {"price_text": None},
+    )
+    assert cleared.row_version == 3
+    assert (await service.read_listing(principal=principal(13), listing_id=created.id)).price_text is None
     with pytest.raises(OwnedRentalListingConflict):
         await publisher.change_owned(principal=principal(), listing_id=created.id, expected_row_version=1)
-    withdrawn = await publisher.change_owned(principal=principal(), listing_id=created.id, expected_row_version=2)
-    assert withdrawn.row_version == 3
+    withdrawn = await publisher.change_owned(principal=principal(), listing_id=created.id, expected_row_version=3)
+    assert withdrawn.row_version == 4
     assert await service.read_listing(principal=principal(13), listing_id=created.id) is None
     assert (await service.list_owned(principal=principal(), language="uk")).items == ()
 
@@ -212,7 +221,7 @@ async def test_publish_uses_current_owner_and_appears_in_shared_search(rental_da
     row = session.execute(select(repository.listings).where(repository.listings.c.id == result.id)).one()
     assert row.owner_user_id == identifier(12)
     assert row.status == "published" and row.row_version == result.row_version == 1
-    assert row.description == "Furnished" and row.public_contact == "@owner"
+    assert row.description == "Furnished" and row.public_contact is None
     result_page = await service.search(principal=principal(13), filters=selected)
     item, = result_page.items
     assert item.id == result.id and "public_contact" not in item.model_dump()

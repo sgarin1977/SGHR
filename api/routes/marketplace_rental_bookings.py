@@ -10,15 +10,18 @@ from sqlalchemy.exc import SQLAlchemyError
 from api.auth import invalid_token_error
 from api.dependencies import get_api_session
 from api.errors import ApiHttpError
+from api.marketplace_chat_notifications import notify_chat_message
 from api.pagination import decode_page_cursor, encode_page_cursor
 from api.responses import success_envelope
 from api.routes.marketplace_rental_listings import require_rental_bot_principal
 from services.api_platform_principal import ApiPlatformPrincipal, ApiPlatformPrincipalOperationError
 from services.marketplace_rental_bookings import (
-    BookingAccessError, BookingDateConflict, BookingDecisionInput, BookingInputError,
+    BookingAccessError, BookingDateConflict, BookingDecisionInput, BookingInputError, BookingListItem,
     BookingMessageConflict, BookingMessageInput, BookingMessageView, BookingNotFoundError,
     BookingRequestInput, BookingRole, BookingStateConflict, BookingView, MarketplaceRentalBookingService,
 )
+
+from services.marketplace_rental_search import RentalListingLanguage
 
 router = APIRouter(prefix="/platform/bot/marketplace/rental-bookings", include_in_schema=False)
 
@@ -34,6 +37,7 @@ Service = Annotated[MarketplaceRentalBookingService, Depends(get_rental_booking_
 class BookingQuery(BaseModel):
     model_config = ConfigDict(extra="forbid")
     role: BookingRole = "guest"
+    language: RentalListingLanguage | None = None
     limit: int = Field(default=10, ge=1, le=50)
     cursor: str | None = Field(default=None, min_length=1, max_length=128)
 
@@ -45,7 +49,7 @@ class MessageQuery(BaseModel):
 
 
 class BookingListResponse(BaseModel):
-    data: tuple[BookingView, ...]
+    data: tuple[BookingListItem, ...]
     meta: dict
     request_id: str
 
@@ -99,7 +103,7 @@ async def list_bookings(request: Request, response: Response, principal: Princip
     with translate_booking_errors():
         page = decode_page_cursor(query.cursor)
         data, has_more = await service.list_bookings(
-            principal=principal, role=query.role, page=page, limit=query.limit,
+            principal=principal, role=query.role, page=page, limit=query.limit, language=query.language,
         )
     return booking_envelope(request, response, data=data, meta={
         "next_cursor": encode_page_cursor(page + 1) if has_more else None,
@@ -110,7 +114,11 @@ async def list_bookings(request: Request, response: Response, principal: Princip
 async def create_booking(request: Request, response: Response, principal: Principal, service: Service,
                          body: BookingRequestInput):
     with translate_booking_errors():
-        data = await service.create_request(principal=principal, request=body)
+        data, created = await service.create_request(principal=principal, request=body, report_insert=True)
+    await notify_chat_message(
+        request, service=service, principal=principal, kind="r", thread_id=data.id,
+        created=created, notice_key="marketplace_booking_requested_notice",
+    )
     return booking_envelope(request, response, data=data)
 
 
@@ -118,7 +126,13 @@ async def create_booking(request: Request, response: Response, principal: Princi
 async def decide_booking(booking_id: UUID, request: Request, response: Response,
                          principal: Principal, service: Service, body: BookingDecisionInput):
     with translate_booking_errors():
-        data = await service.decide_request(principal=principal, booking_id=booking_id, decision=body)
+        data, changed = await service.decide_request(
+            principal=principal, booking_id=booking_id, decision=body, report_change=True,
+        )
+    await notify_chat_message(
+        request, service=service, principal=principal, kind="r", thread_id=booking_id,
+        created=changed and data.status == "confirmed", notice_key="marketplace_booking_confirmed_notice",
+    )
     return booking_envelope(request, response, data=data)
 
 
@@ -144,5 +158,10 @@ async def list_messages(booking_id: UUID, request: Request, response: Response,
 async def send_message(booking_id: UUID, request: Request, response: Response, message: BookingMessageInput,
                        principal: Principal, service: Service):
     with translate_booking_errors():
-        data = await service.send_message(principal=principal, booking_id=booking_id, message=message)
+        data, created = await service.send_message(
+            principal=principal, booking_id=booking_id, message=message, report_insert=True,
+        )
+    await notify_chat_message(
+        request, service=service, principal=principal, kind="r", thread_id=booking_id, created=created,
+    )
     return booking_envelope(request, response, data=data)

@@ -5,6 +5,7 @@ from uuid import UUID
 
 import pytest
 
+from handlers import marketplace_job_application_ui as applications
 from handlers import marketplace_jobs as jobs
 from handlers import marketplace_rental as rental
 from handlers.start import get_main_menu_keyboard
@@ -13,37 +14,82 @@ from test_marketplace_rental_telegram import action, message, picker, tap
 
 async def open_vacancy_publication(picker, api):
     await tap(picker, jobs.ENTRY)
-    home = picker.draw.await_args.kwargs["reply_markup"]
-    assert all(
-        button.callback_data != action(picker, "job-publish")
-        for row in home.inline_keyboard for button in row
-    )
-    publication_result = api.return_value
-    api.return_value = SimpleNamespace(data=(), meta=SimpleNamespace(next_cursor=None))
-    try:
-        await tap(picker, action(picker, "job-mine"))
-    finally:
-        api.return_value = publication_result
-    assert api.await_args.kwargs["method"] == "my_job_vacancies"
-    api.reset_mock()
-
-    navigation = picker.bot.send_message.await_args.kwargs["reply_markup"]
-    publish, = (
-        button for row in navigation.inline_keyboard for button in row
-        if button.callback_data == action(picker, "job-publish")
-    )
+    markup = picker.draw.await_args.kwargs["reply_markup"]
+    assert [row[0].text for row in markup.inline_keyboard[:2]] == ["Шукаю роботу", "Наймаю працівників"]
+    assert len(markup.inline_keyboard) == 3
+    await tap(picker, action(picker, "job-hire"))
+    markup = picker.draw.await_args.kwargs["reply_markup"]
+    assert [row[0].text for row in markup.inline_keyboard[:3]] == [
+        rental.t("jobs_app_incoming", "uk"), rental.t("post_vacancy", "uk"), rental.t("jobs_my_vacancies_btn", "uk"),
+    ]
+    publish = markup.inline_keyboard[1][0]
+    assert publish.text == rental.t("post_vacancy", "uk")
+    assert publish.callback_data == action(picker, "job-publish")
     await tap(picker, publish.callback_data)
     assert picker.state.data[rental.FORM]["step"] == "job_mode"
+    api.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_back_from_publication_returns_to_my_vacancies(picker, monkeypatch):
+async def test_back_from_publication_returns_to_its_entry(picker, monkeypatch):
     api = AsyncMock(return_value=SimpleNamespace(data=(), meta=SimpleNamespace(next_cursor=None)))
     monkeypatch.setattr(jobs, "job_api", api)
     await open_vacancy_publication(picker, api)
     await tap(picker, action(picker, "back"))
+    assert picker.state.data[rental.FORM]["step"] == "job_employer"
+    await tap(picker, action(picker, "job-mine"))
+    await tap(picker, action(picker, "job-publish"))
+    assert picker.state.data[rental.FORM]["step"] == "job_mode"
+    await tap(picker, action(picker, "back"))
     assert picker.state.data[rental.FORM]["step"] == "job_mine"
     assert api.await_args.kwargs["method"] == "my_job_vacancies"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("entry", "role"), [("job-app-sent", "applicant"), ("job-app-incoming", "employer")])
+async def test_jobs_home_opens_application_lists_directly(picker, monkeypatch, entry, role):
+    api = AsyncMock(return_value=SimpleNamespace(data=(), meta=SimpleNamespace(next_cursor=None)))
+    monkeypatch.setattr(applications, "job_api", api)
+    await tap(picker, jobs.ENTRY)
+    await tap(picker, action(picker, "job-seek" if role == "applicant" else "job-hire"))
+    origin = picker.state.data[rental.FORM]["step"]
+    markup = picker.draw.await_args.kwargs["reply_markup"]
+    value = action(picker, entry)
+    assert any(button.callback_data == value for row in markup.inline_keyboard for button in row)
+    await tap(picker, value)
+    assert picker.state.data[rental.FORM]["step"] == applications.LIST
+    assert api.await_args.kwargs["role"] == role
+    await tap(picker, action(picker, "back"))
+    assert picker.state.data[rental.FORM]["step"] == origin
+    await tap(picker, action(picker, "back"))
+    assert picker.state.data[rental.FORM]["step"] == "home"
+
+
+@pytest.mark.asyncio
+async def test_job_search_can_show_results_without_typing(picker, monkeypatch):
+    api = AsyncMock(return_value=SimpleNamespace(data=(), meta=SimpleNamespace(next_cursor=None)))
+    monkeypatch.setattr(jobs, "job_api", api)
+    await tap(picker, jobs.ENTRY)
+    await tap(picker, action(picker, "job-seek"))
+    assert picker.state.data[rental.FORM]["step"] == "job_seeker"
+    api.assert_not_awaited()
+    markup = picker.draw.await_args.kwargs["reply_markup"]
+    assert [row[0].text for row in markup.inline_keyboard[:2]] == [
+        rental.t("jobs_search_work", "uk"), rental.t("jobs_my_applications_btn", "uk"),
+    ]
+    await tap(picker, action(picker, "job-find"))
+    markup = picker.draw.await_args.kwargs["reply_markup"]
+    assert all(button.text != rental.t("jobs_my_applications_btn", "uk")
+               for row in markup.inline_keyboard for button in row)
+    await tap(picker, action(picker, "back"))
+    assert picker.state.data[rental.FORM]["step"] == "job_seeker"
+    for command in ("job-find", "job-remote"):
+        await tap(picker, action(picker, command))
+    assert picker.state.data[rental.FORM]["step"] == "job_results"
+    assert api.await_args.kwargs["title_query"] is None
+    assert api.await_args.kwargs["work_mode"] == "remote"
+    markup = picker.draw.await_args.kwargs["reply_markup"]
+    assert any(button.text == rental.t("jobs_change_search", "uk") for row in markup.inline_keyboard for button in row)
 
 
 class Choice:
@@ -56,11 +102,12 @@ class Choice:
 
 @pytest.mark.asyncio
 async def test_search_uses_the_vacancy_title(picker, monkeypatch):
-    vacancy = SimpleNamespace(
-        id=UUID(int=102), title="Сантехнік", description="Робота в Лісабоні",
-        model_dump=lambda **_: {"title": "Сантехнік", "description": "Робота в Лісабоні"},
-    )
-    api = AsyncMock(return_value=SimpleNamespace(data=(vacancy,), meta=SimpleNamespace(next_cursor=None)))
+    items = [
+        {"title": "Сантехнік", "description": "Робота в Лісабоні", "salary_text": "1500 EUR"},
+        {"title": "Майстер", "description": "Ремонт котлів"},
+    ]
+    vacancies = tuple(SimpleNamespace(model_dump=lambda item=item, **_: item) for item in items)
+    api = AsyncMock(return_value=SimpleNamespace(data=vacancies, meta=SimpleNamespace(next_cursor=None)))
     monkeypatch.setattr(jobs, "job_api", api)
 
     assert any(
@@ -72,14 +119,32 @@ async def test_search_uses_the_vacancy_title(picker, monkeypatch):
     await tap(picker, action(picker, "job-office"))
     await tap(picker, action(picker, "pick-0"))
     await tap(picker, action(picker, "pick-0"))
+    assert picker.state.data[rental.FORM]["step"] == "job_results"
+    assert api.await_args.kwargs["title_query"] is None
+    first, second, controls = picker.bot.send_message.await_args_list[-3:]
+    assert "Сантехнік" in first.args[1] and "Зарплата: 1500 EUR" in first.args[1]
+    assert "Опис\nРобота в Лісабоні" in first.args[1]
+    assert "Майстер" in second.args[1] and "Робота в Лісабоні" not in second.args[1]
+    assert first.kwargs["parse_mode"] is None
+    assert first.kwargs["reply_markup"].inline_keyboard[0][0].text == "Відкрити вакансію"
+    assert "Знайдені вакансії" in controls.args[1] and "Сантехнік" not in controls.args[1]
+    await tap(picker, action(picker, "job-filter-title"))
     await rental.rental_location_query(message(content="Сантехнік"), picker.state, picker.bot, object())
     assert api.await_args.kwargs["method"] == "search_job_vacancies"
     assert api.await_args.kwargs["country_id"] == UUID(int=1)
     assert api.await_args.kwargs["city_id"] == UUID(int=2)
     assert api.await_args.kwargs["title_query"] == "Сантехнік"
     assert "profession_text" not in api.await_args.kwargs
-    await tap(picker, action(picker, "job-open-0"))
-    assert "Робота в Лісабоні" in picker.draw.await_args.kwargs["text"]
+    await tap(picker, action(picker, "job-any"))
+    assert api.await_args.kwargs["title_query"] is None
+    first_id, second_id = picker.state.data[rental.FORM]["result_card_message_ids"]
+    open_first = action(picker, "job-open-0")
+    denied = await tap(picker, open_first, message_id=second_id)
+    assert denied.answer.await_args.kwargs["show_alert"] is True
+    await tap(picker, open_first, message_id=first_id)
+    assert "Робота в Лісабоні" in picker.tracked.await_args.kwargs["text"]
+    for card_id in (first_id, second_id):
+        picker.bot.delete_message.assert_any_await(chat_id=42, message_id=card_id)
 
 
 @pytest.mark.asyncio
@@ -131,7 +196,7 @@ async def test_publication_requires_review_and_stale_callback_cannot_resubmit(pi
     await tap(picker, action(picker, "job-salary-skip"))
     await rental.rental_location_query(message(content="Пн–Пт, 09:00–18:00"), picker.state, picker.bot, object())
     assert jobs.accept_text(picker.state.data[rental.FORM], "-1") is None
-    await rental.rental_location_query(message(content="0"), picker.state, picker.bot, object())
+    await tap(picker, action(picker, "job-experience-none"))
     assert picker.state.data[rental.FORM]["step"] == "job_review"
     api.assert_not_awaited()
     save = action(picker, "job-save")
@@ -211,6 +276,53 @@ async def test_owner_can_clear_salary_and_keep_schedule_and_experience(picker, m
     assert request["expected_row_version"] == 3
     assert request["fields"]["salary_text"] is None
     assert request["fields"]["work_schedule"] == "Пн–Пт" and request["fields"]["experience_years"] == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("new_mode", ["office", "remote"])
+async def test_review_can_change_work_mode_and_location_without_losing_details(picker, monkeypatch, new_mode):
+    api = AsyncMock(return_value=SimpleNamespace(id=UUID(int=102)))
+    monkeypatch.setattr(jobs, "job_api", api)
+    await open_vacancy_publication(picker, api)
+    initial_mode = "remote" if new_mode == "office" else "office"
+    await tap(picker, action(picker, f"job-{initial_mode}"))
+    if initial_mode == "office":
+        for _ in range(2):
+            await tap(picker, action(picker, "pick-0"))
+    for value in ("Бухгалтер", "Вимоги й обов’язки", "1500 EUR на місяць", "Пн–Пт", "0"):
+        await rental.rental_location_query(message(content=value), picker.state, picker.bot, object())
+
+    original = picker.state.data[rental.FORM]
+    assert original["step"] == "job_review"
+    api.assert_not_awaited()
+    for command in ("job-review-edit", "job-review-location", "back"):
+        await tap(picker, action(picker, command))
+    restored = picker.state.data[rental.FORM]
+    assert restored["step"] == "job_review"
+    for field in ("job_work_mode", "country", "city", "job_publication"):
+        assert restored[field] == original[field]
+
+    for command in ("job-review-edit", "job-review-location", f"job-{new_mode}"):
+        await tap(picker, action(picker, command))
+    if new_mode == "office":
+        for _ in range(2):
+            await tap(picker, action(picker, "pick-0"))
+    current = picker.state.data[rental.FORM]
+    assert current["step"] == "job_review"
+    assert current["job_publication"] == original["job_publication"]
+    assert current["job_work_mode"] == new_mode
+
+    markup = picker.draw.await_args.kwargs["reply_markup"]
+    assert markup.inline_keyboard[0][0].text == "Опублікувати вакансію"
+    await tap(picker, action(picker, "job-save"))
+    api.assert_awaited_once()
+    request = api.await_args.kwargs
+    assert request["work_mode"] == new_mode and request["title"] == "Бухгалтер"
+    if new_mode == "office":
+        assert request["country_id"] == UUID(int=1) and request["city_id"] == UUID(int=2)
+    else:
+        assert "country_id" not in request and "city_id" not in request
+    assert "Бухгалтер" in picker.draw.await_args.kwargs["text"]
 
 
 @pytest.mark.asyncio

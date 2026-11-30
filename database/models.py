@@ -916,6 +916,7 @@ class MarketplaceRentalListing(Base):
     rental_term: Mapped[str] = mapped_column(Text, nullable=False)
     description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     public_contact: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    price_text: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     status: Mapped[str] = mapped_column(Text, nullable=False)
     row_version: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default=text("1"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=text("now()"))

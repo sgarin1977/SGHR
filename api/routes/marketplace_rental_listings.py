@@ -298,7 +298,7 @@ async def edit_bot_owned_listing(
 ):
     return await change_bot_owned_listing(
         request, response, principal, service, listing_id, body.expected_row_version,
-        body.model_dump(exclude={"expected_row_version"}),
+        body.edit_values(exclude={"expected_row_version"}),
     )
 
 

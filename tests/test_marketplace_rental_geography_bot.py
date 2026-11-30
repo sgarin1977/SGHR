@@ -1,4 +1,5 @@
 """Trusted Telegram rental geography uses the existing canonical account."""
+from dataclasses import replace
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -29,14 +30,17 @@ async def test_city_discovery_is_scoped_and_writes_only_after_selection(monkeypa
     place = GeoPlaceCandidate(
         name="London", display_name="Лондон, Англія", country_name="United Kingdom",
         country_code="GB", latitude=51.5074, longitude=-0.1278,
-        osm_type="relation", osm_id="123", localized_names={"uk": "Лондон", "en": "London"},
+        osm_type="relation", osm_id="123", place_type="city", localized_names={"uk": "Лондон", "en": "London"},
     )
-    search = AsyncMock(return_value=[place])
+    alternate = replace(place, osm_type="node", osm_id="124")
+    district = replace(place, osm_id="125", place_type="county")
+    search = AsyncMock(return_value=[place, alternate, district])
     monkeypatch.setattr(NominatimGeoProvider, "search", search)
     service = geography.MarketplaceRentalLocationService(None)
     repo = SimpleNamespace(
         get_active_country=AsyncMock(return_value=country),
-        ensure_city=AsyncMock(return_value=SimpleNamespace(
+        find_nominatim_settlement=AsyncMock(return_value=SimpleNamespace(id=identifier(2))),
+        ensure_nominatim_settlement=AsyncMock(return_value=SimpleNamespace(
             id=identifier(2), country_id=country_id, name="London", name_uk="Лондон",
         )),
         session=SimpleNamespace(commit=AsyncMock()),
@@ -46,15 +50,18 @@ async def test_city_discovery_is_scoped_and_writes_only_after_selection(monkeypa
                    query="Лондон", language="uk")
     item, = await service.discover_cities(**filters)
     assert item.key == "relation:123"
+    assert repo.find_nominatim_settlement.await_count == 2
     search.assert_awaited_once_with(query="Лондон", language="uk", country_code="GB", limit=5)
     with pytest.raises(ValueError):
         await service.confirm_city(**filters, key="relation:999")
-    repo.ensure_city.assert_not_awaited()
+    with pytest.raises(ValueError):
+        await service.confirm_city(**filters, key="relation:125")
+    repo.ensure_nominatim_settlement.assert_not_awaited()
     repo.session.commit.assert_not_awaited()
     selected = await service.confirm_city(**filters, key=item.key)
     assert selected.id == identifier(2) and selected.name == "Лондон"
     repo.get_active_country.assert_awaited_with(country_id, lock=True)
-    repo.ensure_city.assert_awaited_once_with(country=country, candidate=place, language="uk")
+    repo.ensure_nominatim_settlement.assert_awaited_once_with(country=country, candidate=place, language="uk")
     repo.session.commit.assert_awaited_once()
     search.reset_mock()
     country.code = "RU"

@@ -28,13 +28,19 @@ def translated_country_names(language):
 
 def localized_country_options(rows, *, language, query, offset, limit):
     names = translated_country_names(language)
+    english_names = translated_country_names("en")
     needle = (query or "").casefold()
     options = []
     for row in rows:
+        code = row["code"].strip().upper()
         preferred = (row["translated_name"] or "").strip()
         canonical = row["name"]
-        label = preferred or names.get(row["code"].strip().upper()) or canonical
-        if needle and needle not in label.casefold() and needle not in canonical.casefold():
+        english = english_names.get(code, "")
+        localized = names.get(code)
+        if localized and (not preferred or preferred.casefold() == english.casefold()):
+            preferred = localized
+        label = preferred or canonical
+        if needle and not any(needle in name.casefold() for name in (label, canonical, english)):
             continue
         options.append({"id": row["id"], "name": label})
     options.sort(key=lambda item: (item["name"].casefold(), item["id"]))
@@ -72,7 +78,9 @@ class MarketplaceRentalLocationService:
         candidates = {}
         for place in matches:
             if (
-                place.country_code != code or place.osm_type not in ("node", "way", "relation")
+                place.provider != "nominatim" or place.country_code != code
+                or place.osm_type not in ("node", "way", "relation")
+                or place.place_type not in ("city", "town", "village", "hamlet")
                 or not place.osm_id or not place.osm_id.isascii() or not place.osm_id.isdecimal()
                 or not (-90 <= place.latitude <= 90 and -180 <= place.longitude <= 180)
             ):
@@ -86,10 +94,21 @@ class MarketplaceRentalLocationService:
         _, candidates = await self._search_external_cities(
             country_id=country_id, query=query, language=language,
         )
-        return tuple(
-            RentalCityCandidate(key=key, label=place.display_name[:160])
-            for key, place in candidates.items()
-        )
+        found = []
+        seen_city_ids = set()
+        for key, place in candidates.items():
+            try:
+                city = await self.repository.find_nominatim_settlement(
+                    country_id=country_id, candidate=place,
+                )
+            except ValueError:
+                continue
+            if city is not None:
+                if city.id in seen_city_ids:
+                    continue
+                seen_city_ids.add(city.id)
+            found.append(RentalCityCandidate(key=key, label=place.display_name[:160]))
+        return tuple(found)
 
     async def confirm_city(self, *, principal, country_id, query, language, key):
         if not isinstance(principal, ApiPlatformPrincipal):
@@ -103,7 +122,9 @@ class MarketplaceRentalLocationService:
         country = await self.repository.get_active_country(country_id, lock=True)
         if country is None or country.code.strip().upper() != code:
             raise ValueError("Country is unavailable.")
-        city = await self.repository.ensure_city(country=country, candidate=place, language=language)
+        city = await self.repository.ensure_nominatim_settlement(
+            country=country, candidate=place, language=language,
+        )
         if city.country_id != country_id:
             raise ValueError("City belongs to another country.")
         name = (getattr(city, f"name_{language}", None) or "").strip() or city.name

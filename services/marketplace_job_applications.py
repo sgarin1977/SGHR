@@ -2,7 +2,7 @@
 from asyncio import CancelledError
 from contextlib import asynccontextmanager, suppress
 from typing import Literal
-from uuid import UUID
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
 
@@ -30,6 +30,12 @@ class ApplicationConflict(ValueError):
 
 class ApplicationInputError(ValueError):
     pass
+
+
+def validate_application_message_body(value):
+    if not isinstance(value, str) or len(value) > 4000 or not value.strip() or "\x00" in value:
+        raise ApplicationInputError("Message text is invalid.")
+    return value.strip()
 
 
 class ApplicationView(BaseModel):
@@ -60,10 +66,7 @@ class ApplicationMessageInput(BaseModel):
     @field_validator("body")
     @classmethod
     def clean_body(cls, value):
-        value = value.strip()
-        if not value or "\x00" in value:
-            raise ValueError("Message text is invalid.")
-        return value
+        return validate_application_message_body(value)
 
 
 class ApplicationMessageView(BaseModel):
@@ -100,25 +103,34 @@ class MarketplaceJobApplicationService:
                 raise ApplicationAccessError("Active Platform account required.") from None
             raise
 
-    async def apply(self, *, principal, vacancy_id):
+    async def apply(self, *, principal, vacancy_id, introduction=None, report_insert=False):
         actor = self._actor(principal)
+        body = None if introduction is None else validate_application_message_body(introduction)
         async with self._write(actor):
             match = {"actor_id": actor, "vacancy_id": vacancy_id}
-            existing = await self.repository.find_candidate_application(**match)
-            if existing is not None:
-                return ApplicationView.model_validate(existing)
-
-            employer = await self.repository.lock_open_vacancy(vacancy_id)
-            if employer is None:
-                raise ApplicationNotFound("Vacancy is unavailable.")
-            if employer == actor:
-                raise ApplicationInputError("You cannot apply to your own vacancy.")
-
-            await self.repository.create_pending(**match)
             row = await self.repository.find_candidate_application(**match)
             if row is None:
-                raise ApplicationConflict("Application could not be confirmed.")
-            return ApplicationView.model_validate(row)
+                employer = await self.repository.lock_open_vacancy(vacancy_id)
+                if employer is None:
+                    raise ApplicationNotFound("Vacancy is unavailable.")
+                if employer == actor:
+                    raise ApplicationInputError("You cannot apply to your own vacancy.")
+
+                await self.repository.create_pending(**match)
+                row = await self.repository.find_candidate_application(**match)
+                if row is None:
+                    raise ApplicationConflict("Application could not be confirmed.")
+            application = ApplicationView.model_validate(row)
+            created = False
+            if body is not None:
+                message = ApplicationMessageInput(
+                    message_id=uuid5(NAMESPACE_URL, f"sghr:job-application-intro:{application.id}"),
+                    body=body,
+                )
+                _, created = await self._store_message(
+                    principal=principal, actor_id=actor, application_id=application.id, message=message,
+                )
+        return (application, created) if report_insert else application
 
     async def read_application(self, *, principal, application_id):
         row = await self.repository.read(actor_id=self._actor(principal), application_id=application_id)
@@ -138,22 +150,23 @@ class MarketplaceJobApplicationService:
         )
         return tuple(ApplicationView.model_validate(row) for row in rows[:limit]), len(rows) > limit
 
-    async def decide(self, *, principal, application_id, request):
+    async def decide(self, *, principal, application_id, request, report_change=False):
         actor = self._actor(principal)
         decision = ApplicationDecisionInput.model_validate(request)
+        changed = False
         async with self._write(actor):
             current = await self.read_application(principal=principal, application_id=application_id)
             if current.viewer_role != "employer":
                 raise ApplicationNotFound("Application is unavailable.")
             if current.status == "pending" and current.row_version == decision.expected_row_version:
-                await self.repository.decide_pending(
+                changed = await self.repository.decide_pending(
                     actor_id=actor, application_id=application_id, row_version=decision.expected_row_version,
                     decision=decision.decision,
                 )
                 current = await self.read_application(principal=principal, application_id=application_id)
             if current.status != decision.decision or current.row_version != decision.expected_row_version + 1:
                 raise ApplicationConflict("Application changed.")
-            return current
+        return (current, changed) if report_change else current
 
     async def list_messages(self, *, principal, application_id, before_id=None, limit=10):
         actor = self._actor(principal)
@@ -168,17 +181,29 @@ class MarketplaceJobApplicationService:
         cursor = page[-1]["id"] if len(rows) > limit else None
         return tuple(ApplicationMessageView.model_validate(row) for row in reversed(page)), cursor
 
-    async def send_message(self, *, principal, application_id, message):
+    async def chat_notification_context(self, *, principal, thread_id):
+        return await self.repository.chat_notification_context(
+            actor_id=self._actor(principal), application_id=thread_id,
+        )
+
+    async def send_message(self, *, principal, application_id, message, report_insert=False):
         actor = self._actor(principal)
         message = ApplicationMessageInput.model_validate(message)
         async with self._write(actor):
             await self.read_application(principal=principal, application_id=application_id)
-            scope = {"actor_id": actor, "application_id": application_id, "message_id": message.message_id}
-            row = await self.repository.insert_message(**scope, body=message.body)
+            result, created = await self._store_message(
+                principal=principal, actor_id=actor, application_id=application_id, message=message,
+            )
+        return (result, created) if report_insert else result
+
+    async def _store_message(self, *, principal, actor_id, application_id, message):
+        scope = {"actor_id": actor_id, "application_id": application_id, "message_id": message.message_id}
+        row = await self.repository.insert_message(**scope, body=message.body)
+        created = row is not None
+        if row is None:
+            row = await self.repository.read_message(**scope, own_only=True)
             if row is None:
-                row = await self.repository.read_message(**scope, own_only=True)
-                if row is None:
-                    await self.read_application(principal=principal, application_id=application_id)
-                if row is None or row["body"] != message.body:
-                    raise ApplicationConflict("Message identifier was already used.")
-            return ApplicationMessageView.model_validate(row)
+                await self.read_application(principal=principal, application_id=application_id)
+            if row is None or row["body"] != message.body:
+                raise ApplicationConflict("Message identifier was already used.")
+        return ApplicationMessageView.model_validate(row), created

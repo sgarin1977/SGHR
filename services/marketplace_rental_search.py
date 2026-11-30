@@ -39,6 +39,7 @@ class RentalSearchItem(BaseModel):
     property_type: PropertyTypeCode
     rental_term: RentalTerm
     description: str | None
+    price_text: str | None = None
     created_at: AwareDatetime
 
     @field_validator("created_at")
@@ -60,13 +61,13 @@ class OwnedRentalListingItem(BaseModel):
     property_type: PropertyTypeCode
     rental_term: RentalTerm
     description: str | None
-    public_contact: str | None
+    price_text: str | None = None
     status: Literal["published", "withdrawn"]
     row_version: int
 
 
 class RentalListingDetail(RentalSearchItem):
-    public_contact: str | None
+    """Listing details for an authenticated marketplace reader."""
 
 
 @dataclass(frozen=True)

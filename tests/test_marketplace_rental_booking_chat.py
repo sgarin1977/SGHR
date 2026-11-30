@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
-from sqlalchemy import Boolean, Column, Date, Integer, MetaData, Table, Text, Uuid, create_engine, func, select, text
+from sqlalchemy import Boolean, Column, Date, Integer, JSON, MetaData, Table, Text, Uuid, create_engine, func, select, text
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Session
 
@@ -38,10 +38,12 @@ def booking_chat():
     listings = Table(
         "listings", metadata, Column("id", Uuid, primary_key=True),
         Column("owner_user_id", Uuid), Column("city_id", Uuid), Column("status", Text),
+        Column("property_type", Text), Column("description", Text),
     )
     cities = Table(
         "cities", metadata, Column("id", Uuid, primary_key=True),
         Column("country_id", Uuid), Column("is_active", Boolean),
+        Column("name", Text), Column("name_uk", Text), Column("metadata", JSON),
     )
     countries = Table(
         "countries", metadata, Column("id", Uuid, primary_key=True), Column("code", Text),
@@ -62,10 +64,11 @@ def booking_chat():
                 base | {"id": identifier(2), "guest_user_id": identifier(14)},
             ])
             db.execute(insert(countries).values(id=identifier(230), code="PT", is_active=True))
-            db.execute(insert(cities).values(id=identifier(240), country_id=identifier(230), is_active=True))
+            db.execute(insert(cities).values(id=identifier(240), country_id=identifier(230), is_active=True, name="Lisboa"))
             db.execute(insert(users).values(id=identifier(13), status="active"))
             db.execute(insert(listings).values(
                 id=identifier(30), owner_user_id=identifier(13), city_id=identifier(240), status="published",
+                property_type="house", description="Будинок із терасою",
             ))
             db.commit()
             session = SimpleNamespace(execute=AsyncMock(side_effect=db.execute),
@@ -84,18 +87,83 @@ def booking_chat():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("delivery_fails", [False, True])
+async def test_new_booking_notifies_owner_once(booking_chat, monkeypatch, delivery_fails):
+    from fastapi import Response
+
+    from api import marketplace_chat_notifications as notices
+    from api.routes.marketplace_rental_bookings import create_booking
+
+    service, _, _ = booking_chat
+    commits_at_delivery = []
+
+    async def deliver(*args, **kwargs):
+        commits_at_delivery.append(service.session.commit.await_count)
+        if delivery_fails:
+            raise RuntimeError("Telegram unavailable")
+
+    send = AsyncMock(side_effect=deliver)
+    destination = AsyncMock(return_value=(123, "uk"))
+    monkeypatch.setattr(notices, "get_telegram_destination", destination)
+    monkeypatch.setattr(notices, "validate_platform_bot_context",
+                        lambda context: SimpleNamespace(send_telegram_message=send))
+    request = SimpleNamespace(scope={}, state=SimpleNamespace(request_id="new-booking"))
+    body = BookingRequestInput(
+        booking_id=identifier(71), listing_id=identifier(30),
+        check_in=date(2027, 2, 10), check_out=date(2027, 2, 13),
+    )
+    guest = ApiPlatformPrincipal(identifier(12))
+
+    created = await create_booking(request, Response(), guest, service, body)
+    assert created["data"].id == body.booking_id and created["data"].status == "pending"
+    for retry in (body, body.model_copy(update={"booking_id": identifier(72)})):
+        replay = await create_booking(request, Response(), guest, service, retry)
+        assert replay["data"] == created["data"]
+
+    destination.assert_awaited_once_with(service.session, identifier(13))
+    send.assert_awaited_once()
+    assert commits_at_delivery == [1]
+    chat_id, notice = send.await_args.args
+    assert chat_id == 123
+    assert "Новий запит на бронювання" in notice
+    assert "Будинок · Lisboa" in notice and "Будинок із терасою" in notice
+    assert "10.02.2027 — 13.02.2027" in notice
+    button = send.await_args.kwargs["reply_markup"].inline_keyboard[0][0]
+    assert notices.parse_chat_notice(button.callback_data) == ("r", body.booking_id)
+
+
+@pytest.mark.asyncio
 async def test_guest_and_owner_see_only_their_bookings(booking_chat):
     service, _, _ = booking_chat
     guest = ApiPlatformPrincipal(identifier(12))
     owner = ApiPlatformPrincipal(identifier(13))
     page, more = await service.list_bookings(principal=guest, role="guest", page=0, limit=10)
     assert [item.id for item in page] == [identifier(1)] and not more
+    assert page[0].listing_property_type == "house"
+    assert page[0].listing_city_name == "Lisboa"
     page, more = await service.list_bookings(principal=owner, role="owner", page=0, limit=1)
     assert [item.id for item in page] == [identifier(2)] and more
     with pytest.raises(BookingNotFoundError):
         await service.read_booking(principal=guest, booking_id=identifier(2))
     with pytest.raises(BookingNotFoundError):
         await service.list_messages(principal=guest, booking_id=identifier(2), before_id=None, limit=20)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("translated", "metadata", "expected"), [
+    ("Львів", {"localized_names": {"uk": "Інша назва"}}, "Львів"),
+    (None, {"localized_names": {"uk": "Львів"}}, "Львів"),
+    (None, {}, "Львов"),
+])
+async def test_booking_list_localizes_city_in_requested_language(booking_chat, translated, metadata, expected):
+    service, db, _ = booking_chat
+    db.execute(service.repository.cities.update().values(
+        name="Львов", name_uk=translated, metadata=metadata,
+    ))
+    guest = ApiPlatformPrincipal(identifier(12))
+    page, more = await service.list_bookings(principal=guest, role="guest", page=0, limit=10, language="uk")
+    assert len(page) == 1 and not more
+    assert page[0].listing_city_name == expected
 
 
 @pytest.mark.asyncio

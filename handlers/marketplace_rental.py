@@ -9,12 +9,14 @@ from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import BaseFilter
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
+from api.marketplace_chat_notifications import CHAT_NOTICE_PREFIX, parse_chat_notice
 from api.platform_bot_context import make_platform_bot_api_context
 from api.telegram_auth import TelegramAuthenticationError
 from database.session import get_session
 from handlers import marketplace_job_application_ui, marketplace_jobs
 from handlers.start import main_menu_transition_lock, normalize_language
 from services.construction.construction_api_client import ConstructionApiClientError
+from services.marketplace_rental_publication import RENTAL_PRICE_TEXT_LIMIT
 from services.platform_bot_api_client import PlatformBotApiClient
 from services.user_start import UserStartService
 from ui.texts import t
@@ -28,6 +30,19 @@ router = Router(name="marketplace_rental")
 FORM = "marketplace_rental_location"
 OPEN = "M_RENTAL"
 PREFIX = "RL:"
+RENTAL_TEXT_FIELDS = {
+    "description": ("description", 1000),
+    "price": ("price_text", RENTAL_PRICE_TEXT_LIMIT),
+}
+PUBLICATION_TEXT_NEXT = {
+    "pub_description": "pub_price", "pub_price": "pub_review",
+}
+OWNED_TEXT_STEPS = tuple(f"owned_{name}" for name in RENTAL_TEXT_FIELDS)
+
+
+def rental_price_line(price, language):
+    value = price or t("jobs_field_unspecified", language)
+    return f"{t('rental_price_label', language)}: {value}"
 
 
 @lru_cache(maxsize=1)
@@ -92,6 +107,14 @@ async def cleanup_rental_messages(bot, chat_id, message_ids):
             await delete_telegram_messages(bot=bot, chat_id=chat_id, message_ids=message_ids)
 
 
+def result_card_ids(form):
+    return form.get("result_card_message_ids", form.get("job_result_card_message_ids"))
+
+
+def listing_card_message_ids(form):
+    return [*form.get("owned_card_message_ids", []), *(result_card_ids(form) or [])]
+
+
 async def rental_navigation_middleware(handler, event, data):
     state = data.get("state")
     if isinstance(event, Message):
@@ -111,7 +134,7 @@ async def rental_navigation_middleware(handler, event, data):
                     previous_booking_chat.get("booking_chat_message_ids"),
                 )
                 await cleanup_rental_messages(
-                    data.get("bot"), form["sender"], form.get("owned_card_message_ids"),
+                    data.get("bot"), form["sender"], listing_card_message_ids(form),
                 )
     return await handler(event, data)
 
@@ -169,21 +192,20 @@ async def render_rental_detail(form, *, bot, event_update):
         return place + "\n\n" + t("rental_listing_unavailable", language), []
     text = place + "\n\n" + filter_label(item.property_type, language)
     text += " · " + filter_label(item.rental_term, language)
+    text += "\n" + rental_price_line(getattr(item, "price_text", None), language)
     if item.description:
         text += "\n\n" + (item.description[:1000] + "…" if len(item.description) > 1000 else item.description)
-    if item.public_contact:
-        contact = item.public_contact
-        text += "\n\n" + t("rental_pub_contact_label", language) + ": "
-        text += contact if len(contact) <= 600 else contact[:600] + "…"
     form["booking_target"] = str(item.id)
     return text, [[place_button(form, t("rental_booking_start", language), "booking-start")]]
 
 
 async def render_rental_search(form, *, bot, event_update):
     if form["step"] == "detail":
-        return await render_rental_detail(form, bot=bot, event_update=event_update)
+        text, rows = await render_rental_detail(form, bot=bot, event_update=event_update)
+        return text, rows, []
     language = form["language"]
-    text = f"{form['country']['name']} · {form['city']['name']}"
+    place = f"{form['country']['name']} · {form['city']['name']}"
+    text = place
     kind = filter_label(form.get("property_type"), language)
     term = filter_label(form.get("rental_term"), language)
     text += f"\n{t('rental_filter_type', language)}: {kind}"
@@ -195,46 +217,44 @@ async def render_rental_search(form, *, bot, event_update):
             [place_button(form, t("rental_filter_type", language), "types")],
             [place_button(form, t("rental_filter_term", language), "terms")],
             [place_button(form, t("rental_search", language), "search")],
-            [place_button(form, t("rental_publish", language), "publish")],
-        ]
+        ], []
     if step in ("types", "terms"):
         codes = PROPERTY_TYPES if step == "types" else RENTAL_TERMS
         label = "rental_filter_type" if step == "types" else "rental_filter_term"
         return text + "\n\n" + t(label, language), [
             [place_button(form, filter_label(code, language), f"{step}-{code or 'any'}")]
             for code in (None, *codes)
-        ]
+        ], []
 
+    form["listing_ids"] = []
     try:
         page = await load_listings(bot=bot, event_update=event_update, form=form)
     except (ConstructionApiClientError, TelegramAuthenticationError):
         return text + "\n\n" + t("rental_load_failed", language), [
             [place_button(form, t("search_geo_retry", language), "retry")],
-        ]
+        ], []
     form["next"] = page.meta.next_cursor
     form["listing_ids"] = [str(item.id) for item in page.data]
-    open_rows = []
-    if page.data:
-        cards = []
-        for index, item in enumerate(page.data):
-            kind = filter_label(item.property_type, language)
-            term = filter_label(item.rental_term, language)
-            summary = " ".join((item.description or "").split())
-            if len(summary) > 180:
-                summary = summary[:180].rstrip() + "…"
-            cards.append(f"{index + 1}. {kind} · {term}" + (f"\n{summary}" if summary else ""))
-            open_rows.append([place_button(
-                form, f"{index + 1}. {t('rental_open_listing', language)}", f"listing-{index}",
-            )])
-        text += "\n\n" + "\n\n".join(cards)
-    else:
-        text += "\n\n" + t("rental_listings_empty", language)
+    cards = []
+    for index, item in enumerate(page.data):
+        kind = filter_label(item.property_type, language)
+        term = filter_label(item.rental_term, language)
+        price = rental_price_line(getattr(item, "price_text", None), language)
+        card = f"{kind} · {term}\n{place}\n{price}"
+        summary = " ".join((item.description or "").split())
+        if len(summary) > 180:
+            summary = summary[:180].rstrip() + "…"
+        if summary:
+            card += f"\n\n{t('rental_description_label', language)}\n{summary}"
+        button = place_button(form, t("rental_open_listing", language), f"listing-{index}")
+        cards.append((card, InlineKeyboardMarkup(inline_keyboard=[[button]])))
+    text += "\n\n" + t("rental_found_listings" if cards else "rental_listings_empty", language)
     navigation = []
     if len(form["pages"]) > 1:
         navigation.append(place_button(form, "←", "previous"))
     if form["next"] is not None:
         navigation.append(place_button(form, "→", "next"))
-    return text, open_rows + ([navigation] if navigation else [])
+    return text, [navigation] if navigation else [], cards
 
 
 def change_filters(form, action):
@@ -270,8 +290,9 @@ def publication_rows(form):
     place = f"{form['country']['name']} · {form['city']['name']}"
     if step in ("pub_done", "pub_uncertain", "pub_pending"):
         key = "rental_published" if step == "pub_done" else "rental_publish_uncertain"
+        next_label = "rental_mine" if form.get("publication_origin") else "back"
         return place + "\n\n" + t(key, language), [
-            [place_button(form, t("back", language), "pub_return")],
+            [place_button(form, t(next_label, language), "pub_return")],
         ]
 
     rows = []
@@ -282,17 +303,16 @@ def publication_rows(form):
     elif step == "pub_term":
         text += "\n\n" + t("rental_filter_term", language)
         rows = [[place_button(form, filter_label(code, language), "pub_term-" + code)] for code in RENTAL_TERMS]
-    elif step in ("pub_description", "pub_contact"):
+    elif step in PUBLICATION_TEXT_NEXT:
         text += "\n\n" + t("rental_" + step, language)
         rows = [[place_button(form, t("rental_pub_skip", language), "pub_skip")]]
     elif step == "pub_review":
         text += "\n\n" + t("rental_pub_review", language)
         text += "\n" + filter_label(draft["property_type"], language)
         text += " · " + filter_label(draft["rental_term"], language)
+        text += "\n" + rental_price_line(draft.get("price_text"), language)
         if draft.get("description"):
             text += "\n\n" + draft["description"]
-        if draft.get("public_contact"):
-            text += "\n\n" + t("rental_pub_contact_label", language) + ": " + draft["public_contact"]
         if form.get("publication_notice"):
             text += "\n\n" + t("rental_pub_rejected", language)
         rows = [[place_button(form, t("rental_publish", language), "pub_save")]]
@@ -302,8 +322,8 @@ def publication_rows(form):
 
 def apply_publication_text(form, value):
     step = form["step"]
-    field = "description" if step == "pub_description" else "public_contact"
-    next_step = "pub_contact" if step == "pub_description" else "pub_review"
+    field, _ = RENTAL_TEXT_FIELDS[step.removeprefix("pub_")]
+    next_step = PUBLICATION_TEXT_NEXT[step]
     return {**form, "draft": {**form["draft"], field: value}, "step": next_step}
 
 
@@ -311,12 +331,28 @@ def change_publication(form, action):
     step = form["step"]
     if step == "pub_pending" and action == "pub_save":
         return {**form, "step": "pub_uncertain"}
+    origin = form.get("publication_origin")
     if step in ("pub_done", "pub_uncertain", "pub_pending"):
-        return {**form, "draft": {}, "step": "selected"} if action == "pub_return" else None
-    if action == "pub_cancel":
+        if action != "pub_return":
+            return None
+        if origin:
+            return {
+                **form, "draft": {}, "step": "mine", "publication_origin": None,
+                "rental_mine_back": "rental_host", "country": None, "city": None, "query": None, "pages": [None],
+            }
         return {**form, "draft": {}, "step": "selected"}
-    if step in ("pub_description", "pub_contact") and action == "pub_skip":
-        return apply_publication_text(form, None)
+    if action == "pub_cancel":
+        if origin:
+            return {
+                **form, "draft": {}, "step": origin, "publication_origin": None,
+                "country": None, "city": None, "query": None, "pages": [None],
+            }
+        return {**form, "draft": {}, "step": "selected"}
+    if action == "pub_skip":
+        if step == "pub_contact":
+            return {**form, "step": "pub_review"}
+        if step in PUBLICATION_TEXT_NEXT:
+            return apply_publication_text(form, None)
     if step == "pub_type" and action.startswith("pub_type-"):
         value = action.removeprefix("pub_type-")
         if value in PROPERTY_TYPES:
@@ -334,10 +370,11 @@ def change_publication(form, action):
 
 async def publish_listing(*, bot, event_update, form):
     context = make_platform_bot_api_context(bot=bot, update=event_update)
+    draft = {field: value for field, value in form["draft"].items() if field != "public_contact"}
     async with PlatformBotApiClient(application=bot_application(), context=context) as client:
         return await client.publish_rental(
             country_id=UUID(form["country"]["id"]), city_id=UUID(form["city"]["id"]),
-            **form["draft"],
+            **draft,
         )
 
 
@@ -387,16 +424,17 @@ async def render_my_rental_listings(form, *, bot, event_update):
     return title, [navigation] if navigation else []
 
 
-OWNED_LISTING_FIELDS = ("country_id", "city_id", "property_type", "rental_term", "description", "public_contact")
+OWNED_LISTING_FIELDS = (
+    "country_id", "city_id", "property_type", "rental_term", "description", "price_text",
+)
 
 
 def format_owned_listing(item, language):
     text = f"{item['country_name'][:150]} · {item['city_name'][:150]}"
     text += "\n" + filter_label(item["property_type"], language) + " · " + filter_label(item["rental_term"], language)
+    text += "\n" + rental_price_line(item.get("price_text"), language)
     if item["description"]:
         text += "\n\n" + item["description"][:1000]
-    if item["public_contact"]:
-        text += "\n\n" + t("rental_pub_contact_label", language) + ": " + item["public_contact"][:160]
     return text
 
 
@@ -414,7 +452,7 @@ def owned_listing_screen(form):
         actions = [
             ("rental_edit_place", "owned-place"), ("rental_filter_type", "owned-type"),
             ("rental_filter_term", "owned-term"), ("rental_edit_description", "owned-description"),
-            ("rental_pub_contact_label", "owned-contact"),
+            ("rental_price_label", "owned-price"),
         ]
         if item != form["owned_item"]:
             actions.append(("rental_save_mine", "owned-save"))
@@ -427,8 +465,7 @@ def owned_listing_screen(form):
             for code in choices
         ]
     else:
-        prompt = "rental_pub_description" if step == "owned_description" else "rental_pub_contact"
-        text = t(prompt, language)
+        text = t("rental_pub_" + step.removeprefix("owned_"), language)
         actions = [("rental_clear_field", "owned-clear")]
     return text, [[place_button(form, t(label, language), action)] for label, action in actions]
 
@@ -461,13 +498,15 @@ def change_owned_screen(form, action):
             }
         fields = {
             "owned-type": "owned_type", "owned-term": "owned_term",
-            "owned-description": "owned_description", "owned-contact": "owned_contact",
+            "owned-description": "owned_description", "owned-price": "owned_price",
         }
         if action in fields:
             return {**form, "step": fields[action]}
     if step == "owned_delete" and action == "back":
         return {**form, "step": "owned_card"}
-    if step in ("owned_type", "owned_term", "owned_description", "owned_contact"):
+    if step == "owned_contact" and action in ("back", "owned-clear"):
+        return {**form, "step": "owned_edit"}
+    if step in ("owned_type", "owned_term", *OWNED_TEXT_STEPS):
         if action == "back":
             return {**form, "step": "owned_edit"}
         if action.startswith("owned-value-"):
@@ -476,8 +515,8 @@ def change_owned_screen(form, action):
                 return edit_owned_draft(form, property_type=value)
             if step == "owned_term" and value in RENTAL_TERMS:
                 return edit_owned_draft(form, rental_term=value)
-        if action == "owned-clear" and step in ("owned_description", "owned_contact"):
-            field = "description" if step == "owned_description" else "public_contact"
+        if action == "owned-clear" and step in OWNED_TEXT_STEPS:
+            field, _ = RENTAL_TEXT_FIELDS[step.removeprefix("owned_")]
             return edit_owned_draft(form, **{field: None})
     return None
 
@@ -491,13 +530,15 @@ def select_rental_city(form, choice):
             city_id=choice["id"], city_name=choice["name"],
         )
         return {**updated, "owned_location": False, "country": None, "city": None, "query": None, "pages": [None]}
+    if form.get("publication_origin"):
+        return {**form, "step": "pub_type", "city": choice, "query": None, "pages": [None], "draft": {}}
     return {**form, "step": "selected", "city": choice, "query": None, "pages": [None]}
 
 
 async def change_owned_from_bot(*, bot, event_update, form):
     source = form["owned_item"]
     draft = form["owned_draft"] if form["step"] == "owned_edit" else None
-    fields = None if draft is None else {field: draft[field] for field in OWNED_LISTING_FIELDS}
+    fields = None if draft is None else {field: draft[field] for field in OWNED_LISTING_FIELDS if field in draft}
     context = make_platform_bot_api_context(bot=bot, update=event_update)
     async with PlatformBotApiClient(application=bot_application(), context=context) as client:
         return await client.change_my_rental_listing(
@@ -566,14 +607,25 @@ async def send_owned_listing_page(source, state, form, *, snapshot, bot, event_u
 
     previous = snapshot.get(FORM) or {}
     await cleanup_rental_messages(
-        bot, chat_id, [*previous.get("owned_card_message_ids", []), snapshot.get("last_menu_message_id")],
+        bot, chat_id, [*listing_card_message_ids(previous), snapshot.get("last_menu_message_id")],
     )
 
 
 def format_booking(item, language):
-    return f"#{str(item.id)[:8]} · {item.check_in:%d.%m.%Y} — {item.check_out:%d.%m.%Y}\n" + t(
+    return f"{item.check_in:%d.%m.%Y} — {item.check_out:%d.%m.%Y}\n" + t(
         "rental_booking_" + item.status, language,
     )
+
+
+def booking_list_label(item, language):
+    label = " ".join((item.listing_city_name or "").split())
+    if not label:
+        property_type = item.listing_property_type
+        label = filter_label(property_type, language) if property_type else t("rental_title", language)
+    if len(label) > 28:
+        label = label[:27].rstrip() + "…"
+    details = format_booking(item, language).replace("\n", " · ")
+    return f"{label} · {details}"
 
 
 async def render_booking_screen(form, *, bot, event_update):
@@ -581,16 +633,19 @@ async def render_booking_screen(form, *, bot, event_update):
     step = form["step"]
     form["booking_ids"] = []
     form["booking_older"] = None
+    form["booking_can_decide"] = False
     title = t("rental_bookings_incoming" if form["booking_role"] == "owner" else "rental_bookings", language)
     try:
         context = make_platform_bot_api_context(bot=bot, update=event_update)
         async with PlatformBotApiClient(application=bot_application(), context=context) as client:
             if step == "booking_list":
-                page = await client.rental_bookings(role=form["booking_role"], cursor=form["pages"][-1])
+                page = await client.rental_bookings(
+                    role=form["booking_role"], cursor=form["pages"][-1], language=language,
+                )
                 form["booking_ids"] = [str(item.id) for item in page.data]
                 form["next"] = page.meta.get("next_cursor")
                 rows = [
-                    [place_button(form, format_booking(item, language).replace("\n", " · "), f"booking-open-{index}")]
+                    [place_button(form, booking_list_label(item, language), f"booking-open-{index}")]
                     for index, item in enumerate(page.data)
                 ]
                 if not page.data:
@@ -602,15 +657,12 @@ async def render_booking_screen(form, *, bot, event_update):
                     navigation.append(place_button(form, "→", "next"))
                 if navigation:
                     rows.append(navigation)
-                other = "guest" if form["booking_role"] == "owner" else "owner"
-                label = "rental_bookings" if other == "guest" else "rental_bookings_incoming"
-                rows.append([place_button(form, t(label, language), f"booking-show-{other}")])
                 return title, rows, []
             booking = await client.rental_booking(booking_id=UUID(form["booking_id"]))
             title = format_booking(booking, language)
+            form["booking_version"] = booking.row_version
+            form["booking_can_decide"] = booking.viewer_role == "owner" and booking.status == "pending"
             if step == "booking_card":
-                form["booking_version"] = booking.row_version
-                form["booking_can_decide"] = booking.viewer_role == "owner" and booking.status == "pending"
                 try:
                     listing = await client.rental_listing_detail(listing_id=booking.listing_id)
                 except ConstructionApiClientError:
@@ -647,9 +699,12 @@ async def render_booking_screen(form, *, bot, event_update):
     rows = [[place_button(form, t("rental_booking_refresh", language), "booking-refresh")]]
     if form["booking_older"] is not None:
         rows.insert(0, [place_button(form, t("rental_booking_older", language), "booking-older")])
-    notice = form.pop("booking_chat_notice", None)
-    if notice:
-        title += "\n\n" + t(notice, language)
+    if form["booking_can_decide"]:
+        rows.append([place_button(form, t("rental_booking_approve", language), "booking-approve")])
+    for notice_key in ("booking_notice", "booking_chat_notice"):
+        notice = form.pop(notice_key, None)
+        if notice:
+            title += "\n\n" + t(notice, language)
     if not entries:
         title += "\n\n" + t("rental_booking_chat_empty", language)
     title += "\n\n" + t("rental_booking_type_message", language)
@@ -711,13 +766,16 @@ async def booking_mutation(*, bot, event_update, form, action):
 
 def change_booking_screen(form, action):
     step = form["step"]
-    if step == "home" and action == "booking-list":
-        return {**form, "step": "booking_list", "booking_role": "guest", "pages": [None]}
+    booking_entries = {
+        ("home", "booking-list"), ("home", "booking-incoming"),
+        ("rental_seek", "booking-list"), ("rental_host", "booking-incoming"),
+    }
+    if (step, action) in booking_entries and not (form.get("publication_origin") or form.get("owned_location")):
+        role = "owner" if action == "booking-incoming" else "guest"
+        return {**form, "step": "booking_list", "booking_role": role, "booking_back": step, "pages": [None]}
     if step == "booking_list":
         if action == "back":
-            return {**form, "step": "home", "pages": [None]}
-        if action in ("booking-show-owner", "booking-show-guest"):
-            return {**form, "booking_role": action.removeprefix("booking-show-"), "pages": [None]}
+            return {**form, "step": form.get("booking_back", "home"), "pages": [None]}
         if action.startswith("booking-open-"):
             items = form.get("booking_ids", [])
             index = action.removeprefix("booking-open-")
@@ -747,7 +805,7 @@ async def clear_booking_chat_messages(bot, chat_id, message_ids):
 
 
 async def replace_marketplace_screen(
-    event, state, form, *, snapshot, bot, text, markup, transcript, delete_input=True,
+    event, state, form, *, snapshot, bot, text, markup, transcript, result_cards=(), delete_input=True,
 ):
     source = event if isinstance(event, Message) else event.message
     sent_ids = []
@@ -756,13 +814,20 @@ async def replace_marketplace_screen(
         for chunk in transcript:
             sent = await bot.send_message(source.chat.id, chunk, parse_mode=None)
             sent_ids.append(sent.message_id)
+        for card_text, card_markup in result_cards:
+            sent = await bot.send_message(source.chat.id, card_text, reply_markup=card_markup, parse_mode=None)
+            sent_ids.append(sent.message_id)
         sent = await bot.send_message(source.chat.id, text, reply_markup=markup)
-        live = await state.get_data()
         sent_ids.append(sent.message_id)
+        live = await state.get_data()
         if any(live.get(key) != snapshot.get(key) for key in (FORM, "last_menu_message_id")):
             return
         await state.update_data(**{
-            FORM: {**form, "menu": sent.message_id, "booking_chat_message_ids": sent_ids[:-1]},
+            FORM: {
+                **form, "menu": sent.message_id,
+                "booking_chat_message_ids": sent_ids[:len(transcript)],
+                "result_card_message_ids": sent_ids[len(transcript):-1],
+            },
             "last_menu_message_id": sent.message_id,
         })
         applied = True
@@ -772,7 +837,11 @@ async def replace_marketplace_screen(
         if not applied:
             await clear_booking_chat_messages(bot, source.chat.id, sent_ids)
     previous = snapshot.get(FORM) or {}
-    obsolete = [*previous.get("booking_chat_message_ids", []), snapshot.get("last_menu_message_id")]
+    obsolete = [
+        *previous.get("booking_chat_message_ids", []),
+        *listing_card_message_ids(previous),
+        snapshot.get("last_menu_message_id"),
+    ]
     if delete_input and isinstance(event, Message):
         obsolete.append(event.message_id)
     await clear_booking_chat_messages(bot, source.chat.id, obsolete)
@@ -792,11 +861,17 @@ async def render(event, state, form, *, snapshot, bot, event_update, input_error
     language = form["language"]
     jobs = marketplace_jobs.has_jobs(form)
     text = t("menu_jobs" if jobs else "rental_title", language)
+    send_uncertain = "rental_booking_send_uncertain" in (
+        form.get("booking_chat_notice"), form.get("app_notice"),
+    )
     rows = []
     transcript = []
     form = {**form, "token": uuid4().hex[:16], "options": [], "geo_keys": [], "next": None}
     source = event if isinstance(event, Message) else event.message
+    result_cards = []
     form["owned_card_message_ids"] = []
+    form.pop("job_result_card_message_ids", None)
+    form["result_card_message_ids"] = []
     if form["step"] in ("mine", "job_mine"):
         await send_owned_listing_page(
             source, state, form, snapshot=snapshot, bot=bot, event_update=event_update,
@@ -806,9 +881,8 @@ async def render(event, state, form, *, snapshot, bot, event_update, input_error
 
     if jobs and form["step"] == "home":
         rows = [
-            [place_button(form, t("jobs_find_work_btn", language), "job-find")],
-            [place_button(form, t("jobs_my_vacancies_btn", language), "job-mine")],
-            [place_button(form, t("jobs_applications", language), "job-applications")],
+            [place_button(form, t("jobs_seek_work", language), "job-seek")],
+            [place_button(form, t("jobs_hire_people", language), "job-hire")],
             [InlineKeyboardButton(text=t("main_menu", language), callback_data="GLOBAL_MAIN_MENU")],
         ]
     elif jobs and form["step"].startswith("job_app_"):
@@ -821,11 +895,32 @@ async def render(event, state, form, *, snapshot, bot, event_update, input_error
             form, button=place_button, app=bot_application, bot=bot, event_update=event_update,
         )
         text += "\n\n" + section
+        if form["step"] == "job_results":
+            place = marketplace_jobs.job_location_label(form)
+            for index, item in enumerate(form["job_results"]):
+                card = marketplace_jobs.format_public_job_card(
+                    item, place=place, language=language, preview=True,
+                )
+                button = place_button(form, t("jobs_open_vacancy", language), f"job-open-{index}")
+                result_cards.append((card, InlineKeyboardMarkup(inline_keyboard=[[button]])))
     elif form["step"] == "home":
         rows = [
-            [place_button(form, t("rental_mine", language), "mine")],
-            [place_button(form, t("rental_find_listings", language), "find")],
+            [place_button(form, t("rental_seek_home", language), "seek")],
+            [place_button(form, t("rental_host_home", language), "host")],
+            [InlineKeyboardButton(text=t("main_menu", language), callback_data="GLOBAL_MAIN_MENU")],
+        ]
+    elif form["step"] == "rental_seek":
+        text += "\n\n" + t("rental_seek_home", language)
+        rows = [
+            [place_button(form, t("rental_search_home", language), "find")],
             [place_button(form, t("rental_bookings", language), "booking-list")],
+        ]
+    elif form["step"] == "rental_host":
+        text += "\n\n" + t("rental_host_home", language)
+        rows = [
+            [place_button(form, t("rental_bookings_incoming", language), "booking-incoming")],
+            [place_button(form, t("rental_publish", language), "host-publish")],
+            [place_button(form, t("rental_mine", language), "mine")],
         ]
     elif form["step"].startswith("request_booking_"):
         section, rows = booking_request_screen(form)
@@ -840,9 +935,11 @@ async def render(event, state, form, *, snapshot, bot, event_update, input_error
         section, rows = owned_listing_screen(form)
         text += "\n\n" + section
     elif form["step"] in ("selected", "types", "terms", "results", "detail"):
-        section, rows = await render_rental_search(form, bot=bot, event_update=event_update)
+        section, rows, result_cards = await render_rental_search(form, bot=bot, event_update=event_update)
         text += "\n\n" + section
     else:
+        if not jobs and form.get("publication_origin"):
+            text += "\n\n" + t("rental_publish", language)
         if country is not None:
             text += f"\n\n{country['name']}"
         text += "\n\n" + t("rental_choose_" + form["step"], language)
@@ -896,7 +993,12 @@ async def render(event, state, form, *, snapshot, bot, event_update, input_error
 
     if form["step"] != "home":
         if not form["step"].startswith("pub_"):
-            rows.append([place_button(form, t("back", language), "back")])
+            back_label = {
+                "job_results": "jobs_change_search",
+                "job_done": "jobs_my_vacancies_btn",
+                marketplace_job_application_ui.APPLY_REVIEW: "jobs_edit_application_text",
+            }.get(form["step"], "back")
+            rows.append([place_button(form, t(back_label, language), "back")])
         rows.append([InlineKeyboardButton(text=t("main_menu", language), callback_data="GLOBAL_MAIN_MENU")])
 
     if input_error and not text.endswith(input_error):
@@ -909,13 +1011,23 @@ async def render(event, state, form, *, snapshot, bot, event_update, input_error
         return
     markup = InlineKeyboardMarkup(inline_keyboard=rows)
     previous_step = (snapshot.get(FORM) or {}).get("step", "")
-    fresh_job_prompt = jobs and isinstance(event, Message) and (
-        previous_step in marketplace_jobs.PUBLICATION_STEPS or previous_step.startswith("job_owned_")
+    fresh_draft_prompt = isinstance(event, Message) and (
+        form["step"] == "pub_price" or previous_step in ("pub_price", "owned_price", marketplace_job_application_ui.APPLY_TEXT)
     )
-    if transcript or fresh_job_prompt or input_error:
+    fresh_text_prompt = isinstance(event, Message) and (
+        previous_step in (
+            "pub_description", "owned_description",
+            "request_booking_in", "request_booking_out", "booking_chat", marketplace_job_application_ui.CHAT,
+        )
+        or previous_step in marketplace_jobs.PUBLICATION_STEPS
+        or previous_step.startswith("job_owned_")
+    )
+    notice_opened = (getattr(event, "data", None) or "").startswith(CHAT_NOTICE_PREFIX)
+    if result_cards or transcript or fresh_text_prompt or fresh_draft_prompt or input_error or notice_opened:
         await replace_marketplace_screen(
             event, state, form, snapshot=snapshot, bot=bot, text=text, markup=markup,
-            transcript=transcript, delete_input=input_error is None,
+            transcript=transcript, result_cards=result_cards,
+            delete_input=input_error is None and not send_uncertain,
         )
         return
     menu_id = snapshot.get("last_menu_message_id")
@@ -935,7 +1047,7 @@ async def render(event, state, form, *, snapshot, bot, event_update, input_error
     chat_id = (event if isinstance(event, Message) else event.message).chat.id
     await clear_booking_chat_messages(bot, chat_id, previous_chat)
     previous = snapshot.get(FORM) or {}
-    await cleanup_rental_messages(bot, source.chat.id, previous.get("owned_card_message_ids"))
+    await cleanup_rental_messages(bot, source.chat.id, listing_card_message_ids(previous))
 
 
 def change_selection(form, action):
@@ -951,7 +1063,7 @@ def change_selection(form, action):
         return marketplace_jobs.change_job_screen(form, action)
     if form["step"].startswith("request_booking_") or (form["step"] == "detail" and action == "booking-start"):
         return change_booking_request(form, action)
-    if form["step"].startswith("booking_") or (form["step"] == "home" and action == "booking-list"):
+    if form["step"].startswith("booking_") or action in ("booking-list", "booking-incoming"):
         updated = change_booking_screen(form, action)
         if updated is not None:
             return updated
@@ -960,13 +1072,40 @@ def change_selection(form, action):
     if form["step"] == "country" and action == "back" and form.get("owned_location"):
         return {**form, "step": "owned_edit", "owned_location": False, "country": None,
                 "city": None, "query": None, "pages": [None]}
-    if form["step"] == "home":
-        next_step = {"mine": "mine", "find": "country"}.get(action)
+    step = form["step"]
+    if step == "rental_seek":
+        if action == "find":
+            return {
+                **form, "step": "country", "rental_country_back": "rental_seek",
+                "country": None, "city": None, "query": None, "pages": [None],
+            }
+        if action == "back":
+            return {**form, "step": "home", "rental_country_back": "home"}
+    if step == "rental_host" and action == "host-publish":
+        return {
+            **form, "step": "country", "publication_origin": step,
+            "country": None, "city": None, "query": None, "pages": [None],
+        }
+    if step == "rental_host" and action == "mine":
+        return {
+            **form, "step": "mine", "rental_mine_back": "rental_host",
+            "country": None, "city": None, "query": None, "pages": [None],
+        }
+    if step == "home":
+        next_step = {"mine": "mine", "find": "country", "seek": "rental_seek", "host": "rental_host"}.get(action)
         if next_step is None:
             return None
         return {**form, "step": next_step, "query": None, "pages": [None]}
-    if form["step"] in ("country", "mine") and action == "back":
-        return {**form, "step": "home", "country": None, "city": None, "query": None, "pages": [None]}
+    if step in ("country", "mine", "rental_host") and action == "back":
+        destination = "home"
+        if step == "country":
+            destination = form.get("publication_origin") or form.get("rental_country_back", "home")
+        elif step == "mine":
+            destination = form.get("rental_mine_back", "home")
+        return {
+            **form, "step": destination, "publication_origin": None,
+            "country": None, "city": None, "query": None, "pages": [None],
+        }
     if form["step"].startswith("pub_"):
         return change_publication(form, action)
     if action == "next" and form["next"] is not None:
@@ -994,7 +1133,35 @@ def is_rental_callback_source(form, message_id, action):
             card_id == message_id and action == f"owned-open-{index}"
             for index, card_id in enumerate(form.get("owned_card_message_ids", []))
         )
+    cards = result_card_ids(form)
+    prefix = {"job_results": "job-open-", "results": "listing-"}.get(form["step"])
+    if cards is not None and prefix and action.startswith(prefix):
+        return any(
+            card_id == message_id and action == f"{prefix}{index}"
+            for index, card_id in enumerate(cards)
+        )
     return message_id == form["menu"]
+
+
+async def open_notified_chat(callback, *, bot, event_update, language):
+    kind, thread_id = parse_chat_notice(callback.data)
+    context = make_platform_bot_api_context(bot=bot, update=event_update)
+    async with PlatformBotApiClient(application=bot_application(), context=context) as client:
+        if kind == "j":
+            item = await client.job_application(application_id=thread_id)
+            screen = {
+                "marketplace_section": "jobs", "step": marketplace_job_application_ui.CHAT,
+                "application_id": str(thread_id), "app_role": item.viewer_role,
+            }
+        else:
+            item = await client.rental_booking(booking_id=thread_id)
+            screen = {
+                "marketplace_section": "rental", "step": "booking_chat",
+                "booking_id": str(thread_id), "booking_role": item.viewer_role,
+            }
+    if item.id != thread_id:
+        raise ValueError("Unexpected chat.")
+    return {**screen, "sender": callback.from_user.id, "language": language, "pages": [None]}
 
 
 @router.callback_query(F.data.in_((OPEN, marketplace_jobs.ENTRY)) | F.data.startswith(PREFIX))
@@ -1009,7 +1176,14 @@ async def rental_location_callback(callback: CallbackQuery, state, bot, event_up
         menu = callback.message.message_id
         form = None
         if await state.get_state() is None:
-            if callback.data in (OPEN, marketplace_jobs.ENTRY):
+            if callback.data.startswith(CHAT_NOTICE_PREFIX):
+                language = await get_rental_language(callback.from_user.id, language)
+                reopen = "rental_load_failed"
+                try:
+                    form = await open_notified_chat(callback, bot=bot, event_update=event_update, language=language)
+                except (ConstructionApiClientError, TelegramAuthenticationError, ValueError):
+                    pass
+            elif callback.data in (OPEN, marketplace_jobs.ENTRY):
                 if menu == data.get("last_menu_message_id") and is_rental_entry(callback.message, callback.data):
                     language = await get_rental_language(callback.from_user.id, language)
                     form = {
@@ -1037,7 +1211,9 @@ async def rental_location_callback(callback: CallbackQuery, state, bot, event_up
                         if applying:
                             updated = await application_ui.submit_application(pending, **context)
                         else:
-                            updated = await application_ui.decide_application(pending, **context, decision=decision)
+                            updated = await application_ui.decide_application(
+                                pending, **context, decision=decision, return_step=existing["step"],
+                            )
                         await render(
                             callback, state, updated, snapshot={**data, FORM: pending},
                             bot=bot, event_update=event_update,
@@ -1070,9 +1246,9 @@ async def rental_location_callback(callback: CallbackQuery, state, bot, event_up
                         await render(callback, state, updated, snapshot=snapshot, bot=bot, event_update=event_update)
                         return
                     booking_submit = existing["step"] == "request_booking_review" and parts[2] == "booking-submit"
-                    booking_decision = (
-                        existing["step"] == "booking_card" and existing.get("booking_can_decide")
-                        and parts[2] in ("booking-approve", "booking-reject")
+                    booking_decision = existing.get("booking_can_decide") and (
+                        (existing["step"] == "booking_card" and parts[2] in ("booking-approve", "booking-reject"))
+                        or (existing["step"] == "booking_chat" and parts[2] == "booking-approve")
                     )
                     if booking_submit or booking_decision:
                         await callback.answer()
@@ -1089,10 +1265,11 @@ async def rental_location_callback(callback: CallbackQuery, state, bot, event_up
                         except (TelegramAuthenticationError, ValueError):
                             updated["booking_notice"] = "rental_booking_action_unconfirmed"
                         else:
-                            updated.update(
-                                step="booking_card", booking_id=str(booking.id), booking_role=booking.viewer_role,
-                                booking_request_id=None, booking_check_in=None, booking_check_out=None, pages=[None],
-                            )
+                            if existing["step"] != "booking_chat":
+                                updated.update(
+                                    step="booking_card", booking_id=str(booking.id), booking_role=booking.viewer_role,
+                                    booking_request_id=None, booking_check_in=None, booking_check_out=None, pages=[None],
+                                )
                         await render(callback, state, updated, snapshot=data, bot=bot, event_update=event_update)
                         return
                     if (
@@ -1157,8 +1334,10 @@ class RentalPlaceInput(BaseFilter):
             return False
         if form["step"] == marketplace_job_application_ui.CHAT:
             return bool(form.get("app_chat_ready"))
+        if form["step"] == marketplace_job_application_ui.APPLY_TEXT:
+            return True
         return form["step"] in (
-            "country", "city", "pub_description", "pub_contact", "owned_description", "owned_contact",
+            "country", "city", *PUBLICATION_TEXT_NEXT, *OWNED_TEXT_STEPS,
             "booking_chat", "request_booking_in", "request_booking_out",
             *marketplace_jobs.TEXT_STEPS,
         )
@@ -1174,6 +1353,16 @@ async def rental_location_query(message: Message, state, bot, event_update):
         if form is None:
             return
         query = message.text.strip()
+        if form["step"] == marketplace_job_application_ui.APPLY_TEXT:
+            updated = marketplace_job_application_ui.accept_introduction(form, query)
+            if updated is None:
+                await render(
+                    message, state, form, snapshot=data, bot=bot, event_update=event_update,
+                    input_error=t("jobs_text_invalid", form["language"]).format(limit=4000),
+                )
+            else:
+                await render(message, state, updated, snapshot=data, bot=bot, event_update=event_update)
+            return
         if form["step"] == marketplace_job_application_ui.CHAT:
             if not query or len(query) > 4000 or "\x00" in query:
                 await message.answer(t("rental_booking_type_message", form["language"]))
@@ -1218,26 +1407,18 @@ async def rental_location_query(message: Message, state, bot, event_update):
                 updated["booking_chat_notice"] = "rental_booking_send_uncertain"
             await render(message, state, updated, snapshot=data, bot=bot, event_update=event_update)
             return
-        if form["step"] in ("owned_description", "owned_contact"):
-            field = "description" if form["step"] == "owned_description" else "public_contact"
-            if not query or len(query) > (1000 if field == "description" else 160) or "\x00" in query:
-                prompt = "rental_pub_description" if field == "description" else "rental_pub_contact"
-                await message.answer(t(prompt, form["language"]))
-                return
-            await render(
-                message, state, edit_owned_draft(form, **{field: query}),
-                snapshot=data, bot=bot, event_update=event_update,
-            )
-            return
-        if form["step"] in ("pub_description", "pub_contact"):
-            limit = 1000 if form["step"] == "pub_description" else 160
+        step = form["step"]
+        if step in (*OWNED_TEXT_STEPS, *PUBLICATION_TEXT_NEXT):
+            name = step.split("_", 1)[1]
+            field, limit = RENTAL_TEXT_FIELDS[name]
             if not query or len(query) > limit or "\x00" in query:
-                await message.answer(t("rental_" + form["step"], form["language"]))
+                await message.answer(t("rental_pub_" + name, form["language"]))
                 return
-            await render(
-                message, state, apply_publication_text(form, query),
-                snapshot=data, bot=bot, event_update=event_update,
+            updated = (
+                apply_publication_text(form, query) if step in PUBLICATION_TEXT_NEXT
+                else edit_owned_draft(form, **{field: query})
             )
+            await render(message, state, updated, snapshot=data, bot=bot, event_update=event_update)
             return
         if len(query) > 100:
             await message.answer(t("rental_query_length", form["language"]))

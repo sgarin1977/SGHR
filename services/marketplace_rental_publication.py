@@ -11,6 +11,8 @@ from services.api_identity import ApiIdentityAccessError
 from services.api_platform_principal import ApiPlatformPrincipal, build_api_platform_principal_service
 from services.marketplace_rental_search import PropertyTypeCode, RentalTerm
 
+RENTAL_PRICE_TEXT_LIMIT = 120
+
 
 class RentalPublicationAccessError(PermissionError):
     pass
@@ -29,8 +31,9 @@ class RentalPublicationForm(BaseModel):
     rental_term: RentalTerm
     description: str | None = None
     public_contact: str | None = None
+    price_text: str | None = Field(default=None, max_length=RENTAL_PRICE_TEXT_LIMIT)
 
-    @field_validator("description", "public_contact")
+    @field_validator("description", "public_contact", "price_text")
     @classmethod
     def clean_optional_text(cls, value):
         if value is None:
@@ -43,6 +46,12 @@ class RentalPublicationForm(BaseModel):
 class RentalListingEditFields(RentalPublicationForm):
     description: str | None = Field(default=None, max_length=1000)
     public_contact: str | None = Field(default=None, max_length=160)
+
+    def edit_values(self, *, mode="python", exclude=()):
+        omitted = set(exclude) | {"public_contact"}
+        if "price_text" not in self.model_fields_set:
+            omitted.add("price_text")
+        return self.model_dump(mode=mode, exclude=omitted)
 
 
 class OwnedRentalListingNotFound(ValueError):
@@ -71,7 +80,7 @@ class MarketplaceRentalPublicationService:
         if type(expected_row_version) is not int or not 1 <= expected_row_version < 2**63 - 1:
             raise RentalPublicationValidationError("Listing version is invalid.")
         try:
-            edited = None if fields is None else RentalListingEditFields.model_validate(fields).model_dump()
+            edited = None if fields is None else RentalListingEditFields.model_validate(fields).edit_values()
         except ValidationError:
             raise RentalPublicationValidationError("Rental listing fields are invalid.") from None
 
@@ -108,7 +117,9 @@ class MarketplaceRentalPublicationService:
 
         try:
             current = await self.identity.require_principal(user_id=principal.user_id)
-            row = await self.repository.publish(owner_user_id=current.user_id, **form.model_dump())
+            row = await self.repository.publish(
+                owner_user_id=current.user_id, **form.model_dump(exclude={"public_contact"}),
+            )
             if row is None:
                 raise RentalPublicationValidationError("Choose an active city in the selected country.")
             result = PublishedRentalListing(id=row.id, row_version=row.row_version)

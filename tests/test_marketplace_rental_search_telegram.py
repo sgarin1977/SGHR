@@ -11,14 +11,27 @@ from sqlalchemy import update
 from api.platform_bot_context import make_platform_bot_api_context
 from api.routes.platform_bot_entry import get_platform_bot_rates, get_platform_bot_users
 from handlers import marketplace_rental as rental
+from services import platform_bot_auth_proof
 from services.platform_bot_api_client import PlatformBotApiClient
 from test_marketplace_rental_http import api, identifier
 from test_marketplace_rental_search import rental_database
 from test_marketplace_rental_telegram import action, picker, tap
 
 
+@pytest.fixture
+def bot_clock(monkeypatch):
+    class FixedClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return current.replace(tzinfo=None) if tz is None else current.astimezone(tz)
+
+    current = FixedClock(2026, 1, 1, tzinfo=timezone.utc)
+    monkeypatch.setattr(platform_bot_auth_proof, "datetime", FixedClock)
+    return current
+
+
 @pytest.mark.asyncio
-async def test_bot_client_reads_shared_search_using_canonical_user(api):
+async def test_bot_client_reads_shared_search_using_canonical_user(api, bot_clock):
     actor_id = identifier(12)
     users = SimpleNamespace(
         get_by_platform_account=AsyncMock(return_value=SimpleNamespace(user_id=actor_id, status="active")),
@@ -30,7 +43,7 @@ async def test_bot_client_reads_shared_search_using_canonical_user(api):
         update = Update.model_validate({
             "update_id": 1,
             "message": {
-                "message_id": 1, "date": int(datetime.now(timezone.utc).timestamp()),
+                "message_id": 1, "date": int(bot_clock.timestamp()),
                 "chat": {"id": 42, "type": "private"},
                 "from": {"id": 42, "is_bot": False, "first_name": "Test"},
                 "text": "Search",
@@ -45,11 +58,13 @@ async def test_bot_client_reads_shared_search_using_canonical_user(api):
     listing, = result.data
     assert listing.id == identifier(30)
     assert "public_contact" not in listing.model_dump()
+    users.get_by_platform_account.assert_awaited_once_with("telegram", "42")
+    users.get_by_id.assert_awaited_once_with(actor_id)
     api.rate.ensure_platform_user_allowed.assert_awaited_once_with(user_id=actor_id)
 
 
 @pytest.mark.asyncio
-async def test_mine_uses_the_current_telegram_owner_and_keeps_russia_hidden(api):
+async def test_mine_uses_the_current_telegram_owner_and_keeps_russia_hidden(api, bot_clock):
     table = api.repository.listings
     api.session.execute(
         update(table).where(table.c.id.in_([identifier(30), identifier(32), identifier(33), identifier(37)]))
@@ -71,7 +86,7 @@ async def test_mine_uses_the_current_telegram_owner_and_keeps_russia_hidden(api)
         event = Update.model_validate({
             "update_id": 1,
             "message": {
-                "message_id": 1, "date": int(datetime.now(timezone.utc).timestamp()),
+                "message_id": 1, "date": int(bot_clock.timestamp()),
                 "chat": {"id": 42, "type": "private"},
                 "from": {"id": 42, "is_bot": False, "first_name": "Test"},
                 "text": "My listings",
@@ -119,9 +134,13 @@ async def test_telegram_filters_and_cursors_keep_the_exact_place_and_selections(
     assert first["property_type"] == "house"
     assert first["rental_term"] == "three_months_to_one_year"
     assert first["pages"] == [None]
-    assert "A quiet house" in picker.draw.await_args.kwargs["text"]
+    card, controls = picker.bot.send_message.await_args_list[-2:]
+    assert "A quiet house" in card.args[1]
+    assert "A quiet house" not in controls.args[1]
+    card_id, = picker.state.data[rental.FORM]["result_card_message_ids"]
 
     await tap(picker, action(picker, "next"))
+    picker.bot.delete_message.assert_any_await(chat_id=42, message_id=card_id)
     second = load.await_args.kwargs["form"]
     assert second["pages"] == [None, "MQ"]
     for key in ("country", "city", "property_type", "rental_term"):

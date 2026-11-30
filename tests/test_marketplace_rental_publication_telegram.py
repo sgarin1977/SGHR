@@ -42,7 +42,7 @@ async def test_bot_publishes_to_shared_catalogue_for_verified_account(api):
         async with PlatformBotApiClient(application=api.app, context=context) as client:
             result = await client.publish_rental(
                 country_id=identifier(1), city_id=identifier(3), property_type="room",
-                rental_term="under_one_month", description="Quiet room",
+                rental_term="under_one_month", description="Quiet room", price_text="650 EUR / місяць",
             )
 
     response = await request(api, "GET", user=13, params={
@@ -51,6 +51,7 @@ async def test_bot_publishes_to_shared_catalogue_for_verified_account(api):
     assert response.status_code == 200, response.text
     item, = response.json()["data"]
     assert item["id"] == str(result.id) and item["description"] == "Quiet room"
+    assert item["price_text"] == "650 EUR / місяць"
     table = api.repository.listings
     owner = api.session.execute(select(table.c.owner_user_id).where(table.c.id == result.id)).scalar_one()
     assert owner == actor_id
@@ -58,16 +59,20 @@ async def test_bot_publishes_to_shared_catalogue_for_verified_account(api):
 
 async def prepare_preview(picker):
     await tap(picker, rental.OPEN)
-    await tap(picker, action(picker, "find"))
+    await tap(picker, action(picker, "host"))
+    await tap(picker, action(picker, "host-publish"))
     await tap(picker, action(picker, "pick-0"))
     await tap(picker, action(picker, "pick-0"))
-    await tap(picker, action(picker, "publish"))
+    assert picker.state.data[rental.FORM]["step"] == "pub_type"
     await tap(picker, action(picker, "pub_type-room"))
     await tap(picker, action(picker, "pub_term-under_one_month"))
-    await rental.rental_location_query(message(content="  Quiet room  "), picker.state, object(), object())
-    await tap(picker, action(picker, "pub_skip"))
+    await rental.rental_location_query(message(content="  Quiet room  "), picker.state, picker.bot, object())
+    assert picker.state.data[rental.FORM]["step"] == "pub_price"
+    await rental.rental_location_query(message(content="650 EUR / місяць"), picker.state, picker.bot, object())
     assert picker.state.data[rental.FORM]["step"] == "pub_review"
-    assert "Quiet room" in picker.draw.await_args.kwargs["text"]
+    text = picker.bot.send_message.await_args.args[1]
+    assert "Quiet room" in text
+    assert "Ціна: 650 EUR / місяць" in text
 
 
 @pytest.mark.asyncio
@@ -82,7 +87,7 @@ async def test_confirm_is_required_and_duplicate_button_cannot_publish_twice(pic
     draft = publish.await_args.kwargs["form"]["draft"]
     assert draft == {
         "property_type": "room", "rental_term": "under_one_month",
-        "description": "Quiet room", "public_contact": None,
+        "description": "Quiet room", "price_text": "650 EUR / місяць",
     }
     await tap(picker, confirm)
     publish.assert_awaited_once()
@@ -94,7 +99,7 @@ async def test_cancel_discards_draft_without_writing(picker, monkeypatch):
     monkeypatch.setattr(rental, "publish_listing", publish)
     await prepare_preview(picker)
     await tap(picker, action(picker, "pub_cancel"))
-    assert picker.state.data[rental.FORM]["step"] == "selected"
+    assert picker.state.data[rental.FORM]["step"] == "rental_host"
     assert picker.state.data[rental.FORM]["draft"] == {}
     publish.assert_not_awaited()
 

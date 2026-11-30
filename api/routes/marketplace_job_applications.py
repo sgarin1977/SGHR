@@ -10,6 +10,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from api.auth import invalid_token_error
 from api.dependencies import get_api_session
 from api.errors import ApiHttpError
+from api.marketplace_chat_notifications import notify_chat_message
 from api.pagination import decode_page_cursor, encode_page_cursor
 from api.responses import success_envelope
 from api.routes.marketplace_rental_listings import require_rental_bot_principal
@@ -35,6 +36,7 @@ Service = Annotated[MarketplaceJobApplicationService, Depends(get_job_applicatio
 class ApplicationApplyRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     vacancy_id: UUID
+    introduction: str | None = Field(default=None, strict=True, max_length=4000)
 
 
 class ApplicationListQuery(BaseModel):
@@ -136,7 +138,12 @@ async def apply_to_vacancy(
     request: Request, response: Response, principal: Principal, service: Service, body: ApplicationApplyRequest,
 ):
     with translate_application_errors():
-        data = await service.apply(principal=principal, vacancy_id=body.vacancy_id)
+        data, created = await service.apply(
+            principal=principal, vacancy_id=body.vacancy_id, introduction=body.introduction, report_insert=True,
+        )
+    await notify_chat_message(
+        request, service=service, principal=principal, kind="j", thread_id=data.id, created=created,
+    )
     return application_envelope(request, response, data=data)
 
 
@@ -155,7 +162,13 @@ async def decide_application(
     principal: Principal, service: Service, body: ApplicationDecisionInput,
 ):
     with translate_application_errors():
-        data = await service.decide(principal=principal, application_id=application_id, request=body)
+        data, changed = await service.decide(
+            principal=principal, application_id=application_id, request=body, report_change=True,
+        )
+    await notify_chat_message(
+        request, service=service, principal=principal, kind="j", thread_id=application_id,
+        created=changed and data.status == "accepted", notice_key="marketplace_job_application_accepted_notice",
+    )
     return application_envelope(request, response, data=data)
 
 
@@ -177,5 +190,10 @@ async def send_application_message(
     principal: Principal, service: Service, body: ApplicationMessageInput,
 ):
     with translate_application_errors():
-        data = await service.send_message(principal=principal, application_id=application_id, message=body)
+        data, created = await service.send_message(
+            principal=principal, application_id=application_id, message=body, report_insert=True,
+        )
+    await notify_chat_message(
+        request, service=service, principal=principal, kind="j", thread_id=application_id, created=created,
+    )
     return application_envelope(request, response, data=data)

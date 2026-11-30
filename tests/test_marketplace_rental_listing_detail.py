@@ -1,4 +1,4 @@
-"""Rental contacts appear on authorized published listing details."""
+"""Listing details do not expose legacy rental contacts."""
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -19,7 +19,7 @@ from test_marketplace_rental_telegram import action, picker, tap
 
 
 @pytest.mark.asyncio
-async def test_public_contact_is_only_in_the_published_detail(api):
+async def test_legacy_contact_is_hidden_from_search_and_listing_detail(api):
     filters = {"country_id": str(identifier(1)), "city_id": str(identifier(3))}
     result = await request(api, "GET", params=filters)
     assert result.status_code == 200, result.text
@@ -35,7 +35,8 @@ async def test_public_contact_is_only_in_the_published_detail(api):
         response = await client.get(root + str(identifier(30)), headers=headers)
         assert response.status_code == 200, response.text
         data = response.json()["data"]
-        assert data["public_contact"] == "stored-contact" and "owner_user_id" not in data
+        assert "public_contact" not in data and "owner_user_id" not in data
+        assert "stored-contact" not in response.text
         assert (await client.get(root + str(identifier(30)))).status_code == 401
         for hidden in (33, 35, 36, 99):
             response = await client.get(root + str(identifier(hidden)), headers=headers)
@@ -76,7 +77,7 @@ async def test_bot_client_reads_exact_card_without_tenant(api, monkeypatch):
         context = make_platform_bot_api_context(bot=bot, update=update)
         async with PlatformBotApiClient(application=api.app, context=context) as client:
             item = await client.rental_listing_detail(listing_id=identifier(30))
-    assert item.id == identifier(30) and item.public_contact == "stored-contact"
+    assert item.id == identifier(30) and "public_contact" not in item.model_dump()
     users.get_by_platform_account.assert_awaited_once_with("telegram", "42")
     users.get_by_id.assert_awaited_once_with(person)
     api.rate.ensure_platform_user_allowed.assert_awaited_once_with(user_id=person)
@@ -87,10 +88,13 @@ async def test_telegram_opens_exact_listing_from_results(picker, monkeypatch):
     listing = SimpleNamespace(
         id=identifier(30), country_id=identifier(1), city_id=identifier(2),
         property_type="room", rental_term="under_one_month",
-        description="Quiet room", public_contact="@owner",
+        description="Quiet room", public_contact="@owner", price_text="90 EUR / день",
     )
+    other = SimpleNamespace(**(vars(listing) | {
+        "id": identifier(31), "description": "Another room", "price_text": "110 EUR / день",
+    }))
     search = AsyncMock(return_value=SimpleNamespace(
-        data=(listing,), meta=SimpleNamespace(next_cursor=None),
+        data=(listing, other), meta=SimpleNamespace(next_cursor=None),
     ))
     load = AsyncMock(return_value=listing)
     monkeypatch.setattr(rental, "load_listings", search)
@@ -100,11 +104,28 @@ async def test_telegram_opens_exact_listing_from_results(picker, monkeypatch):
     await tap(picker, action(picker, "pick-0"))
     await tap(picker, action(picker, "pick-0"))
     await tap(picker, action(picker, "search"))
-    assert "@owner" not in picker.draw.await_args.kwargs["text"]
+    first, second, controls = picker.bot.send_message.await_args_list[-3:]
+    assert "Ціна: 90 EUR / день" in first.args[1] and "Опис\nQuiet room" in first.args[1]
+    assert "Another room" in second.args[1] and "Quiet room" not in second.args[1]
+    assert "Знайдені оголошення" in controls.args[1] and "Quiet room" not in controls.args[1]
+    assert "@owner" not in first.args[1]
+    first_id, second_id = picker.state.data[rental.FORM]["result_card_message_ids"]
+    open_first = first.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+    wrong_source = await tap(picker, open_first, message_id=second_id)
+    assert wrong_source.answer.await_args.kwargs["show_alert"] is True
+    load.assert_not_awaited()
 
-    await tap(picker, action(picker, "listing-0"))
+    await tap(picker, open_first, message_id=first_id)
     assert load.await_args.kwargs["listing_id"] == identifier(30)
-    assert "@owner" in picker.draw.await_args.kwargs["text"]
+    assert "@owner" not in picker.tracked.await_args.kwargs["text"]
+    assert "Ціна: 90 EUR / день" in picker.tracked.await_args.kwargs["text"]
+    for card_id in (first_id, second_id):
+        picker.bot.delete_message.assert_any_await(chat_id=42, message_id=card_id)
+    markup = picker.tracked.await_args.kwargs["reply_markup"]
+    assert any(
+        button.callback_data == action(picker, "booking-start")
+        for row in markup.inline_keyboard for button in row
+    )
     await tap(picker, action(picker, "back"))
-    assert "@owner" not in picker.draw.await_args.kwargs["text"]
+    assert "@owner" not in picker.bot.send_message.await_args_list[-3].args[1]
     assert search.await_count == 2

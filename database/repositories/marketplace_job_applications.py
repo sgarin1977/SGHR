@@ -101,6 +101,15 @@ class MarketplaceJobApplicationRepository:
         result = await self.session.execute(statement)
         return result.scalar_one_or_none() is not None
 
+    async def chat_notification_context(self, *, actor_id, application_id):
+        application, vacancy = self.applications.c, self.vacancies.c
+        recipient = case((vacancy.owner_user_id == actor_id, application.applicant_user_id), else_=vacancy.owner_user_id)
+        row = (await self.session.execute(
+            select(recipient.label("recipient_id"), vacancy.title.label("vacancy_title"))
+            .select_from(self._vacancy_join()).where(application.id == application_id, self._participant(actor_id)),
+        )).mappings().one_or_none()
+        return None if row is None else dict(row)
+
     def _message_view(self, actor_id, application_id):
         message, application = self.messages.c, self.applications.c
         source = self._vacancy_join().join(self.messages, message.application_id == application.id)

@@ -2,7 +2,7 @@
 from asyncio import CancelledError
 from contextlib import suppress
 from datetime import date, datetime, timezone
-from typing import Literal
+from typing import Literal, get_args
 from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
@@ -11,6 +11,7 @@ from sqlalchemy.exc import IntegrityError
 from database.repositories.marketplace_rental_bookings import MarketplaceRentalBookingRepository
 from services.api_identity import ApiIdentityAccessError
 from services.api_platform_principal import ApiPlatformPrincipal, build_api_platform_principal_service
+from services.marketplace_rental_search import RentalListingLanguage
 
 BookingRole = Literal["guest", "owner"]
 BookingStatus = Literal["pending", "confirmed", "declined", "cancelled"]
@@ -80,6 +81,11 @@ class BookingView(BaseModel):
     created_at: AwareDatetime
 
 
+class BookingListItem(BookingView):
+    listing_property_type: str | None = None
+    listing_city_name: str | None = None
+
+
 class BookingMessageView(BaseModel):
     model_config = ConfigDict(extra="forbid")
     id: UUID
@@ -115,13 +121,14 @@ class MarketplaceRentalBookingService:
             raise BookingAccessError("Active Platform account required.")
         return principal.user_id
 
-    async def create_request(self, *, principal, request):
+    async def create_request(self, *, principal, request, report_insert=False):
         guest_id = self._actor(principal)
         try:
             await self.identity.require_principal(user_id=guest_id)
             existing = await self.repository.read_booking(actor_id=guest_id, booking_id=request.booking_id)
             if existing is not None:
-                return self._replay_request(existing, request)
+                result = self._replay_request(existing, request)
+                return (result, False) if report_insert else result
             if request.check_in < self.today() or request.check_out <= request.check_in:
                 raise BookingInputError("Choose a valid future booking period.")
 
@@ -137,8 +144,9 @@ class MarketplaceRentalBookingService:
             }
             existing = await self.repository.active_request(**match)
             if existing is not None:
+                result = BookingView.model_validate(existing)
                 await self.session.commit()
-                return BookingView.model_validate(existing)
+                return (result, False) if report_insert else result
             await self._ensure_dates_open(request)
             inserted = await self.repository.create_pending(
                 **match, booking_id=request.booking_id, owner_id=owner_id,
@@ -151,7 +159,7 @@ class MarketplaceRentalBookingService:
             else:
                 result = await self.read_booking(principal=principal, booking_id=inserted)
             await self.session.commit()
-            return result
+            return (result, inserted is not None) if report_insert else result
         except (Exception, CancelledError) as error:
             with suppress(Exception):
                 await self.session.rollback()
@@ -179,7 +187,7 @@ class MarketplaceRentalBookingService:
     def _decision_replayed(item, decision):
         return item.status == decision.decision and item.row_version == decision.expected_row_version + 1
 
-    async def decide_request(self, *, principal, booking_id, decision):
+    async def decide_request(self, *, principal, booking_id, decision, report_change=False):
         actor_id = self._actor(principal)
         try:
             await self.identity.require_principal(user_id=actor_id)
@@ -187,7 +195,7 @@ class MarketplaceRentalBookingService:
             if current.viewer_role != "owner":
                 raise BookingNotFoundError("Booking is unavailable.")
             if self._decision_replayed(current, decision):
-                return current
+                return (current, False) if report_change else current
             if current.status != "pending" or current.row_version != decision.expected_row_version:
                 raise BookingStateConflict("Booking changed.")
 
@@ -198,7 +206,7 @@ class MarketplaceRentalBookingService:
                 current = await self.read_booking(principal=principal, booking_id=booking_id)
                 if self._decision_replayed(current, decision):
                     await self.session.commit()
-                    return current
+                    return (current, False) if report_change else current
                 if current.status != "pending" or current.row_version != decision.expected_row_version:
                     raise BookingStateConflict("Booking changed.")
                 if current.check_in < self.today():
@@ -213,7 +221,7 @@ class MarketplaceRentalBookingService:
             if not changed and not self._decision_replayed(result, decision):
                 raise BookingStateConflict("Booking changed.")
             await self.session.commit()
-            return result
+            return (result, changed) if report_change else result
         except (Exception, CancelledError) as error:
             with suppress(Exception):
                 await self.session.rollback()
@@ -223,15 +231,19 @@ class MarketplaceRentalBookingService:
                 raise BookingDateConflict("These dates are already booked.") from None
             raise
 
-    async def list_bookings(self, *, principal, role, page, limit):
+    async def list_bookings(self, *, principal, role, page, limit, language: RentalListingLanguage | None = None):
         actor = self._actor(principal)
         if (
             role not in ("guest", "owner") or type(page) is not int or type(limit) is not int
             or not 1 <= limit <= 50 or not 0 <= page <= (2**63 - 1) // limit
         ):
             raise BookingInputError("Invalid booking page.")
-        rows = await self.repository.list_bookings(actor_id=actor, role=role, offset=page * limit, limit=limit + 1)
-        return tuple(BookingView.model_validate(row) for row in rows[:limit]), len(rows) > limit
+        if language is not None and language not in get_args(RentalListingLanguage):
+            raise BookingInputError("Invalid booking language.")
+        rows = await self.repository.list_bookings(
+            actor_id=actor, role=role, offset=page * limit, limit=limit + 1, language=language,
+        )
+        return tuple(BookingListItem.model_validate(row) for row in rows[:limit]), len(rows) > limit
 
     async def read_booking(self, *, principal, booking_id):
         row = await self.repository.read_booking(actor_id=self._actor(principal), booking_id=booking_id)
@@ -255,13 +267,19 @@ class MarketplaceRentalBookingService:
         next_before_id = page[-1]["id"] if len(rows) > limit else None
         return tuple(BookingMessageView.model_validate(row) for row in reversed(page)), next_before_id
 
-    async def send_message(self, *, principal, booking_id, message):
+    async def chat_notification_context(self, *, principal, thread_id):
+        return await self.repository.chat_notification_context(
+            actor_id=self._actor(principal), booking_id=thread_id,
+        )
+
+    async def send_message(self, *, principal, booking_id, message, report_insert=False):
         actor = self._actor(principal)
         try:
             await self.identity.require_principal(user_id=actor)
             await self.read_booking(principal=principal, booking_id=booking_id)
             selection = {"actor_id": actor, "booking_id": booking_id, "message_id": message.message_id}
             row = await self.repository.insert_message(**selection, body=message.body)
+            created = row is not None
             if row is None:
                 row = await self.repository.read_message(**selection, own_only=True)
                 if row is None:
@@ -270,7 +288,7 @@ class MarketplaceRentalBookingService:
                     raise BookingMessageConflict("Message identifier was already used.")
             result = BookingMessageView.model_validate(row)
             await self.session.commit()
-            return result
+            return (result, created) if report_insert else result
         except (Exception, CancelledError) as error:
             with suppress(Exception):
                 await self.session.rollback()

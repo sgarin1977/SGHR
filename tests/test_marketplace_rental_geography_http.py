@@ -14,7 +14,7 @@ from api.platform_principal import get_authenticated_platform_principal
 from api.routes.marketplace_rental_listings import get_rental_location_service
 from database.repositories import geo_repository
 from services.api_platform_principal import ApiPlatformPrincipal
-from services.marketplace_rental_geography import MarketplaceRentalLocationService
+from services.marketplace_rental_geography import MarketplaceRentalLocationService, localized_country_options
 
 
 COUNTRIES = "/api/v1/marketplace/rental-listings/countries"
@@ -35,7 +35,8 @@ def app(monkeypatch):
     cities = Table(
         "cities", metadata, Column("id", Uuid, primary_key=True),
         Column("name", String), Column("is_active", Boolean), Column("country_id", Uuid),
-        Column("name_uk", String), Column("metadata", JSON),
+        *(Column(f"name_{lang}", String) for lang in geo_repository.CITY_NAME_LANGUAGES),
+        Column("metadata", JSON),
     )
     monkeypatch.setattr(geo_repository, "Country", SimpleNamespace(__table__=countries))
     monkeypatch.setattr(geo_repository, "City", SimpleNamespace(__table__=cities))
@@ -63,7 +64,7 @@ def app(monkeypatch):
             )
             session.execute(
                 update(cities).where(cities.c.id == identifier(5)).values(
-                    metadata={"localized_names": {"uk": "Порту"}},
+                    metadata={"localized_names": {"uk": "Порту", "en": "Oporto"}},
                 )
             )
             application = create_app()
@@ -137,7 +138,7 @@ async def test_city_names_use_interface_language_and_ru_is_hidden(app):
     localized = await get(app, path, q="Lisbon", language="uk")
     assert localized.status_code == 200, localized.text
     assert localized.json()["data"] == [{"id": str(identifier(4)), "name": "Лісабон"}]
-    imported = await get(app, path, q="Порту", language="uk")
+    imported = await get(app, path, q="Oporto", language="uk")
     assert imported.status_code == 200, imported.text
     assert imported.json()["data"] == [{"id": str(identifier(5)), "name": "Порту"}]
 
@@ -149,3 +150,17 @@ async def test_city_names_use_interface_language_and_ru_is_hidden(app):
     cities = await get(app, f"{COUNTRIES}/{identifier(10)}/cities")
     assert cities.status_code == 200, cities.text
     assert cities.json()["data"] == []
+
+
+@pytest.mark.parametrize(("language", "stored_name", "expected"), [
+    ("ru", "Hungary", "Венгрия"),
+    ("uk", "Hungary", "Угорщина"),
+    ("ru", "Венгерская Республика", "Венгерская Республика"),
+    ("en", "Hungary", "Hungary"),
+])
+def test_english_country_translation_uses_requested_language(language, stored_name, expected):
+    rows = [{"id": identifier(12), "code": "HU", "name": "Magyarország", "translated_name": stored_name}]
+    for query in (None, "Hungary", expected):
+        assert localized_country_options(
+            rows, language=language, query=query, offset=0, limit=10,
+        ) == [{"id": identifier(12), "name": expected}]

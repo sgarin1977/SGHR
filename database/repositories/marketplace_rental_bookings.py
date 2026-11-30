@@ -5,7 +5,7 @@ from sqlalchemy.dialects.postgresql import insert
 from database.models import (
     City, Country, MarketplaceRentalBooking, MarketplaceRentalBookingMessage, MarketplaceRentalListing, User,
 )
-from database.repositories.marketplace_rental_listings import rental_country_allowed
+from database.repositories.marketplace_rental_listings import rental_city_name, rental_country_allowed
 
 
 class MarketplaceRentalBookingRepository:
@@ -94,11 +94,18 @@ class MarketplaceRentalBookingRepository:
         result = await self.session.execute(statement)
         return result.scalar_one_or_none() is not None
 
-    async def list_bookings(self, *, actor_id, role, offset, limit):
-        booking = self.bookings.c
+    async def list_bookings(self, *, actor_id, role, offset, limit, language=None):
+        booking, listing, city = self.bookings.c, self.listings.c, self.cities.c
+        city_name = rental_city_name(city, language) if language is not None else city.name
         participant = booking.guest_user_id if role == "guest" else booking.owner_user_id
+        source = self.bookings.outerjoin(self.listings, booking.listing_id == listing.id).outerjoin(
+            self.cities, listing.city_id == city.id,
+        )
         statement = (
-            self._booking_view(actor_id).where(participant == actor_id)
+            self._booking_view(actor_id).add_columns(
+                listing.property_type.label("listing_property_type"),
+                city_name.label("listing_city_name"),
+            ).select_from(source).where(participant == actor_id)
             .order_by(booking.created_at.desc(), booking.id.desc()).offset(offset).limit(limit)
         )
         result = await self.session.execute(statement)
@@ -107,6 +114,20 @@ class MarketplaceRentalBookingRepository:
     async def read_booking(self, *, actor_id, booking_id):
         result = await self.session.execute(self._booking_view(actor_id).where(self.bookings.c.id == booking_id))
         row = result.mappings().one_or_none()
+        return None if row is None else dict(row)
+
+    async def chat_notification_context(self, *, actor_id, booking_id):
+        booking, listing, city = self.bookings.c, self.listings.c, self.cities.c
+        recipient = case((booking.owner_user_id == actor_id, booking.guest_user_id), else_=booking.owner_user_id)
+        source = self.bookings.outerjoin(self.listings, booking.listing_id == listing.id).outerjoin(
+            self.cities, listing.city_id == city.id,
+        )
+        row = (await self.session.execute(
+            select(
+                recipient.label("recipient_id"), listing.property_type, listing.description,
+                city.name.label("city_name"), booking.check_in, booking.check_out,
+            ).select_from(source).where(booking.id == booking_id, self._participant(actor_id)),
+        )).mappings().one_or_none()
         return None if row is None else dict(row)
 
     def _message_view(self, actor_id, booking_id):

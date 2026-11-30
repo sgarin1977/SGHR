@@ -1,10 +1,13 @@
+from unicodedata import normalize
 from uuid import UUID
 
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database.models import City, Country
-from services.geo_provider import GeoPlaceCandidate, localized_place_names
+from services.geo_provider import (
+    CITY_NAME_LANGUAGES, GeoPlaceCandidate, distance_km, localized_place_names,
+)
 
 
 class GeoRepository:
@@ -46,8 +49,13 @@ class GeoRepository:
             statement = statement.where(func.upper(func.trim(countries.c.code)).not_in(excluded_country_codes))
         if query:
             match = name.icontains(query, autoescape=True)
-            if country_id is not None and language is not None:
-                match = or_(match, place.name.icontains(query, autoescape=True))
+            if country_id is not None:
+                aliases = (
+                    place.name,
+                    *(place[f"name_{lang}"] for lang in CITY_NAME_LANGUAGES),
+                    *(place.metadata["localized_names"][lang].as_string() for lang in CITY_NAME_LANGUAGES),
+                )
+                match = or_(match, *(alias.icontains(query, autoescape=True) for alias in aliases))
             statement = statement.where(match)
         statement = statement.order_by(func.lower(name), place.id).offset(offset).limit(limit)
         result = await self.session.execute(statement.execution_options(autoflush=False))
@@ -117,20 +125,16 @@ class GeoRepository:
             City.name_nl,
         )
 
-        result = await self.session.execute(
-            select(City).where(
-                City.country_id == country_id,
-                or_(
-                    *(
-                        func.lower(
-                            func.trim(field)
-                        )
-                        == normalized_name
-                        for field in localized_fields
-                    )
-                ),
-            )
+        statement = select(City).where(
+            City.country_id == country_id,
+            or_(*(func.lower(func.trim(field)) == normalized_name for field in localized_fields)),
         )
+        active = await self.session.execute(statement.where(City.is_active.is_(True)))
+        city = active.scalar_one_or_none()
+        if city is not None:
+            return city
+
+        result = await self.session.execute(statement)
         return result.scalar_one_or_none()
 
     async def find_city_by_provider_metadata(
@@ -363,6 +367,70 @@ class GeoRepository:
                 display_name=candidate.display_name if lang == selected_language else None,
             )
 
+    async def find_nominatim_settlement(self, *, country_id, candidate):
+        metadata = City.extra_metadata
+        same_osm = and_(
+            metadata["provider"].as_string() == "nominatim",
+            metadata["osm_type"].as_string() == candidate.osm_type,
+            metadata["osm_id"].as_string() == candidate.osm_id,
+        )
+        # A 2 km match cannot differ by more than 0.02 degrees of latitude.
+        latitude = candidate.latitude
+        result = await self.session.execute(
+            select(City, same_osm.label("same_osm")).where(
+                City.country_id == country_id,
+                or_(same_osm, City.latitude.between(latitude - 0.02, latitude + 0.02)),
+            ).order_by(City.id)
+        )
+        names = {self._settlement_name(name) for name in (
+            candidate.name, *candidate.localized_names.values(),
+        )}
+        nearby = []
+        inactive = excluded_osm = False
+        for city, exact in result:
+            details = city.extra_metadata or {}
+            if details.get("city_catalog_excluded") is True:
+                excluded_osm = excluded_osm or bool(exact)
+                continue
+            if exact and city.is_active:
+                return city
+            if exact:
+                inactive = True
+            if city.latitude is None or city.longitude is None:
+                continue
+            local_names = (
+                city.name,
+                *(getattr(city, f"name_{lang}") for lang in CITY_NAME_LANGUAGES),
+                *localized_place_names(details.get("localized_names")).values(),
+            )
+            if not any(name and self._settlement_name(name) in names for name in local_names):
+                continue
+            if distance_km(latitude, candidate.longitude, float(city.latitude), float(city.longitude)) > 2:
+                continue
+            if city.is_active:
+                nearby.append(city)
+            else:
+                inactive = True
+
+        if excluded_osm or len(nearby) > 1 or (inactive and not nearby):
+            raise ValueError("City result is unavailable.")
+        return nearby[0] if nearby else None
+
+    @staticmethod
+    def _settlement_name(value):
+        return " ".join(normalize("NFC", value).casefold().split())
+
+    async def ensure_nominatim_settlement(self, *, country, candidate, language):
+        city = await self.find_nominatim_settlement(country_id=country.id, candidate=candidate)
+        if city is None:
+            return await self._insert_city(country=country, candidate=candidate, language=language)
+        if city.latitude is None:
+            city.latitude = candidate.latitude
+        if city.longitude is None:
+            city.longitude = candidate.longitude
+        self._fill_city_names(city, candidate, language=language)
+        return city
+
     async def ensure_city(
         self,
         *,
@@ -453,6 +521,9 @@ class GeoRepository:
             self._fill_city_names(by_name, candidate, language=language)
             return by_name
 
+        return await self._insert_city(country=country, candidate=candidate, language=language)
+
+    async def _insert_city(self, *, country, candidate, language):
         city = City(
             country_id=country.id,
             name=candidate.name,

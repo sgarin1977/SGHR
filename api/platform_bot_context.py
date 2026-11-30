@@ -3,6 +3,7 @@
 HTTP headers, query parameters and JSON bodies cannot supply this proof.
 Construction business routes continue to require normal Platform Bearer auth.
 """
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
 from fastapi import Request
@@ -18,6 +19,7 @@ SCOPE_KEY = "sghr.platform_bot_context"
 class PlatformBotApiContext:
     verifier: PlatformBotUpdateVerifier = field(repr=False)
     proof: object = field(repr=False)
+    send_telegram_message: Callable[..., Awaitable] | None = field(default=None, repr=False, compare=False)
 
 
 def validate_platform_bot_context(context):
@@ -50,6 +52,7 @@ def make_platform_bot_api_context(*, bot, update):
     return PlatformBotApiContext(
         verifier=verifier,
         proof=verifier.proof,
+        send_telegram_message=bot.send_message,
     )
 
 

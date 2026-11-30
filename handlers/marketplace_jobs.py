@@ -51,7 +51,9 @@ def choose_city(form, choice):
             country_id=form["country"]["id"], country_name=form["country"]["name"],
             city_id=choice["id"], city_name=choice["name"],
         )
-    step = "job_search_title" if form["job_intent"] == "job-find" else "job_title"
+    if form.get("job_review_location"):
+        return step_update(form, "job_review", city=choice, query=None, pages=[None], job_review_location=None)
+    step = "job_results" if form["job_intent"] == "job-find" else "job_title"
     return step_update(form, step, city=choice, query=None, pages=[None], job_title_query=None)
 
 
@@ -66,27 +68,52 @@ def change_job_screen(form, action):
     if owned is not None:
         return owned
     step = form["step"]
+    if step == "home" and action == "job-seek":
+        return step_update(form, "job_seeker")
+    if step == "home" and action == "job-hire":
+        return step_update(form, "job_employer", job_mine_back="job_employer")
+    if step in ("job_seeker", "job_employer") and action == "back":
+        return step_update(form, "home")
     if step == "job_review" and action == "job-review-edit":
         return step_update(form, "job_review_edit")
     if step == "job_review_edit":
         if action == "back":
             return step_update(form, "job_review")
+        if action == "job-review-location":
+            saved_location = {key: form.get(key) for key in ("job_work_mode", "country", "city")}
+            return step_update(form, "job_mode", job_review_location=saved_location)
         field_step = action.removeprefix("job-review-")
         if action.startswith("job-review-") and field_step in REVIEW_FIELDS:
             return step_update(form, field_step, return_to_review=True)
         return None
     if form.get("return_to_review") and step in REVIEW_FIELDS and action == "back":
         return step_update(form, "job_review", return_to_review=False)
-    if (step, action) in (("home", "job-find"), ("job_mine", "job-publish")):
-        return step_update(form, "job_mode", job_intent=action, country=None, city=None, query=None, pages=[None])
+    if (step in ("home", "job_seeker") and action == "job-find") or (
+        step in ("home", "job_employer", "job_mine") and action == "job-publish"
+    ):
+        return step_update(
+            form, "job_mode", job_intent=action, job_mode_back=step,
+            country=None, city=None, query=None, pages=[None], return_to_review=False,
+        )
+    saved_location = form.get("job_review_location")
+    if step == "job_mode" and saved_location and action == "back":
+        return step_update(form, "job_review", **saved_location, job_review_location=None)
     if step == "job_mode" and action in ("job-office", "job-remote"):
         mode = action.removeprefix("job-")
-        destination = "job_search_title" if form["job_intent"] == "job-find" else "job_title"
+        if saved_location:
+            return step_update(
+                form, "country" if mode == "office" else "job_review",
+                job_work_mode=mode, country=None, city=None, query=None, pages=[None],
+                job_review_location=saved_location if mode == "office" else None,
+            )
+        destination = "job_results" if form["job_intent"] == "job-find" else "job_title"
         return step_update(
             form, "country" if mode == "office" else destination, job_work_mode=mode,
             country=None, city=None, query=None, pages=[None], job_title_query=None, job_publication={},
         )
-    if step in ("job_title", "job_search_title") and action == "back":
+    if step == "job_search_title" and action == "back":
+        return step_update(form, "job_results")
+    if step == "job_title" and action == "back":
         if form.get("job_work_mode") == "remote":
             return step_update(form, "job_mode")
         return step_update(form, "city", city=None, query=None, pages=[None])
@@ -94,9 +121,15 @@ def change_job_screen(form, action):
         return step_update(form, "job_results", job_title_query=None, pages=[None])
     if step == "job_salary" and action == "job-salary-skip":
         return update_publication(form, "job_schedule", salary_text=None)
+    if step == "job_experience" and action == "job-experience-none":
+        return update_publication(form, "job_review", experience_years=0)
     if step == "job_results":
         if action == "back":
-            return step_update(form, "job_search_title", pages=[None])
+            return step_update(form, "job_mode", pages=[None])
+        if action == "job-filter-title":
+            return step_update(form, "job_search_title")
+        if action == "job-any" and form.get("job_title_query"):
+            return step_update(form, "job_results", job_title_query=None, pages=[None])
         selected = selectable(form.get("job_results", []), action, "job-open-")
         if selected is not None:
             return step_update(form, "job_detail", job_item=selected)
@@ -109,7 +142,7 @@ def change_job_screen(form, action):
     if action == "back":
         previous = {
             "job_detail": "job_results",
-            "job_mode": "job_mine" if form.get("job_intent") == "job-publish" else "home",
+            "job_mode": form.get("job_mode_back", "job_mine" if form.get("job_intent") == "job-publish" else "home"),
             "job_description": "job_title",
             "job_salary": "job_description",
             "job_schedule": "job_salary",
@@ -197,16 +230,24 @@ async def render_job_screen(form, *, button, app, bot, event_update):
         return t("jobs_pick_review_field", lang), [
             job_button(form, button, label, f"job-review-{field_step}")
             for field_step, label in REVIEW_FIELDS.items()
+        ] + [job_button(form, button, "jobs_review_location", "job-review-location")]
+    if step == "job_seeker":
+        return t("jobs_seek_work", lang), [
+            job_button(form, button, "jobs_search_work", "job-find"),
+            job_button(form, button, "jobs_my_applications_btn", "job-app-sent"),
+        ]
+    if step == "job_employer":
+        return t("jobs_hire_people", lang), [
+            job_button(form, button, "jobs_app_incoming", "job-app-incoming"),
+            job_button(form, button, "post_vacancy", "job-publish"),
+            job_button(form, button, "jobs_my_vacancies_btn", "job-mine"),
         ]
     if step == "job_mode":
         return t("jobs_choose_mode", lang), [
             job_button(form, button, "jobs_mode_office", "job-office"),
             job_button(form, button, "jobs_mode_remote", "job-remote"),
         ]
-    if form.get("job_work_mode") == "remote":
-        place = t("jobs_mode_remote", lang)
-    else:
-        place = f"{t('jobs_mode_office', lang)} · {form['country']['name'][:120]} · {form['city']['name'][:120]}"
+    place = job_location_label(form)
     context = {"app": app, "bot": bot, "event_update": event_update}
     rows = []
     if step == "job_search_title":
@@ -216,27 +257,26 @@ async def render_job_screen(form, *, button, app, bot, event_update):
 
     if step == "job_results":
         form["job_results"] = []
+        title_query = form.get("job_title_query")
+        filters = [job_button(form, button, "jobs_filter_by_title_btn", "job-filter-title")]
+        if title_query:
+            place += f"\n{t('jobs_filter_by_title_btn', lang)}: {title_query}"
+            filters.append(job_button(form, button, "jobs_show_all", "job-any"))
         try:
             page = await job_api(
                 **context, method="search_job_vacancies", **location(form),
-                title_query=form.get("job_title_query"),
+                title_query=title_query,
                 cursor=form["pages"][-1], limit=5,
             )
         except (TelegramAuthenticationError, ConstructionApiClientError):
             return place + "\n\n" + t("rental_load_failed", lang), [
                 job_button(form, button, "search_geo_retry", "retry"),
+                *filters,
             ]
         form["next"] = page.meta.next_cursor
         form["job_results"] = [item.model_dump(mode="json") for item in page.data]
         if not page.data:
-            return place + "\n\n" + t("jobs_no_vacancies", lang), []
-        cards = []
-        for index, item in enumerate(page.data):
-            summary = " ".join(item.description.split())
-            if len(summary) > 150:
-                summary = summary[:150].rstrip() + "…"
-            cards.append(f"{item.title}\n{summary}")
-            rows.append([button(form, item.title[:60], f"job-open-{index}")])
+            return place + "\n\n" + t("jobs_no_vacancies", lang), filters
         navigation = []
         if len(form["pages"]) > 1:
             navigation.append(button(form, "←", "previous"))
@@ -244,11 +284,11 @@ async def render_job_screen(form, *, button, app, bot, event_update):
             navigation.append(button(form, "→", "next"))
         if navigation:
             rows.append(navigation)
-        return place + "\n\n" + "\n\n".join(cards), rows
+        return place + "\n\n" + t("jobs_found_vacancies", lang), rows + filters
 
     if step == "job_detail":
         item = form["job_item"]
-        text = f"{place}\n\n{item['title']}\n\n{format_job_details(item, lang)}\n\n{item['description']}"
+        text = format_public_job_card(item, place=place, language=lang)
         notice = form.pop("job_apply_notice", None)
         if notice:
             text += "\n\n" + t(notice, lang)
@@ -263,21 +303,25 @@ async def render_job_screen(form, *, button, app, bot, event_update):
         if form.get("job_notice"):
             text += "\n\n" + t(form["job_notice"], lang)
         return text, [
+            job_button(form, button, "jobs_publish_confirm", "job-save"),
             job_button(form, button, "jobs_review_edit_details", "job-review-edit"),
-            job_button(form, button, "post_vacancy", "job-save"),
         ]
+    if step == "job_done":
+        return t("jobs_vacancy_published", lang) + "\n\n" + form["job_publication"]["title"], []
+
     prompt = {
         "job_title": "jobs_enter_title",
         "job_description": "jobs_enter_description",
         "job_salary": "jobs_enter_salary",
         "job_schedule": "jobs_enter_schedule",
         "job_experience": "jobs_enter_experience",
-        "job_done": "jobs_vacancy_published",
         "job_pending": "rental_publish_uncertain",
         "job_uncertain": "rental_publish_uncertain",
     }[step]
     if step == "job_salary":
         rows.append(job_button(form, button, "jobs_skip_salary", "job-salary-skip"))
+    if step == "job_experience":
+        rows.append(job_button(form, button, "jobs_experience_not_required", "job-experience-none"))
     text = place + "\n\n" + t(prompt, lang)
     if form.get("return_to_review") and step in REVIEW_FIELDS:
         field = PUBLICATION_STEPS[step][0]
@@ -292,6 +336,27 @@ OWNED_FIELDS = (
     "country_id", "city_id", "profession_id", "profession_text", "title", "description",
     "salary_text", "work_schedule", "experience_years",
 )
+
+
+def job_location_label(form):
+    language = form["language"]
+    if form.get("job_work_mode") == "remote":
+        return t("jobs_mode_remote", language)
+    country = form["country"]["name"][:120]
+    city = form["city"]["name"][:120]
+    return f"{t('jobs_mode_office', language)} · {country} · {city}"
+
+
+def format_public_job_card(item, *, place, language, preview=False):
+    description = item["description"]
+    if preview:
+        description = " ".join(description.split())
+        if len(description) > 150:
+            description = description[:150].rstrip() + "…"
+    return (
+        f"{item['title']}\n{place}\n\n{format_job_details(item, language)}"
+        f"\n\n{t('jobs_review_description', language)}\n{description}"
+    )
 
 
 def format_job_details(item, language):
@@ -322,14 +387,14 @@ def patch_owned_draft(form, **fields):
 
 def move_owned_job(form, action):
     step = form["step"]
-    if step == "home" and action == "job-mine":
-        return step_update(form, "job_mine", pages=[None], job_item=None)
+    if step in ("home", "job_employer") and action == "job-mine":
+        return step_update(form, "job_mine", pages=[None], job_item=None, job_mine_back=step)
     if step == "job_mine":
         selected = selectable(form.get("owned_items", []), action, "owned-open-")
         if selected is not None:
             return step_update(form, "job_owned_card", job_item=selected)
         if action == "back":
-            return step_update(form, "home")
+            return step_update(form, form.get("job_mine_back", "job_employer"))
         if action == "retry":
             return form
         if action == "next" and form["next"] is not None:

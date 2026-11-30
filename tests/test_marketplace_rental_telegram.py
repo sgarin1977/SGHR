@@ -82,6 +82,55 @@ def action(picker, value):
     return f"{rental.PREFIX}{picker.state.data[rental.FORM]['token']}:{value}"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind, accessor, screen", [
+    ("r", "rental_booking", "booking_chat"),
+    ("j", "job_application", rental.marketplace_job_application_ui.CHAT),
+])
+async def test_notice_opens_chat_only_for_current_participant(picker, monkeypatch, kind, accessor, screen):
+    from contextlib import asynccontextmanager
+    from services.construction.construction_api_client import ConstructionApiClientError
+
+    thread_id = UUID(int=17)
+    role = "owner" if kind == "r" else "employer"
+    fetch = AsyncMock(return_value=SimpleNamespace(id=thread_id, viewer_role=role))
+
+    @asynccontextmanager
+    async def client(**kwargs):
+        yield SimpleNamespace(**{accessor: fetch})
+
+    monkeypatch.setattr(rental, "make_platform_bot_api_context", lambda **kwargs: object())
+    monkeypatch.setattr(rental, "bot_application", lambda: object())
+    monkeypatch.setattr(rental, "PlatformBotApiClient", client)
+    monkeypatch.setattr(rental, "render_booking_screen", AsyncMock(return_value=("Chat", [], [])))
+    monkeypatch.setattr(rental.marketplace_job_application_ui, "render_applications",
+                        AsyncMock(return_value=("Chat", [], [])))
+
+    value = f"RL:notice:{kind}:{thread_id.hex}"
+    await tap(picker, value, message_id=99)
+    assert picker.state.data[rental.FORM]["step"] == screen
+    assert picker.state.data["last_menu_message_id"] == 50
+    field = "booking_id" if kind == "r" else "application_id"
+    fetch.assert_awaited_once_with(**{field: thread_id})
+
+    fetch.side_effect = ConstructionApiClientError(status_code=404, code="not_found")
+    previous = picker.state.data.copy()
+    denied = await tap(picker, value, message_id=99)
+    assert denied.answer.await_args.kwargs["show_alert"] is True
+    assert picker.state.data == previous
+    assert picker.bot.send_message.await_count == 1
+
+
+def test_booking_display_uses_dates_and_status_without_booking_id():
+    from datetime import date
+
+    booking = SimpleNamespace(id=UUID(int=17), check_in=date(2027, 1, 10),
+                              check_out=date(2027, 1, 13), status="pending")
+    assert rental.format_booking(booking, "uk") == (
+        "10.01.2027 — 13.01.2027\n" + rental.t("rental_booking_pending", "uk")
+    )
+
+
 def test_rental_button_is_in_main_menu():
     services = all_services_keyboard("uk").inline_keyboard
     assert all(button.callback_data != rental.OPEN for row in services for button in row)
@@ -178,22 +227,36 @@ async def test_my_listings_opens_without_selecting_a_country(picker, monkeypatch
     render = AsyncMock(side_effect=render_mine)
     monkeypatch.setattr(rental, "render_my_rental_listings", render)
     await tap(picker, rental.OPEN)
-    choice = action(picker, "mine")
     menu = picker.draw.await_args.kwargs["reply_markup"]
     assert [[button.text for button in row] for row in menu.inline_keyboard] == [
-        ["Мої оголошення"], ["Знайти оголошення"], ["Мої бронювання"],
+        ["Шукаю житло"], ["Здаю житло"], [rental.t("main_menu", "uk")],
     ]
+    await tap(picker, action(picker, "host"))
+    menu = picker.draw.await_args.kwargs["reply_markup"]
+    assert [row[0].text for row in menu.inline_keyboard[:3]] == [
+        "Вхідні бронювання", "Розмістити оголошення", "Мої оголошення",
+    ]
+    choice = action(picker, "mine")
     picker.load.assert_not_awaited()
     await tap(picker, choice)
     render.assert_awaited_once()
     assert picker.state.data[rental.FORM]["step"] == "mine"
     await tap(picker, action(picker, "back"))
+    assert picker.state.data[rental.FORM]["step"] == "rental_host"
+    await tap(picker, action(picker, "back"))
     assert picker.state.data[rental.FORM]["step"] == "home"
+    await tap(picker, action(picker, "seek"))
+    assert picker.state.data[rental.FORM]["step"] == "rental_seek"
+    picker.load.assert_not_awaited()
+    menu = picker.draw.await_args.kwargs["reply_markup"]
+    assert [row[0].text for row in menu.inline_keyboard[:2]] == ["Пошук житла", "Мої бронювання"]
     await tap(picker, action(picker, "find"))
     assert picker.state.data[rental.FORM]["step"] == "country"
     picker.load.assert_awaited_once()
+    menu = picker.draw.await_args.kwargs["reply_markup"]
+    assert all(button.text != "Мої бронювання" for row in menu.inline_keyboard for button in row)
     await tap(picker, action(picker, "back"))
-    assert picker.state.data[rental.FORM]["step"] == "home"
+    assert picker.state.data[rental.FORM]["step"] == "rental_seek"
 
 
 @pytest.mark.asyncio
@@ -218,7 +281,13 @@ async def test_owner_edits_and_confirms_withdrawal_from_my_listings(picker, monk
     await tap(picker, action(picker, "owned-open-0"), message_id=card_id)
     await tap(picker, action(picker, "owned-edit"))
     await tap(picker, action(picker, "owned-description"))
-    await rental.rental_location_query(message(content="Updated description"), picker.state, object(), object())
+    await rental.rental_location_query(message(content="Updated description"), picker.state, picker.bot, object())
+    await tap(picker, action(picker, "owned-price"))
+    await rental.rental_location_query(message(content="720 EUR / місяць"), picker.state, picker.bot, object())
+    assert picker.state.data[rental.FORM]["owned_draft"]["price_text"] == "720 EUR / місяць"
+    await tap(picker, action(picker, "owned-price"))
+    await tap(picker, action(picker, "owned-clear"))
+    assert picker.state.data[rental.FORM]["owned_draft"]["price_text"] is None
     change.assert_not_awaited()
     save = action(picker, "owned-save")
     await tap(picker, save)
@@ -278,18 +347,154 @@ async def test_bookings_can_open_chat_and_route_private_text(picker, monkeypatch
     monkeypatch.setattr(rental, "render_booking_screen", booking_panel)
     monkeypatch.setattr(rental, "send_booking_message", send)
     await tap(picker, rental.OPEN)
+    await tap(picker, action(picker, "seek"))
+    menu = picker.draw.await_args.kwargs["reply_markup"]
+    assert any(button.text == "Мої бронювання" for row in menu.inline_keyboard for button in row)
     await tap(picker, action(picker, "booking-list"))
     assert picker.state.data[rental.FORM]["booking_role"] == "guest"
-    await tap(picker, action(picker, "booking-show-owner"))
+    await tap(picker, action(picker, "back"))
+    assert picker.state.data[rental.FORM]["step"] == "rental_seek"
+    await tap(picker, action(picker, "back"))
+    await tap(picker, action(picker, "host"))
+    await tap(picker, action(picker, "booking-incoming"))
     assert picker.state.data[rental.FORM]["booking_role"] == "owner"
     await tap(picker, action(picker, "booking-open-0"))
     await tap(picker, action(picker, "booking-chat"))
-    text = message(content="Вітаю, щодо бронювання")
-    await rental.rental_location_query(text, picker.state, object(), object())
+    text = message(content="Вітаю, щодо бронювання").model_copy(update={"message_id": 41})
+    await rental.rental_location_query(text, picker.state, picker.bot, object())
+    picker.bot.delete_message.assert_any_await(chat_id=42, message_id=41)
     assert send.await_args.kwargs["form"]["booking_id"] == str(UUID(int=80))
     assert send.await_args.kwargs["body"] == "Вітаю, щодо бронювання"
     await tap(picker, action(picker, "back"))
     assert picker.state.data[rental.FORM]["step"] == "booking_card"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role, status, conflict", [
+    ("owner", "pending", False),
+    ("owner", "pending", True),
+    ("guest", "pending", False),
+    ("owner", "confirmed", False),
+])
+async def test_booking_chat_confirm_is_available_only_to_pending_owner(picker, monkeypatch, role, status, conflict):
+    from contextlib import asynccontextmanager
+    from datetime import date
+    from services.construction.construction_api_client import ConstructionApiClientError
+
+    booking = SimpleNamespace(
+        id=UUID(int=80), check_in=date(2027, 2, 10), check_out=date(2027, 2, 12),
+        viewer_role=role, status=status, row_version=7,
+    )
+
+    async def confirm(**kwargs):
+        if conflict:
+            raise ConstructionApiClientError(status_code=409, code="booking_dates_unavailable")
+        booking.status = "confirmed"
+        booking.row_version += 1
+        return booking
+
+    decide = AsyncMock(side_effect=confirm)
+    messages = SimpleNamespace(
+        data=[SimpleNamespace(sender_role="guest", body="Чи вільно на ці дати?")],
+        meta={},
+    )
+
+    @asynccontextmanager
+    async def client(**kwargs):
+        yield SimpleNamespace(
+            rental_booking=AsyncMock(return_value=booking),
+            rental_booking_messages=AsyncMock(return_value=messages),
+            decide_rental_booking=decide,
+        )
+
+    monkeypatch.setattr(rental, "bot_application", lambda: object())
+    monkeypatch.setattr(rental, "make_platform_bot_api_context", lambda **kwargs: object())
+    monkeypatch.setattr(rental, "PlatformBotApiClient", client)
+    await picker.state.update_data(**{rental.FORM: {
+        "step": "booking_chat", "menu": 10, "token": "active", "sender": 42, "language": "uk",
+        "booking_id": str(booking.id), "booking_role": role, "pages": [None],
+    }})
+
+    await tap(picker, action(picker, "booking-refresh"))
+    button = action(picker, "booking-approve")
+    markup = picker.bot.send_message.await_args.kwargs["reply_markup"]
+    can_confirm = role == "owner" and status == "pending"
+    assert any(item.callback_data == button for row in markup.inline_keyboard for item in row) == can_confirm
+
+    await tap(picker, button)
+    assert picker.state.data[rental.FORM]["step"] == "booking_chat"
+    if not can_confirm:
+        decide.assert_not_awaited()
+        return
+
+    decide.assert_awaited_once_with(booking_id=booking.id, expected_row_version=7, decision="confirmed")
+    navigation = picker.bot.send_message.await_args
+    if conflict:
+        assert rental.t("rental_booking_dates_unavailable", "uk") in navigation.args[1]
+    else:
+        assert rental.t("rental_booking_confirmed", "uk") in navigation.args[1]
+        assert all(
+            not item.callback_data.endswith(":booking-approve")
+            for row in navigation.kwargs["reply_markup"].inline_keyboard for item in row
+        )
+    assert "Чи вільно на ці дати?" in picker.bot.send_message.await_args_list[-2].args[1]
+    await tap(picker, button)
+    decide.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_my_bookings_does_not_show_incoming_bookings(picker, monkeypatch):
+    from contextlib import asynccontextmanager
+
+    fetch = AsyncMock(return_value=SimpleNamespace(data=(), meta={}))
+
+    @asynccontextmanager
+    async def client(**kwargs):
+        yield SimpleNamespace(rental_bookings=fetch)
+
+    monkeypatch.setattr(rental, "bot_application", lambda: object())
+    monkeypatch.setattr(rental, "make_platform_bot_api_context", lambda **kwargs: object())
+    monkeypatch.setattr(rental, "PlatformBotApiClient", client)
+    form = {"language": "uk", "step": "booking_list", "booking_role": "guest", "pages": [None], "token": "test"}
+    title, rows, _ = await rental.render_booking_screen(form, bot=picker.bot, event_update=object())
+    assert rental.t("rental_bookings", "uk") in title
+    assert rows == []
+    assert rental.change_booking_screen(form, "booking-show-owner") is None
+
+
+@pytest.mark.asyncio
+async def test_booking_list_buttons_show_listing_identity(picker, monkeypatch):
+    from contextlib import asynccontextmanager
+    from datetime import date
+
+    base = dict(
+        check_in=date(2027, 1, 10), check_out=date(2027, 1, 13), status="pending",
+        listing_property_type="house",
+    )
+    items = (
+        SimpleNamespace(**base, id=UUID(int=21), listing_city_name="Лісабон"),
+        SimpleNamespace(**base, id=UUID(int=22), listing_city_name=None),
+    )
+
+    fetch_bookings = AsyncMock(return_value=SimpleNamespace(data=items, meta={}))
+
+    @asynccontextmanager
+    async def client(**kwargs):
+        yield SimpleNamespace(rental_bookings=fetch_bookings)
+
+    monkeypatch.setattr(rental, "bot_application", lambda: object())
+    monkeypatch.setattr(rental, "make_platform_bot_api_context", lambda **kwargs: object())
+    monkeypatch.setattr(rental, "PlatformBotApiClient", client)
+    form = {"language": "uk", "step": "booking_list", "booking_role": "owner", "pages": [None], "token": "test"}
+    _, rows, _ = await rental.render_booking_screen(form, bot=picker.bot, event_update=object())
+    fetch_bookings.assert_awaited_once_with(role="owner", cursor=None, language="uk")
+    assert len(rows) == 2
+    assert rental.change_booking_screen(form, "booking-show-guest") is None
+    assert rows[0][0].text.startswith("Лісабон · 10.01.2027 — 13.01.2027")
+    assert rows[1][0].text.startswith("Будинок · 10.01.2027 — 13.01.2027")
+    assert rows[0][0].callback_data == "RL:test:booking-open-0"
+    assert rows[1][0].callback_data == "RL:test:booking-open-1"
+    assert form["booking_ids"] == [str(item.id) for item in items]
 
 
 @pytest.mark.asyncio
@@ -327,8 +532,8 @@ async def test_booking_dates_are_reviewed_before_submitting(picker, monkeypatch)
         rental.FORM: {**current, "step": "detail", "listing_id": listing_id, "booking_target": listing_id},
     })
     await tap(picker, action(picker, "booking-start"))
-    await rental.rental_location_query(message(content="10.02.2027"), picker.state, object(), object())
-    await rental.rental_location_query(message(content="12.02.2027"), picker.state, object(), object())
+    await rental.rental_location_query(message(content="10.02.2027"), picker.state, picker.bot, object())
+    await rental.rental_location_query(message(content="12.02.2027"), picker.state, picker.bot, object())
     mutate.assert_not_awaited()
     assert picker.state.data[rental.FORM]["step"] == "request_booking_review"
     submit = action(picker, "booking-submit")
@@ -354,6 +559,9 @@ async def test_rental_opens_from_current_main_menu_and_uses_saved_language(picke
     await tap(picker, rental.OPEN)
     language.assert_awaited_once_with(42, "uk")
     picker.load.assert_not_awaited()
+    markup = picker.draw.await_args.kwargs["reply_markup"]
+    buttons = [button for row in markup.inline_keyboard for button in row if button.callback_data == "GLOBAL_MAIN_MENU"]
+    assert [button.text for button in buttons] == [rental.t("main_menu", "ru")]
     await tap(picker, action(picker, "find"))
     assert picker.load.await_args.kwargs["language"] == "ru"
     assert picker.state.data[rental.FORM]["language"] == "ru"

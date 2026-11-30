@@ -139,9 +139,10 @@ async def test_chat_is_private_and_timeline_does_not_repeat_equal_timestamps(job
 
 @pytest.mark.asyncio
 async def test_apply_rolls_back_if_commit_fails(job_chat):
-    service, vacancies, db, apps, _ = job_chat
+    service, vacancies, db, apps, messages = job_chat
     post = await vacancies.publish(principal=principal(12), fields=fields())
     service.session.commit.side_effect = RuntimeError("commit failed")
     with pytest.raises(RuntimeError, match="commit failed"):
-        await service.apply(principal=principal(13), vacancy_id=post.id)
+        await service.apply(principal=principal(13), vacancy_id=post.id, introduction="Маю досвід.")
     assert db.execute(select(apps.c.id)).first() is None
+    assert db.execute(select(messages.c.id)).first() is None
