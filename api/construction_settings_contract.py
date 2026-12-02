@@ -128,6 +128,22 @@ def install_settings_openapi_precision(application):
         "ProjectPricingAdjustmentReadData": "row_version",
         "ProjectPricingAdjustmentWriteData": "row_version",
         "ProjectPricingAdjustmentPatchRequest": "expected_row_version",
+        "OrganizationWorkTypeIdentityState": "row_version",
+        "WorkItemReadData": "row_version",
+        "WorkItemTranslatedNameData": "source_version",
+        "WorkItemWriteData": "row_version",
+        "WorkItemPatchRequest": "expected_row_version",
+        "OrganizationWorkTypeDraftVersionState": "row_version",
+        "OrganizationWorkTypeDefinitionPatchRequest": "expected_row_version",
+        "OrganizationWorkTypeParameterWriteRequest": "expected_row_version",
+        "OrganizationWorkTypeParameterWriteData": "row_version",
+        "OrganizationWorkTypePublicationRequest": "expected_row_version",
+        "OrganizationWorkTypePublicationData": "row_version",
+        "OrganizationWorkTypePublishedVersionState": "row_version",
+        "OrganizationWorkTypeRevisionRequest": "expected_work_type_row_version",
+        "OrganizationWorkTypeRevisionData": "work_type_row_version",
+        "MasterWorkTypeSettingsPatch": "expected_row_version",
+        "MasterWorkTypePreference": "row_version",
     }
     previous_openapi = application.openapi
 
@@ -147,6 +163,7 @@ def install_settings_openapi_precision(application):
             if field.get("type") != "integer":
                 if schema.get("title") not in (
                     "OnboardingProgressData", "OnboardingStartRequest",
+                    "MasterWorkTypeSettingsPatch", "MasterWorkTypePreference",
                 ):
                     raise ValueError("Settings version OpenAPI field is invalid.")
                 variants = field.get("anyOf")

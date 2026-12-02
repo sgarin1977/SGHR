@@ -106,6 +106,17 @@ class FileRepository:
 
         await self.session.flush()
         return storage_object
+    async def get_owned_file_at_path(
+        self, *, tenant_id: UUID, owner_user_id: UUID, storage_provider: str, storage_path: str,
+    ) -> FileStorageObject | None:
+        statement = select(FileStorageObject).where(
+            FileStorageObject.tenant_id == tenant_id,
+            FileStorageObject.owner_user_id == owner_user_id,
+            FileStorageObject.storage_provider == storage_provider,
+            FileStorageObject.storage_path == storage_path,
+        ).execution_options(populate_existing=True)
+        return (await self.session.execute(statement)).scalar_one_or_none()
+
     async def get_downloadable_file(
         self,
         *,

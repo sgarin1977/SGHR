@@ -127,11 +127,11 @@ def get_optional_project_localizer(
             message="Project translation runtime is unavailable.") from None
 
 
-async def validate_project_localization_request(request, *, localized):
+async def validate_project_localization_request(request, *, localized, additional_selectors=()):
     if len(request.query_params.getlist("include_translations")) > 1:
         raise ProjectTranslationValidationError("Duplicate presentation selector.")
     if localized and (
-        set(request.query_params) - {"include_translations"} or await request.body()
+        set(request.query_params) - {"include_translations", *additional_selectors} or await request.body()
     ):
         raise ProjectTranslationValidationError(
             "Localized reads accept no language, tenant, user or source selectors.")

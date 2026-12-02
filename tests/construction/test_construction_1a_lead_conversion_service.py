@@ -352,6 +352,7 @@ def sql_conversion(conversion_case):
         connection.exec_driver_sql("INSERT INTO users VALUES(?)", (c.user.hex,))
         connection.exec_driver_sql("CREATE TABLE conversion_test_audit(id TEXT PRIMARY KEY,event_type TEXT,payload TEXT)")
         connection.exec_driver_sql("CREATE TABLE conversion_test_checkpoint(id TEXT PRIMARY KEY)")
+        connection.exec_driver_sql("CREATE TABLE price_books (tenant_id CHAR(32) NOT NULL, id CHAR(32) NOT NULL, PRIMARY KEY (tenant_id, id))")
     for model in (ConstructionClient, ConstructionProject, ConstructionLead):
         model.__table__.create(engine)
     c.sync = Session(engine, expire_on_commit=False)

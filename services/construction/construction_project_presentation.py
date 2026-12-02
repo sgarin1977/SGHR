@@ -62,5 +62,5 @@ async def read_localized_project(client, *, session, project_id, expected_langua
             status_code=409, code="LANGUAGE_CONTEXT_CHANGED",
         )
     return ProjectPresentationResult(
-        item.model_dump(mode="json"), meta.model_dump(mode="json"), result.request_id,
+        item.model_dump(mode="json", exclude_unset=True), meta.model_dump(mode="json"), result.request_id,
     )

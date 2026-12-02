@@ -112,7 +112,8 @@ def test_openapi_extends_only_details_and_keeps_original_receipt_shape(project_h
     create = schema["paths"]["/api/v1/construction/projects"]["post"]
     assert create["responses"]["201"]["content"]["application/json"]["schema"]["$ref"].endswith("/ProjectReadEnvelope")
     assert set(routes.ProjectReadResponse.model_fields) == PUBLIC_PROJECT_FIELDS
-    assert set(routes.ProjectDetailsResponse.model_fields) == PUBLIC_PROJECT_FIELDS | {"currency"}
+    assert "price_book_id" not in schemas["ProjectReadResponse"]["properties"]
+    assert set(routes.ProjectDetailsResponse.model_fields) == PUBLIC_PROJECT_FIELDS | {"currency", "price_book_id"}
 
 
 def test_creation_projection_stays_independent_of_current_project_currency(project_http):
@@ -124,7 +125,7 @@ def test_creation_projection_stays_independent_of_current_project_currency(proje
     with pytest.raises(ValidationError):
         routes.ProjectDetailsResponse.model_validate(receipt)
     current = routes.public_project_details(c.project, tenant_id=c.tenant, project_id=c.project_id)
-    assert current == {**receipt, "currency": "JPY"}
+    assert current == {**receipt, "currency": "JPY", "price_book_id": None}
 
 
 @pytest.mark.asyncio

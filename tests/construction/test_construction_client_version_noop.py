@@ -30,8 +30,9 @@ from test_construction_1a_client_link_model import client_store
 @pytest.fixture
 def version_case(client_store):
     c=client_store
-    Project.__table__.create(c.engine)
     with c.engine.begin() as connection:
+        connection.exec_driver_sql("CREATE TABLE price_books (tenant_id CHAR(32) NOT NULL, id CHAR(32) NOT NULL, PRIMARY KEY (tenant_id, id))")
+        Project.__table__.create(connection)
         connection.exec_driver_sql('CREATE TABLE client_version_audit(id TEXT PRIMARY KEY,event_type TEXT,payload TEXT)')
     c.now=datetime(2026,10,21,16,tzinfo=timezone.utc)
     c.actor=NS(user_id=c.target,tenant_id=c.tenant,status='active')

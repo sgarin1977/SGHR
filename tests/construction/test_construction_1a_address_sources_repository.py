@@ -144,6 +144,7 @@ def real_sources(source_case):
     Table('tenants', metadata, Column('id', Uuid, primary_key=True))
     Table('users', metadata, Column('id', Uuid, primary_key=True))
     clients = ConstructionClient.__table__.to_metadata(metadata)
+    Table('price_books', metadata, Column('tenant_id', Uuid, primary_key=True), Column('id', Uuid, primary_key=True))
     projects = ConstructionProject.__table__.to_metadata(metadata)
     engine = create_engine('sqlite+pysqlite:///:memory:')
     @event.listens_for(engine, 'connect')

@@ -126,6 +126,7 @@ def real_case(repository_case):
         connection.exec_driver_sql('INSERT INTO users VALUES(?)',(c.user.hex,))
         for client,tenant in [(c.client,c.tenant),(c.other_client,c.tenant),(c.foreign_client,c.foreign)]:
             connection.exec_driver_sql('INSERT INTO construction_clients VALUES(?,?)',(client.hex,tenant.hex))
+        connection.exec_driver_sql("CREATE TABLE price_books (tenant_id CHAR(32) NOT NULL, id CHAR(32) NOT NULL, PRIMARY KEY (tenant_id, id))")
         TABLE.create(connection)
     c.engine=engine;c.sync=Session(engine)
     async def execute(statement):return c.sync.execute(statement)

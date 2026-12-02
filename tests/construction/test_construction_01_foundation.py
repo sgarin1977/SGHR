@@ -2999,6 +2999,7 @@ def test_con_004_project_model_matches_release_and_address_contract():
         "deleted_at",
         "row_version",
         "currency",
+        "price_book_id",
     }
 
     assert not table.c.tenant_id.nullable

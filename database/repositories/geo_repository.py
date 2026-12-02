@@ -10,6 +10,14 @@ from services.geo_provider import (
 )
 
 
+def city_name_matches(normalized_name):
+    fields = (
+        City.name, City.name_ru, City.name_en, City.name_pt, City.name_es,
+        City.name_uk, City.name_pl, City.name_de, City.name_nl,
+    )
+    return or_(*(func.lower(func.trim(field)) == normalized_name for field in fields))
+
+
 class GeoRepository:
     def __init__(self, session: AsyncSession):
         self.session = session
@@ -113,21 +121,9 @@ class GeoRepository:
         if not normalized_name:
             return None
 
-        localized_fields = (
-            City.name,
-            City.name_ru,
-            City.name_en,
-            City.name_pt,
-            City.name_es,
-            City.name_uk,
-            City.name_pl,
-            City.name_de,
-            City.name_nl,
-        )
-
         statement = select(City).where(
             City.country_id == country_id,
-            or_(*(func.lower(func.trim(field)) == normalized_name for field in localized_fields)),
+            city_name_matches(normalized_name),
         )
         active = await self.session.execute(statement.where(City.is_active.is_(True)))
         city = active.scalar_one_or_none()

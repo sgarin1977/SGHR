@@ -105,6 +105,12 @@ from api.routes.construction_pricing_profile_writes import router as constructio
 from api.routes.construction_calculation_settings import router as construction_calculation_settings_router
 from api.routes.construction_onboarding import router as construction_onboarding_router
 from api.routes.construction_starter_templates import router as construction_starter_templates_router
+from api.routes.construction_master_work_types import router as construction_master_work_types_router
+from api.routes.construction_organization_work_types import router as construction_organization_work_types_router
+from api.routes.construction_organization_work_items import router as construction_organization_work_items_router
+from api.routes.construction_price_books import router as construction_price_books_router
+from api.routes.construction_work_price_imports import router as construction_work_price_imports_router
+from api.routes.construction_work_prices import router as construction_work_prices_router
 from api.routes.construction_template_copy import router as construction_template_copy_router
 from api.routes.construction_organization_templates import router as construction_organization_templates_router
 from api.routes.construction_template_translation_state import (
@@ -423,6 +429,12 @@ def create_app() -> FastAPI:
     application.include_router(construction_calculation_settings_router, prefix=API_PREFIX, tags=["Construction settings"])
     application.include_router(construction_onboarding_router, prefix=API_PREFIX, tags=["Construction settings"])
     application.include_router(construction_starter_templates_router, prefix=API_PREFIX, tags=["Construction settings"])
+    application.include_router(construction_master_work_types_router, prefix=API_PREFIX, tags=["Construction settings"])
+    application.include_router(construction_organization_work_types_router, prefix=API_PREFIX, tags=["Construction settings"])
+    application.include_router(construction_organization_work_items_router, prefix=API_PREFIX, tags=["Construction settings"])
+    application.include_router(construction_price_books_router, prefix=API_PREFIX, tags=["Construction settings"])
+    application.include_router(construction_work_prices_router, prefix=API_PREFIX, tags=["Construction settings"])
+    application.include_router(construction_work_price_imports_router, prefix=API_PREFIX, tags=["Construction settings"])
     application.include_router(construction_template_copy_router, prefix=API_PREFIX, tags=["Construction settings"])
     application.include_router(construction_organization_templates_router, prefix=API_PREFIX, tags=["Construction settings"])
     application.include_router(construction_template_translation_state_router, prefix=API_PREFIX, tags=["Construction settings"])

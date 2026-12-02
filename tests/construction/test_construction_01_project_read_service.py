@@ -182,6 +182,7 @@ def real_read(read_case):
         )
         conn.exec_driver_sql("INSERT INTO tenants(id) VALUES (?), (?)", (c.tenant.hex, c.foreign.hex))
         conn.exec_driver_sql("INSERT INTO users(id) VALUES (?)", (c.user.hex,))
+        conn.exec_driver_sql("CREATE TABLE price_books (tenant_id CHAR(32) NOT NULL, id CHAR(32) NOT NULL, PRIMARY KEY (tenant_id, id))")
     ConstructionProject.__table__.create(engine)
     c.sql_session = Session(engine)
     c.sql_session.add(ConstructionProject(

@@ -1731,6 +1731,7 @@ class FileUploadRequest(ApiSchema):
         "cv",
         "document",
         "organization",
+        "construction_work_price_import_source",
     ]
     entity_id: UUID | None = None
     filename: str = Field(
