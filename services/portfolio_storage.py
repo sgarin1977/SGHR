@@ -264,6 +264,33 @@ class SupabasePortfolioStorage:
                 f"Supabase upload failed: {exc}"
             ) from exc
 
+    async def download_private(self, *, storage_path: str, max_bytes: int) -> bytes:
+        if type(max_bytes) is not int or max_bytes < 1:
+            raise ValueError("A positive private download limit is required.")
+        bucket = quote(self.bucket, safe="")
+        path = quote(storage_path, safe="/")
+        url = f"{self.base_url}/storage/v1/object/authenticated/{bucket}/{path}"
+        client = self.client or _get_portfolio_storage_http_client()
+        content = bytearray()
+        try:
+            async with client.stream(
+                "GET", url, headers={**self.headers, "Accept-Encoding": "identity"},
+                timeout=self.timeout_seconds, follow_redirects=False,
+            ) as response:
+                response.raise_for_status()
+                if response.status_code != 200 or response.headers.get("content-encoding", "identity") != "identity":
+                    raise PortfolioStorageError("Private Storage response is invalid.")
+                length = response.headers.get("content-length")
+                if length is not None and (not length.isascii() or not length.isdecimal() or int(length) > max_bytes):
+                    raise PortfolioStorageError("Private Storage response exceeds its size limit.")
+                async for chunk in response.aiter_bytes(chunk_size=64 * 1024):
+                    if len(content) + len(chunk) > max_bytes:
+                        raise PortfolioStorageError("Private Storage response exceeds its size limit.")
+                    content.extend(chunk)
+        except httpx.HTTPError:
+            raise PortfolioStorageError("Private Storage download failed.") from None
+        return bytes(content)
+
     async def create_signed_upload_url(
         self,
         *,

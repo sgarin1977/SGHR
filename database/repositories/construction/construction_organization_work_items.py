@@ -4,10 +4,10 @@ from sqlalchemy import insert, select, update
 from database.models import ConstructionOrganizationWorkItem
 
 
-class ConstructionOrganizationWorkItemRepository:
-    def __init__(self, session):
+class ConstructionTenantCatalogRepository:
+    def __init__(self, session, *, table):
         self.session = session
-        self.table = ConstructionOrganizationWorkItem.__table__
+        self.table = table
 
     def _item(self, tenant_id, item_id):
         return self.table.c.tenant_id == tenant_id, self.table.c.id == item_id
@@ -19,13 +19,14 @@ class ConstructionOrganizationWorkItemRepository:
         row = (await self.session.execute(statement)).mappings().one_or_none()
         return dict(row) if row is not None else None
 
-    async def list_items(self, *, tenant_id, limit, after_id):
+    async def list_items(self, *, tenant_id, limit, after_id, for_update=False):
         statement = select(self.table).where(self.table.c.tenant_id == tenant_id)
         if after_id is not None:
             statement = statement.where(self.table.c.id > after_id)
-        rows = (await self.session.execute(
-            statement.order_by(self.table.c.id).limit(limit)
-        )).mappings().all()
+        statement = statement.order_by(self.table.c.id).limit(limit)
+        if for_update:
+            statement = statement.with_for_update()
+        rows = (await self.session.execute(statement)).mappings().all()
         return tuple(dict(row) for row in rows)
 
     async def create_item(self, *, tenant_id, item_id, created_by, fields):
@@ -42,3 +43,8 @@ class ConstructionOrganizationWorkItemRepository:
             **fields, row_version=self.table.c.row_version + 1, updated_at=as_of,
         ).returning(*self.table.c))).mappings().one_or_none()
         return dict(row) if row is not None else None
+
+
+class ConstructionOrganizationWorkItemRepository(ConstructionTenantCatalogRepository):
+    def __init__(self, session):
+        super().__init__(session, table=ConstructionOrganizationWorkItem.__table__)

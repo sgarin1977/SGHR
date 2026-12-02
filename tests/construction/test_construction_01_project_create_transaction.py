@@ -178,6 +178,7 @@ def real_create(create_case):
             "CREATE TABLE tx_test_audit (id TEXT PRIMARY KEY, event_type TEXT, entity_id TEXT, payload TEXT)"
         )
         conn.exec_driver_sql("CREATE TABLE tx_test_result (id TEXT PRIMARY KEY)")
+        conn.exec_driver_sql("CREATE TABLE price_books (tenant_id CHAR(32) NOT NULL, id CHAR(32) NOT NULL, PRIMARY KEY (tenant_id, id))")
     ConstructionProject.__table__.create(engine)
     c.sql_session = Session(engine)
     async def flush():

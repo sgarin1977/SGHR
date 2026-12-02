@@ -9,6 +9,11 @@ from database.repositories.files import (
     FileRepository,
     FileStorageObjectNotFoundError,
 )
+from services.construction.construction_permissions import ConstructionPermissionDeniedError
+from services.construction.construction_work_price_import_source import (
+    PREVIEW_FILE_ENTITY_TYPE, SOURCE_FILE_ENTITY_TYPE, XLSX_MIME_TYPE, is_work_price_import_source_path,
+    require_work_price_source_access, work_price_import_source_prefix,
+)
 from services.file_storage import (
     FILE_SIGNED_URL_TTL_SECONDS,
     FileStorageProvider,
@@ -31,6 +36,7 @@ ALLOWED_FILE_OBJECT_TYPES = frozenset(
         "cv",
         "document",
         "organization",
+        SOURCE_FILE_ENTITY_TYPE,
     }
 )
 
@@ -41,6 +47,7 @@ _FILE_TYPES_BY_EXTENSION = {
     ".webp": ("image", "image/webp"),
     ".pdf": ("pdf", "application/pdf"),
     ".docx": ("docx", DOCX_MIME_TYPE),
+    ".xlsx": ("xlsx", XLSX_MIME_TYPE),
 }
 
 
@@ -117,6 +124,8 @@ def validate_file_upload(
         )
 
     file_type, expected_mime = file_contract
+    if (file_type == "xlsx") != (normalized_object_type == SOURCE_FILE_ENTITY_TYPE):
+        raise FileUploadValidationError("XLSX is reserved for Construction work-price imports.")
     normalized_mime = str(
         mime_type or ""
     ).split(";", 1)[0].strip().lower()
@@ -220,6 +229,31 @@ class FileService:
             normalized_provider
         )
 
+    async def _require_work_price_file_access(self, *, actor, tenant_id, owner_user_id, book_id):
+        if (
+            not isinstance(book_id, UUID) or getattr(actor, "tenant_id", None) != tenant_id
+            or getattr(actor, "user_id", None) != owner_user_id
+        ):
+            raise ConstructionPermissionDeniedError("Work price source file access is unavailable.")
+        await require_work_price_source_access(
+            actor=actor, book_id=book_id, platform_session=self.repository.session,
+        )
+
+    async def _require_work_price_storage_object(self, *, actor, tenant_id, owner_user_id, file_id, storage_object):
+        if (
+            storage_object.id != file_id or storage_object.tenant_id != tenant_id
+            or storage_object.owner_user_id != owner_user_id or storage_object.file_type != "xlsx"
+            or storage_object.mime_type != XLSX_MIME_TYPE or storage_object.visibility_scope != "private"
+            or storage_object.public_url is not None
+            or not is_work_price_import_source_path(
+                tenant_id=tenant_id, book_id=storage_object.entity_id, storage_path=storage_object.storage_path,
+            )
+        ):
+            raise FileStorageObjectNotFoundError("Work price source file is unavailable.")
+        await self._require_work_price_file_access(
+            actor=actor, tenant_id=tenant_id, owner_user_id=owner_user_id, book_id=storage_object.entity_id,
+        )
+
     async def create_upload_request(
         self,
         *,
@@ -261,11 +295,14 @@ class FileService:
             size_bytes=size_bytes,
         )
 
-        storage_path = (
-            f"{tenant_id}/{owner_user_id}/"
-            f"{uuid4().hex}"
-            f"{validated.extension}"
-        )
+        work_price_source = validated.object_type == SOURCE_FILE_ENTITY_TYPE
+        if work_price_source:
+            await self._require_work_price_file_access(
+                actor=actor, tenant_id=tenant_id, owner_user_id=owner_user_id, book_id=entity_id,
+            )
+            storage_path = work_price_import_source_prefix(tenant_id=tenant_id, book_id=entity_id) + f"{uuid4()}.xlsx"
+        else:
+            storage_path = f"{tenant_id}/{owner_user_id}/{uuid4().hex}{validated.extension}"
 
         try:
             storage_object = await (
@@ -308,6 +345,10 @@ class FileService:
                 )
             )
 
+            if work_price_source:
+                await self._require_work_price_file_access(
+                    actor=actor, tenant_id=tenant_id, owner_user_id=owner_user_id, book_id=entity_id,
+                )
             await self.repository.session.commit()
         except Exception:
             await self.repository.session.rollback()
@@ -370,6 +411,15 @@ class FileService:
                     actor=actor, construction_access_context=access_context,
                 )
 
+            if getattr(storage_object, "entity_type", None) == PREVIEW_FILE_ENTITY_TYPE:
+                raise FileStorageObjectNotFoundError("Pending upload not found.")
+            work_price_source = getattr(storage_object, "entity_type", None) == SOURCE_FILE_ENTITY_TYPE
+            if work_price_source:
+                await self._require_work_price_storage_object(
+                    actor=actor, tenant_id=tenant_id, owner_user_id=owner_user_id,
+                    file_id=file_id, storage_object=storage_object,
+                )
+
             actual = await (
                 self.storage.inspect_object(
                     storage_path=(
@@ -414,6 +464,11 @@ class FileService:
                     "Invalid provider metadata."
                 )
 
+            if work_price_source:
+                await self._require_work_price_storage_object(
+                    actor=actor, tenant_id=tenant_id, owner_user_id=owner_user_id,
+                    file_id=file_id, storage_object=storage_object,
+                )
             completed_at = datetime.now(UTC)
             completed = await (
                 self.repository.complete_upload(
@@ -495,6 +550,20 @@ class FileService:
                     "Downloadable file not found."
                 )
 
+        work_price_preview = getattr(storage_object, "entity_type", None) == PREVIEW_FILE_ENTITY_TYPE
+        if work_price_preview:
+            from services.construction.construction_work_price_import_preview_access import require_work_price_preview_download
+
+            await require_work_price_preview_download(
+                actor=actor, tenant_id=tenant_id, user_id=owner_user_id, file_id=file_id,
+                file=storage_object, platform_session=self.repository.session, provider=self.storage_provider_name,
+            )
+        if getattr(storage_object, "entity_type", None) == SOURCE_FILE_ENTITY_TYPE:
+            await self._require_work_price_storage_object(
+                actor=actor, tenant_id=tenant_id, owner_user_id=owner_user_id,
+                file_id=file_id, storage_object=storage_object,
+            )
+
         download_url = await (
             self.storage
             .create_signed_download_url(
@@ -507,6 +576,11 @@ class FileService:
             )
         )
 
+        if work_price_preview:
+            await require_work_price_preview_download(
+                actor=actor, tenant_id=tenant_id, user_id=owner_user_id, file_id=file_id,
+                file=storage_object, platform_session=self.repository.session, provider=self.storage_provider_name,
+            )
         return FileDownloadView(
             id=storage_object.id,
             download_url=download_url,

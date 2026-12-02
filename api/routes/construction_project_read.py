@@ -1,4 +1,4 @@
-from datetime import timezone
+from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Annotated, Any, Literal
 from uuid import UUID
@@ -14,11 +14,17 @@ from api.construction_project_localization import (
     get_optional_project_localizer, public_project_translations,
     project_localization_error, validate_project_localization_request,
 )
+from api.construction_project_price_book_recommendations import (
+    RECOMMENDATIONS_SELECTOR, ProjectPriceBookRecommendationsData,
+    get_project_price_book_recommender, public_price_book_recommendations,
+)
 from api.routes.construction import (
     ConstructionAPIRouter, get_construction_access_context,
     get_construction_scoped_session, require_construction_permission,
 )
 from services.construction.construction_permissions import ConstructionPermissionDeniedError, ConstructionScopeDeniedError, require_construction_access
+from services.construction.construction_foundation import ConstructionRowVersionConflictError
+from services.construction.construction_price_books import PriceBookNotFoundError, PriceBookValidationError
 from services.construction.construction_project_read import build_construction_project_read_service
 from services.construction.construction_projects import ConstructionProjectNotFoundError, ConstructionProjectValidationError
 
@@ -63,6 +69,7 @@ class ProjectReadEnvelope(BaseModel):
 
 class ProjectDetailsResponse(ProjectReadResponse):
     """Current project state, separate from historical creation receipts."""
+    price_book_id: UUID | None = Field(default=None, description="Selected price book, when the caller can read project pricing.")
     currency: Annotated[
         StrictStr, Field(min_length=3, max_length=3, pattern=r"^[A-Z]{3}$"),
     ] | None = Field(
@@ -70,9 +77,20 @@ class ProjectDetailsResponse(ProjectReadResponse):
     )
 
 
+class ProjectPriceBookRecommendationsMeta(PlainProjectMeta):
+    price_book_recommendations: ProjectPriceBookRecommendationsData
+
+
+class LocalizedProjectPriceBookRecommendationsMeta(LocalizedProjectMeta):
+    price_book_recommendations: ProjectPriceBookRecommendationsData
+
+
 class ProjectDetailsEnvelope(ProjectReadEnvelope):
     data: ProjectDetailsResponse
-    meta: PlainProjectMeta | LocalizedProjectMeta
+    meta: (
+        PlainProjectMeta | LocalizedProjectMeta
+        | ProjectPriceBookRecommendationsMeta | LocalizedProjectPriceBookRecommendationsMeta
+    )
 
 
 def get_project_read_service(session=Depends(get_construction_scoped_session)):
@@ -151,14 +169,15 @@ router = ConstructionAPIRouter(
     description=(
         "Canonical project fields remain original. Set include_translations=true "
         "to receive name/comment display texts in meta.translations using the "
-        "fresh Platform profile language and one atomic version-bound cache batch."
+        "fresh Platform profile language and one atomic version-bound cache batch. "
+        "Set include_price_book_recommendations=true for current geographic price book suggestions."
     ),
     responses={
         401: {"description": "authentication_required or invalid_token"},
         403: {"description": "MODULE_DISABLED, permission_required or forbidden"},
         404: {"description": "not_found: project is absent from the authorized tenant"},
         422: {"description": "validation_error"},
-        409: {"description": "SOURCE_CONTEXT_CHANGED or LANGUAGE_CONFIGURATION_REQUIRED"},
+        409: {"description": "SOURCE_CONTEXT_CHANGED, LANGUAGE_CONFIGURATION_REQUIRED or ROW_VERSION_CONFLICT"},
         503: {"description": "TRANSLATION_UNAVAILABLE"},
         500: {"description": "internal_error"},
     },
@@ -169,10 +188,14 @@ async def read_project(
     access_context=Depends(get_construction_access_context),
     service=Depends(get_project_read_service),
     localizer=Depends(get_optional_project_localizer),
+    recommender=Depends(get_project_price_book_recommender),
 ):
     try:
+        if len(request.query_params.getlist(RECOMMENDATIONS_SELECTOR)) > 1:
+            raise PriceBookValidationError("Duplicate price book recommendations selector.")
         await validate_project_localization_request(
-            request, localized=localizer is not None)
+            request, localized=localizer is not None, additional_selectors=(RECOMMENDATIONS_SELECTOR,),
+        )
         project = await service.get_project(
             actor=actor, access_context=access_context, project_id=id,
         )
@@ -182,6 +205,15 @@ async def read_project(
             project_status=data["status"],
         )
         meta = {"capabilities": capabilities}
+        recommendations = None
+        if recommender is not None:
+            if not capabilities["can_read_pricing_adjustments"]:
+                raise ConstructionPermissionDeniedError()
+            as_of = datetime.now(timezone.utc).date()
+            result = await recommender.recommend(actor=actor, project_id=id, as_of=as_of)
+            recommendations = public_price_book_recommendations(
+                result, project_id=id, row_version=data["row_version"], as_of=as_of,
+            )
         if localizer is not None:
             translated = await localizer.read_for_actor(
                 actor=actor, project_id=id,
@@ -196,17 +228,36 @@ async def read_project(
             }
             response.headers["Cache-Control"] = "private, no-store"
             response.headers["Pragma"] = "no-cache"
+        if meta["capabilities"]["can_read_pricing_adjustments"]:
+            price_book_id = getattr(project, "price_book_id", None)
+            if price_book_id is not None:
+                if not isinstance(price_book_id, UUID):
+                    raise ValueError("Project price book selection is invalid.")
+                data["price_book_id"] = str(price_book_id)
+                response.headers["Cache-Control"] = "private, no-store"
+                response.headers["Pragma"] = "no-cache"
+        if recommendations is not None:
+            if not meta["capabilities"]["can_read_pricing_adjustments"]:
+                raise ConstructionPermissionDeniedError()
+            meta["price_book_recommendations"] = recommendations.model_dump(mode="json")
+            response.headers["Cache-Control"] = "private, no-store"
+            response.headers["Pragma"] = "no-cache"
     except (ConstructionPermissionDeniedError, ConstructionScopeDeniedError):
         raise ApiHttpError(
             status_code=403, code="forbidden",
             message="Construction project access is not available.",
         ) from None
-    except ConstructionProjectNotFoundError:
+    except (ConstructionProjectNotFoundError, PriceBookNotFoundError):
         raise ApiHttpError(
             status_code=404, code="not_found",
             message="Construction project is not available.",
         ) from None
-    except ConstructionProjectValidationError:
+    except ConstructionRowVersionConflictError:
+        raise ApiHttpError(
+            status_code=409, code="ROW_VERSION_CONFLICT",
+            message="Project version has changed. Reload the project.",
+        ) from None
+    except (ConstructionProjectValidationError, PriceBookValidationError):
         raise ApiHttpError(
             status_code=422, code="validation_error",
             message="Project request is invalid.",

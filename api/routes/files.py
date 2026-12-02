@@ -5,6 +5,7 @@ from fastapi import (
     APIRouter,
     Depends,
     Request,
+    Response,
     status,
 )
 
@@ -22,6 +23,10 @@ from api.schemas import (
     FileUploadRequestResponse,
 )
 from services.api_identity import ApiActorContext
+from services.construction.construction_permissions import ConstructionPermissionDeniedError, ConstructionScopeDeniedError
+from services.construction.construction_price_books import PriceBookNotFoundError
+from services.construction.construction_work_price_import_source import SOURCE_FILE_ENTITY_TYPE
+from services.module_access import ModuleDisabledError, SuiteDisabledError
 from services.files import (
     FileStorageObjectNotFoundError,
 )
@@ -79,7 +84,15 @@ async def create_file_upload_request(
             upload_kwargs["construction_access_context"] = (
                 await load_company_profile_write_context(actor=actor)
             )
+        elif payload.object_type == SOURCE_FILE_ENTITY_TYPE:
+            upload_kwargs["actor"] = actor
         result = await service.create_upload_request(**upload_kwargs)
+    except PriceBookNotFoundError as exc:
+        raise ApiHttpError(status_code=404, code="file_not_found", message="File scope was not found.") from exc
+    except (ConstructionPermissionDeniedError, ConstructionScopeDeniedError) as exc:
+        raise ApiHttpError(status_code=403, code="forbidden", message="File access is unavailable.") from exc
+    except (ModuleDisabledError, SuiteDisabledError) as exc:
+        raise ApiHttpError(status_code=403, code="MODULE_DISABLED", message="Construction module is unavailable.") from exc
     except CompanyProfilePermissionDeniedError as exc:
         raise ApiHttpError(
             status_code=403,
@@ -137,12 +150,16 @@ async def complete_file_upload(
             code="forbidden",
             message="Organization file access is not available.",
         ) from exc
-    except FileStorageObjectNotFoundError as exc:
+    except (FileStorageObjectNotFoundError, PriceBookNotFoundError) as exc:
         raise ApiHttpError(
             status_code=404,
             code="file_not_found",
             message="File was not found.",
         ) from exc
+    except (ConstructionPermissionDeniedError, ConstructionScopeDeniedError) as exc:
+        raise ApiHttpError(status_code=403, code="forbidden", message="File access is unavailable.") from exc
+    except (ModuleDisabledError, SuiteDisabledError) as exc:
+        raise ApiHttpError(status_code=403, code="MODULE_DISABLED", message="Construction module is unavailable.") from exc
     except FileUploadVerificationError as exc:
         raise ApiHttpError(
             status_code=422,
@@ -174,6 +191,7 @@ async def complete_file_upload(
 async def create_file_download_url(
     file_id: UUID,
     request: Request,
+    response: Response,
     actor: Annotated[
         ApiActorContext,
         Depends(get_current_actor),
@@ -190,13 +208,18 @@ async def create_file_download_url(
             file_id=file_id,
             actor=actor,
         )
-    except FileStorageObjectNotFoundError as exc:
+    except (FileStorageObjectNotFoundError, PriceBookNotFoundError) as exc:
         raise ApiHttpError(
             status_code=404,
             code="file_not_found",
             message="File was not found.",
         ) from exc
+    except (ConstructionPermissionDeniedError, ConstructionScopeDeniedError) as exc:
+        raise ApiHttpError(status_code=403, code="forbidden", message="File access is unavailable.") from exc
+    except (ModuleDisabledError, SuiteDisabledError) as exc:
+        raise ApiHttpError(status_code=403, code="MODULE_DISABLED", message="Construction module is unavailable.") from exc
 
+    response.headers["Cache-Control"] = "private, no-store"
     return success_envelope(
         data={
             "id": result.id,

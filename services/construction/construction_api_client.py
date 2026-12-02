@@ -881,7 +881,7 @@ class ConstructionApiClient:
         if project.client_id != client_id:
             raise _response_error(404, "not_found")
         return ConstructionApiResult(
-            project.model_dump(mode="json"), result.meta, result.request_id,
+            project.model_dump(mode="json", exclude_unset=True), result.meta, result.request_id,
         )
 
     async def create_project(self, *, session, payload, idempotency_key):
@@ -1047,7 +1047,7 @@ class ConstructionApiClient:
         except (ValueError, TypeError, KeyError, AttributeError):
             raise _response_error() from None
         return ConstructionApiResult(
-            project.model_dump(mode="json"), result.meta, result.request_id,
+            project.model_dump(mode="json", exclude_unset=True), result.meta, result.request_id,
         )
 
     async def localized_project(self, *, session, project_id, expected_language):

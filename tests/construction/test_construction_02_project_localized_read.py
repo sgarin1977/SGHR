@@ -317,3 +317,27 @@ async def test_wire_openapi_extends_existing_get_only(localized_http):
         integer = next(item for item in branches if item.get("type") == "integer")
         assert type(integer["maximum"]) is int
         assert integer["maximum"] == 2**63 - 1 and integer["minimum"] == 1
+
+
+
+@pytest.mark.asyncio
+async def test_localized_get_can_include_price_book_recommendations(localized_http):
+    from services.construction.construction_project_price_book import ProjectPriceBookRecommendations
+
+    c = localized_http
+    commits = c.session.commits
+
+    async def recommend(*, actor, project_id, as_of):
+        assert actor == c.actor and project_id == c.project.id
+        assert c.session.commits == commits
+        return ProjectPriceBookRecommendations(project_id, c.project.row_version, as_of, ())
+
+    c.app.dependency_overrides[routes.get_project_price_book_recommender] = lambda: type(
+        "Recommender", (), {"recommend": staticmethod(recommend)},
+    )()
+    response = await get(c, path=c.path + "?include_translations=true&include_price_book_recommendations=true")
+    assert response.status_code == 200, response.text
+    metadata = response.json()["meta"]
+    assert metadata["translations"]["target_language"] == "uk"
+    assert metadata["price_book_recommendations"]["items"] == []
+    assert c.session.commits == commits + 1
