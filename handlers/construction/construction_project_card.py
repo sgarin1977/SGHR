@@ -6,6 +6,7 @@ from aiogram import F, Router
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from handlers.construction.construction_lead_create import lock_for, private
+from handlers.construction.construction_project_menu_recovery import answer_expired_project_menu
 from services.construction.construction_api_client import ConstructionApiClientError
 from services.construction.construction_bot_api_entry import construction_bot_api_entry
 from ui.construction_project_card import project_text, tr
@@ -74,7 +75,7 @@ async def project_callback(callback, state, bot=None, event_update=None):
         card = None
         try:
             if await state.get_state() is not None:
-                await callback.message.answer(t("construction_lead_form_stale", language))
+                await answer_expired_project_menu(callback)
                 return
             data = await state.get_data()
             context = data.get(CONTEXT, {})
@@ -83,7 +84,8 @@ async def project_callback(callback, state, bot=None, event_update=None):
                 not isinstance(context, dict)
                 or context.get("telegram_user_id") != callback.from_user.id
             ):
-                raise ValueError("Construction context unavailable.")
+                await answer_expired_project_menu(callback)
+                return
             tenant_id = UUID(context["tenant_id"])
             if (
                 not isinstance(source, dict)
@@ -93,12 +95,12 @@ async def project_callback(callback, state, bot=None, event_update=None):
                 or source.get("menu_id") != data.get("last_menu_message_id")
                 or source.get("menu_id") != callback.message.message_id
             ):
-                await callback.message.answer(t("construction_lead_form_stale", language))
+                await answer_expired_project_menu(callback)
                 return
             parts = callback.data.split(":")
             if len(parts) == 4 and parts[1] == "open":
                 if parts[2] != source["nonce"]:
-                    await callback.message.answer(t("construction_lead_form_stale", language))
+                    await answer_expired_project_menu(callback)
                     return
                 index = int(parts[3])
                 ids = source.get("project_ids", [])
@@ -117,7 +119,7 @@ async def project_callback(callback, state, bot=None, event_update=None):
                     or stored.get("actor_user_id") != source["actor_user_id"]
                     or stored.get("menu_id") != callback.message.message_id
                 ):
-                    await callback.message.answer(t("construction_lead_form_stale", language))
+                    await answer_expired_project_menu(callback)
                     return
                 project_id = UUID(stored["project_id"])
                 if str(project_id) not in source.get("project_ids", []):
@@ -178,6 +180,8 @@ async def project_callback(callback, state, bot=None, event_update=None):
             )])
             from ui.construction_project_adjustments import tr as adjustment_tr
             if result.get("can_read_pricing_adjustments") is True:
+                from ui.construction_project_price_book import tr as price_book_tr
+                rows.append([button(price_book_tr("title", language), "PPB:open:" + view["nonce"])])
                 rows.append([button(adjustment_tr("title", language),
                                     "PJA:open:" + view["nonce"])])
             from ui.construction_project_team import tr as project_team_tr

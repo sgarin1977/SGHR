@@ -87,13 +87,13 @@ def back_rows(language):
     ]
 
 
-async def show(callback, state, text, rows, *, selected=None, view=None):
+async def show(callback, state, text, rows, *, selected=None, view=None, view_key=VIEW):
     sent = await edit_or_replace_menu_message(
         callback=callback, text=text,
         reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
     )
     values = {
-        VIEW: {**view, "menu_id": sent.message_id} if view else {},
+        view_key: {**view, "menu_id": sent.message_id} if view else {},
         "last_menu_message_id": sent.message_id,
     }
     if selected is not None:

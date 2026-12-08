@@ -200,6 +200,7 @@ async def read_project(
             actor=actor, access_context=access_context, project_id=id,
         )
         data = public_project_details(project, tenant_id=actor.tenant_id, project_id=id)
+        price_book_id = getattr(project, "price_book_id", None)
         capabilities = project_action_capabilities(
             actor=actor, access_context=access_context, project_id=id,
             project_status=data["status"],
@@ -229,7 +230,6 @@ async def read_project(
             response.headers["Cache-Control"] = "private, no-store"
             response.headers["Pragma"] = "no-cache"
         if meta["capabilities"]["can_read_pricing_adjustments"]:
-            price_book_id = getattr(project, "price_book_id", None)
             if price_book_id is not None:
                 if not isinstance(price_book_id, UUID):
                     raise ValueError("Project price book selection is invalid.")

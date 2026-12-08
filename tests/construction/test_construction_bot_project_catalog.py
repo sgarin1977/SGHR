@@ -9,8 +9,11 @@ import httpx
 import pytest
 from fastapi import Response
 from pydantic import SecretStr
+from starlette.datastructures import QueryParams
 
 from handlers.construction import construction_project_catalog as handler
+from handlers.construction import construction_project_card as project_card
+from handlers.construction import construction_project_price_book as price_book
 from handlers.construction import construction_project_areas as areas
 from handlers.construction import construction_project_team as team
 from api.routes import construction_navigation as navigation
@@ -257,8 +260,8 @@ async def test_navigation_project_capability_uses_existing_server_policy(role, s
         (ConstructionGrantContext(role, scope, tenant if scope == "tenant" else uuid4()),),
     )
     body = await navigation.navigation_context(
-        request=NS(query_params={}, state=NS(request_id="project-catalog-navigation")),
-        response=Response(), actor=actor, context=context,
+        request=NS(query_params=QueryParams(), state=NS(request_id="project-catalog-navigation")),
+        response=Response(), actor=actor, context=context, timezone_reader=None,
         access=NS(has_active_platform_membership=AsyncMock(return_value=True)),
         organizations=NS(require_current=AsyncMock(return_value=NS(
             tenant_id=tenant, name="Organization", default_currency="EUR",
@@ -365,3 +368,27 @@ async def test_missing_project_capabilities_cannot_enable_owner_buttons():
     assert all(result[name] is False for name in (
         "can_edit_project", "can_plan_activity", "can_open_team",
     ))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["PL:card:old", "PC:refresh:old", "PPB:list:old", "PPB:save:old"])
+async def test_project_buttons_after_restart_offer_working_menu_links(screen, monkeypatch, action):
+    screen.data.clear()
+    screen.callback.data = action
+
+    def unexpected_api(**kwargs):
+        pytest.fail("An expired project action must not call the API")
+
+    module, callback = {
+        "PL": (handler, handler.catalog_callback),
+        "PC": (project_card, project_card.project_callback),
+        "PPB": (price_book, price_book.price_book_callback),
+    }[action.split(":", 1)[0]]
+    monkeypatch.setattr(module, "construction_bot_api_entry", unexpected_api)
+    await callback(screen.callback, screen.state)
+
+    markup = screen.callback.message.answer.await_args.kwargs["reply_markup"]
+    assert [row[0].callback_data for row in markup.inline_keyboard] == [
+        "CS_ORGS", "GLOBAL_MAIN_MENU",
+    ]
+    screen.state.update_data.assert_not_awaited()

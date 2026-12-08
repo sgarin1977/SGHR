@@ -65,6 +65,7 @@ def decode_receipt(payload, *, actor, request):
             or receipt.user_id != actor.user_id or price.tenant_id != actor.tenant_id
             or str(price.price_book_id) != request["book_id"] or price.updated_at < price.created_at
             or receipt.request_hash != hash_request_payload(request)
+            or ("expected_currency" in request and price.currency != request["expected_currency"])
             or (request["amount"] is not None
                 and _decimal_text(_amount(price.base_sell_price)) != request["amount"])
         ):
@@ -113,38 +114,40 @@ class ConstructionWorkPriceWorkflow:
             encode_result=encode_receipt, decode_result=decode_receipt,
         )
 
-    async def create_price(self, *, actor, book_id, work_item_id, base_sell_price, idempotency_key, trace_id=None):
+    async def create_price(
+        self, *, actor, book_id, work_item_id, base_sell_price, idempotency_key, trace_id=None, expected_currency=None,
+    ):
         _ids(book_id, work_item_id)
         return await self._write(
             actor=actor, book_id=book_id, work_item_id=work_item_id, amount=_amount(base_sell_price),
-            idempotency_key=idempotency_key, trace_id=trace_id,
+            idempotency_key=idempotency_key, trace_id=trace_id, expected_currency=expected_currency,
         )
 
     async def create_cost_plus(
         self, *, actor, book_id, work_item_id, internal_cost_unit, markup_percent,
-        idempotency_key, trace_id=None,
+        idempotency_key, trace_id=None, expected_currency=None,
     ):
         _ids(book_id, work_item_id)
         return await self._write(
             actor=actor, book_id=book_id, work_item_id=work_item_id, amount=None,
-            idempotency_key=idempotency_key, trace_id=trace_id,
+            idempotency_key=idempotency_key, trace_id=trace_id, expected_currency=expected_currency,
             cost_fields={"internal_cost_unit": _amount(internal_cost_unit), "markup_percent": _amount(markup_percent)},
         )
 
     async def update_price(self, *, actor, book_id, price_id, expected_row_version, base_sell_price,
-                           idempotency_key, trace_id=None, pricing_model=None):
+                           idempotency_key, trace_id=None, pricing_model=None, expected_currency=None):
         _ids(book_id, price_id)
         if type(expected_row_version) is not int or not 1 <= expected_row_version <= MAX_VERSION:
             raise PriceBookValidationError("Work price version is invalid.")
         return await self._write(
             actor=actor, book_id=book_id, price_id=price_id, expected_row_version=expected_row_version,
             amount=_amount(base_sell_price), idempotency_key=idempotency_key, trace_id=trace_id,
-            pricing_model=pricing_model,
+            pricing_model=pricing_model, expected_currency=expected_currency,
         )
 
     async def update_cost(
         self, *, actor, book_id, price_id, expected_row_version, internal_cost_unit,
-        idempotency_key, trace_id=None, markup_percent=None,
+        idempotency_key, trace_id=None, markup_percent=None, expected_currency=None,
     ):
         _ids(book_id, price_id)
         if type(expected_row_version) is not int or not 1 <= expected_row_version <= MAX_VERSION:
@@ -157,11 +160,12 @@ class ConstructionWorkPriceWorkflow:
         return await self._write(
             actor=actor, book_id=book_id, price_id=price_id, expected_row_version=expected_row_version,
             amount=None, cost_fields=fields, idempotency_key=idempotency_key, trace_id=trace_id,
+            expected_currency=expected_currency,
         )
 
     async def _write(self, *, actor, book_id, amount, idempotency_key, trace_id,
                      work_item_id=None, price_id=None, expected_row_version=None,
-                     cost_fields=None, pricing_model=None):
+                     cost_fields=None, pricing_model=None, expected_currency=None):
         if not isinstance(idempotency_key, str) or not idempotency_key.strip() or len(idempotency_key) > 255:
             raise PriceBookValidationError("Work price idempotency key is invalid.")
         request = {
@@ -179,10 +183,14 @@ class ConstructionWorkPriceWorkflow:
             cost_plus = "markup_percent" in cost_fields
         if pricing_model is not None:
             request["pricing_model"] = pricing_model
+        if expected_currency is not None:
+            request["expected_currency"] = expected_currency
         request_hash = hash_request_payload(request)
 
         async def perform():
             options = dict(actor=actor, book_id=book_id, trace_id=trace_id, manage_transaction=False)
+            if expected_currency is not None:
+                options["expected_currency"] = expected_currency
             if cost_fields is not None and price_id is None:
                 result = await self.service.create_price(work_item_id=work_item_id, **cost_fields, **options)
             elif cost_fields is not None:

@@ -2892,6 +2892,8 @@ async def test_con_p007_worker_dispatches_claimed_job_and_marks_result_ready():
 
         async def mark_ready(self, **kwargs):
             calls.append(("ready", kwargs))
+            # Simulate the claimed ORM row expiring during publication.
+            del job.id
             return kwargs["job_id"]
 
     async def export_pdf_handler(claimed_job):

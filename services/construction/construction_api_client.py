@@ -2024,7 +2024,7 @@ class ConstructionApiClient:
                 "tenant_id", "name", "currency", "roles", "can_read_leads",
                 "can_create_project", "can_manage_team", "can_read_projects", "can_read_clients",
                 "can_edit_tax_profiles",
-                "can_edit_pricing_profiles",
+                "can_edit_pricing_profiles", "can_edit_work_costs",
             })
             or not isinstance(data["name"], str)
             or not data["name"]
@@ -2057,6 +2057,7 @@ class ConstructionApiClient:
                 "can_edit_pricing_profiles" in data
                 and type(data["can_edit_pricing_profiles"]) is not bool
             )
+            or ("can_edit_work_costs" in data and type(data["can_edit_work_costs"]) is not bool)
         ):
             raise _response_error()
         if include_timezone:

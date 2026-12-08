@@ -1,10 +1,11 @@
 """CON-021 master work-type catalog over the shared Construction settings API."""
 import base64
 import re
+from typing import Literal
 from uuid import UUID
 
 from fastapi import Depends, Query, Request, Response
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, model_serializer
 
 from api.auth import get_current_actor, require_module, require_suite
 from api.construction_settings_contract import SettingsVersion
@@ -14,6 +15,7 @@ from api.routes.construction import (
     ConstructionAPIRouter, get_construction_scoped_session, require_construction_permission,
 )
 from services.construction.construction_foundation import ConstructionRowVersionConflictError
+from services.construction.construction_master_work_type_labels import ukrainian_master_work_type_labels
 from services.construction.construction_master_work_types import (
     ConstructionMasterWorkTypeNotFoundError,
     ConstructionMasterWorkTypeValidationError,
@@ -58,6 +60,14 @@ class CatalogPagination(Closed):
 
 class CatalogMeta(Closed):
     pagination: CatalogPagination
+    ukrainian_names: dict[UUID, StrictStr] | None = None
+
+    @model_serializer(mode="wrap")
+    def serialize(self, handler):
+        data = handler(self)
+        if self.ukrainian_names is None:
+            data.pop("ukrainian_names", None)
+        return data
 
 
 class MasterWorkTypeListEnvelope(Closed):
@@ -89,6 +99,11 @@ class MasterWorkTypeSettingsWriteEnvelope(Closed):
 class MasterWorkTypeVersionData(Closed):
     version: MasterWorkTypeVersionState
     parameters: list[MasterWorkTypeParameterState]
+
+
+class MasterWorkTypeUkrainianFields(Closed):
+    name: StrictStr
+    parameters: dict[str, StrictStr]
 
 
 class MasterWorkTypeVersionEnvelope(Closed):
@@ -180,10 +195,11 @@ async def list_master_work_types(
     request: Request, response: Response,
     limit: int = Query(default=20, ge=1, le=100),
     cursor: str | None = Query(default=None, max_length=CURSOR_LENGTH),
+    include_translations: Literal["true", "false"] = Query(default="false"),
     actor=Depends(get_current_actor), service=Depends(get_master_work_type_service),
 ):
     try:
-        if set(request.query_params) - {"limit", "cursor"} or any(
+        if set(request.query_params) - {"limit", "cursor", "include_translations"} or any(
             len(request.query_params.getlist(name)) != 1 for name in request.query_params
         ):
             raise ConstructionMasterWorkTypeValidationError("Invalid master catalog query.")
@@ -207,11 +223,19 @@ async def list_master_work_types(
             len(data) != limit or result.next_cursor.after_work_type_id != data[-1].work_type_id
         ):
             raise ValueError("Invalid master catalog continuation.")
+        meta = {"pagination": {"next_cursor": continuation}}
+        if include_translations == "true" and actor.language_code == "uk":
+            names = {}
+            for item in data:
+                labels = ukrainian_master_work_type_labels(item)
+                if labels is not None:
+                    names[str(item.version_id)] = labels["name"]
+            meta["ukrainian_names"] = names
     except Exception as error:
         raise operation_error(error) from None
     no_store(response)
     return success_envelope(
-        data=data, meta={"pagination": {"next_cursor": continuation}},
+        data=data, meta=meta,
         request_id=request.state.request_id,
     )
 
@@ -223,11 +247,14 @@ async def list_master_work_types(
 )
 async def read_master_work_type_version(
     work_type_id: UUID, version_id: UUID, request: Request, response: Response,
+    include_translations: Literal["true", "false"] = Query(default="false"),
     actor=Depends(get_current_actor), service=Depends(get_master_work_type_service),
 ):
     try:
-        if request.query_params:
-            raise ConstructionMasterWorkTypeValidationError("Version reads accept no query selectors.")
+        if set(request.query_params) - {"include_translations"} or len(
+            request.query_params.getlist("include_translations")
+        ) > 1:
+            raise ConstructionMasterWorkTypeValidationError("Version translation selector is invalid.")
         result = await service.get_version(actor=actor, work_type_id=work_type_id, version_id=version_id)
         if (
             not isinstance(result, MasterWorkTypeContract)
@@ -235,10 +262,15 @@ async def read_master_work_type_version(
         ):
             raise ValueError("Requested master work-type version differs.")
         data = MasterWorkTypeVersionData(version=result.version, parameters=list(result.parameters))
+        meta = {}
+        if include_translations == "true" and actor.language_code == "uk":
+            labels = ukrainian_master_work_type_labels(data.version, data.parameters)
+            if labels is not None:
+                meta["ukrainian"] = MasterWorkTypeUkrainianFields(**labels).model_dump()
     except Exception as error:
         raise operation_error(error) from None
     no_store(response)
-    return success_envelope(data=data, request_id=request.state.request_id)
+    return success_envelope(data=data, meta=meta, request_id=request.state.request_id)
 
 
 @router.patch(

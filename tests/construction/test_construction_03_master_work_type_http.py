@@ -1,4 +1,5 @@
 """Registered HTTP boundary for CON-021 using the local settings authorization fixture."""
+from dataclasses import replace
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -18,7 +19,7 @@ from api.routes.construction import get_construction_access_context, get_constru
 from services.api_rate_limits import ApiRequestRateLimitExceededError
 from services.construction.construction_master_work_types import MasterWorkTypeCursor
 from services.module_access import ModuleDisabledError, SuiteDisabledError
-from test_construction_03_master_work_type_service import WORK, VERSION, case, catalog, onboarding, row
+from test_construction_03_master_work_type_service import WORK, VERSION, case, catalog, onboarding, parameter, row
 
 from test_construction_03_work_type_settings_write import records, settings
 
@@ -77,6 +78,7 @@ async def test_registered_routes_read_source_names_and_the_exact_historical_cont
     assert body["request_id"] == "master-work-types-http"
     assert body["data"][0]["work_type_id"] == str(WORK)
     assert body["data"][0]["source_language"] == "en"
+    assert "ukrainian_names" not in body["meta"]
     assert "appearance_rule" not in body["data"][0]
     assert first.headers["cache-control"] == "private, no-store"
     cursor = body["meta"]["pagination"]["next_cursor"]
@@ -127,6 +129,33 @@ async def test_catalog_uses_current_platform_and_construction_gates(master_http,
     assert response.status_code == expected, response.text
     c.master_repository.get_version.assert_not_awaited()
     c.master_repository.get_latest_version.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version, expected", [(1, True), (2, False)])
+async def test_ukrainian_projection_preserves_canonical_version(master_http, version, expected):
+    c = master_http
+    c.actor.language_code = "uk"
+    source = row(c, code="WALL_PRIMING", name="Грунтование стен", source_language="ru", version=version)
+    c.master_repository.list_latest.return_value = [source]
+    c.master_repository.get_version.return_value = source
+    args = {"include_translations": "true"}
+    listing = await call(c, params=args)
+    assert listing.status_code == 200, listing.text
+    body = listing.json()
+    assert body["data"][0]["name"] == "Грунтование стен"
+    assert body["meta"]["ukrainian_names"] == ({str(VERSION): "Ґрунтування стін"} if expected else {})
+    c.master_repository.list_parameters.return_value = [
+        dict(parameter(100, 11, "AREA", 1), label="Площадь грунтования"),
+    ]
+    detail = await call(c, path=DETAIL, params=args)
+    assert detail.status_code == 200, detail.text
+    assert detail.json()["data"]["parameters"][0]["label"] == "Площадь грунтования"
+    labels = {"name": "Ґрунтування стін", "parameters": {"AREA": "Площа ґрунтування"}}
+    assert detail.json()["meta"] == ({"ukrainian": labels} if expected else {})
+    original = await call(c, path=DETAIL)
+    assert original.status_code == 200 and original.json()["meta"] == {}
+    assert c.session.commits == 0
 
 
 @pytest.mark.asyncio

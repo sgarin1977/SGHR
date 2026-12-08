@@ -22,6 +22,7 @@ from ui.construction_calculation_settings import tr as calculation_tr
 from ui.construction_region_settings import tr as region_tr
 from ui.construction_onboarding import tr as onboarding_tr
 from ui.construction_organization_templates import tr as org_templates_tr
+from ui.construction_work_catalog import tr as work_catalog_tr
 from ui.texts import t
 from utils.telegram_cleanup import edit_or_replace_menu_message
 
@@ -187,6 +188,8 @@ async def menu(callback, state, saved, view, result):
         [button(region_tr("title", language), cb(view, "region"))],
         [button(unit_catalog_tr("title", language), cb(view, "units"))],
         [button(tax_profiles_tr("title", language), cb(view, "tax"))],
+        [button(work_catalog_tr("title", language), cb(view, "workcatalog"))],
+        [button(work_catalog_tr("types_home", language), cb(view, "worktypes"))],
         [button(pricing_profiles_tr("title", language), cb(view, "pricing"))],
         [button(org_templates_tr("title", language), cb(view, "orgtemplates"))],
         [button(calculation_tr("title", language), cb(view, "calc"))],
@@ -396,7 +399,7 @@ async def settings_callback(callback, state, bot=None, event_update=None):
                     argument = int(parts[3])
                 elif len(parts) != 3 or action not in (
                     "refresh", "languages", "currency", "save", "units", "tax", "pricing", "calc", "region",
-                    "search", "all", "onboarding", "orgtemplates",
+                    "search", "all", "onboarding", "orgtemplates", "workcatalog", "worktypes",
                 ):
                     raise ValueError("Unsupported settings action.")
             saved = snapshot(await state.get_data())
@@ -425,6 +428,14 @@ async def settings_callback(callback, state, bot=None, event_update=None):
                 if action == "orgtemplates":
                     from handlers.construction.construction_organization_templates import open_templates
                     await open_templates(callback, state, saved, view, service)
+                    return
+                if action == "worktypes":
+                    from handlers.construction.construction_work_catalog import open_work_types
+                    await open_work_types(callback, state, saved, view)
+                    return
+                if action == "workcatalog":
+                    from handlers.construction.construction_work_catalog import open_catalog
+                    await open_catalog(callback, state, saved, view, service)
                     return
                 if action == "pricing":
                     from handlers.construction.construction_pricing_profiles import open_profiles

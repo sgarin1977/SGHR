@@ -13,7 +13,7 @@ from api.errors import ApiHttpError
 from api.routes.construction import (
     ConstructionAPIRouter, get_construction_scoped_session, require_construction_permission,
 )
-from api.routes.construction_calculation_settings import DecimalText
+from api.routes.construction_calculation_settings import CurrencyText, DecimalText
 from api.routes.construction_price_books import (
     PriceBookPageMeta, WRITE_ERRORS, check_query, require_price_book_key, respond, route_error,
 )
@@ -21,7 +21,8 @@ from api.settings import ApiConfigurationError, ApiIdempotencySettings
 from services.construction.construction_price_books import EDIT, READ, PriceBookValidationError
 from services.construction.construction_work_price_workflow import build_construction_work_price_workflow
 from services.construction.construction_work_prices import (
-    WorkPriceAlreadyExistsError, WorkPriceChange, WorkPriceCostState, WorkPricePage, WorkPriceState,
+    WorkPriceAlreadyExistsError, WorkPriceChange, WorkPriceCostState, WorkPriceCurrencyChangedError,
+    WorkPricePage, WorkPriceState,
     build_construction_work_price_service,
 )
 
@@ -33,6 +34,7 @@ class WorkPriceCreateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     organization_work_item_id: UUID
     base_sell_price: DecimalText
+    expected_currency: CurrencyText | None = None
 
 
 class WorkCostPlusCreateRequest(BaseModel):
@@ -41,12 +43,14 @@ class WorkCostPlusCreateRequest(BaseModel):
     pricing_model: Literal["COST_PLUS"]
     internal_cost_unit: DecimalText
     markup_percent: DecimalText
+    expected_currency: CurrencyText | None = None
 
 
 class WorkPriceUpdateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     expected_row_version: SettingsVersion
     base_sell_price: DecimalText
+    expected_currency: CurrencyText | None = None
 
 
 class WorkFixedPriceUpdateRequest(WorkPriceUpdateRequest):
@@ -57,6 +61,7 @@ class WorkCostUpdateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     expected_row_version: SettingsVersion
     internal_cost_unit: DecimalText | None
+    expected_currency: CurrencyText | None = None
 
 
 class WorkCostPlusUpdateRequest(BaseModel):
@@ -65,6 +70,7 @@ class WorkCostPlusUpdateRequest(BaseModel):
     pricing_model: Literal["COST_PLUS"]
     internal_cost_unit: DecimalText
     markup_percent: DecimalText
+    expected_currency: CurrencyText | None = None
 
 
 class WorkPriceData(BaseModel):
@@ -132,6 +138,10 @@ def public_write(result, actor, book_id, price_id=None):
 
 
 def work_price_error(error):
+    if isinstance(error, WorkPriceCurrencyChangedError):
+        return ApiHttpError(
+            status_code=409, code="PRICE_BOOK_CURRENCY_CHANGED", message="Price book currency changed.",
+        )
     if isinstance(error, WorkPriceAlreadyExistsError):
         return ApiHttpError(
             status_code=409, code="WORK_PRICE_ALREADY_EXISTS", message="This work already has a price in the price book.",
@@ -174,7 +184,10 @@ router = ConstructionAPIRouter(prefix="/construction/settings/price-books/{book_
 read_permission = require_construction_permission(READ)
 edit_permission = require_construction_permission(EDIT)
 WORK_PRICE_WRITE_ERRORS = WRITE_ERRORS | {
-    409: {"description": WRITE_ERRORS[409]["description"] + " or WORK_PRICE_ALREADY_EXISTS"},
+    409: {"description": WRITE_ERRORS[409]["description"] + " or WORK_PRICE_ALREADY_EXISTS or PRICE_BOOK_CURRENCY_CHANGED"},
+}
+WORK_PRICE_UPDATE_ERRORS = WRITE_ERRORS | {
+    409: {"description": WRITE_ERRORS[409]["description"] + " or PRICE_BOOK_CURRENCY_CHANGED"},
 }
 
 
@@ -244,6 +257,8 @@ async def create_work_price(
             actor=actor, book_id=book_id, work_item_id=body.organization_work_item_id,
             idempotency_key=key, trace_id=request.state.request_id,
         )
+        if body.expected_currency is not None:
+            options["expected_currency"] = body.expected_currency
         if isinstance(body, WorkCostPlusCreateRequest):
             result = await workflow.create_cost_plus(
                 internal_cost_unit=Decimal(body.internal_cost_unit), markup_percent=Decimal(body.markup_percent),
@@ -258,7 +273,7 @@ async def create_work_price(
 
 
 @router.patch("/{price_id}", response_model=WorkPriceWriteEnvelope,
-              dependencies=[Depends(edit_permission)], responses=WRITE_ERRORS)
+              dependencies=[Depends(edit_permission)], responses=WORK_PRICE_UPDATE_ERRORS)
 async def update_work_price(
     book_id: UUID, price_id: UUID,
     body: WorkPriceUpdateRequest | WorkFixedPriceUpdateRequest | WorkCostUpdateRequest | WorkCostPlusUpdateRequest,
@@ -271,6 +286,8 @@ async def update_work_price(
             actor=actor, book_id=book_id, price_id=price_id, expected_row_version=body.expected_row_version,
             idempotency_key=key, trace_id=request.state.request_id,
         )
+        if body.expected_currency is not None:
+            options["expected_currency"] = body.expected_currency
         if isinstance(body, WorkPriceUpdateRequest):
             model = body.pricing_model if isinstance(body, WorkFixedPriceUpdateRequest) else None
             result = await workflow.update_price(

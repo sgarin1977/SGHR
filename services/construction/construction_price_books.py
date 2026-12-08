@@ -65,6 +65,41 @@ class PriceBookDefinition(BaseModel):
         return self
 
 
+class PriceBookGeography(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    country_id: UUID
+    country_name: str = Field(min_length=1)
+    city_id: UUID | None = None
+    city_name: str | None = Field(default=None, min_length=1)
+
+    @model_validator(mode="after")
+    def coherent(self):
+        if (self.city_id is None) != (self.city_name is None):
+            raise ValueError("City identity and name must be paired.")
+        if not self.country_name.strip() or self.city_name is not None and not self.city_name.strip():
+            raise ValueError("Place names must be nonempty.")
+        return self
+
+    def matches(self, book):
+        if book.city_id is not None:
+            return self.city_id == book.city_id
+        return self.city_id is None and self.country_id == book.country_id
+
+
+class PriceBookPlaceOption(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    id: UUID
+    name: str = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def coherent(self):
+        if not self.id.int or not self.name.strip():
+            raise ValueError("Invalid price book place option.")
+        return self
+
+
 class PriceBookState(PriceBookDefinition):
     id: UUID
     tenant_id: UUID
@@ -192,12 +227,31 @@ class ConstructionPriceBookService(ConstructionPriceBookAccess):
         self.references = references
 
     async def get_book(self, *, actor, book_id):
+        book, _ = await self._get_book(actor=actor, book_id=book_id, include_geography=False)
+        return book
+
+    async def get_book_with_geography(self, *, actor, book_id):
+        return await self._get_book(actor=actor, book_id=book_id, include_geography=True)
+
+    async def _get_book(self, *, actor, book_id, include_geography):
         if not isinstance(book_id, UUID):
             raise PriceBookValidationError("A price book UUID is required.")
         async with self._operation(actor, READ) as transaction:
             row = await self.repository.get_item(tenant_id=actor.tenant_id, item_id=book_id)
             await self._authorize(actor, READ, transaction)
-            return _state(row, actor.tenant_id, book_id)
+            book = _state(row, actor.tenant_id, book_id)
+            geography = None
+            if include_geography:
+                reference = await self.references.read_geography(
+                    country_id=book.country_id, city_id=book.city_id,
+                    language=getattr(actor, "language_code", None),
+                )
+                await self._authorize(actor, READ, transaction)
+                if reference is not None:
+                    geography = PriceBookGeography.model_validate(reference)
+                    if not geography.matches(book):
+                        raise PriceBookOperationError("Stored price book geography differs.")
+            return book, geography
 
     async def list_books(self, *, actor, limit=50, after_id=None):
         if (type(limit) is not int or not 1 <= limit <= 100
@@ -211,6 +265,30 @@ class ConstructionPriceBookService(ConstructionPriceBookAccess):
             if len(ids) > limit + 1 or ids != tuple(sorted(set(ids))) or (after_id and ids and ids[0] <= after_id):
                 raise PriceBookOperationError("Stored price book page is invalid.")
             return PriceBookPage(items[:limit], ids[limit - 1] if len(ids) > limit else None)
+
+    async def list_book_places(self, *, actor, country_id, query, page, limit):
+        if (
+            country_id is not None and (not isinstance(country_id, UUID) or not country_id.int)
+            or type(limit) is not int or not 1 <= limit <= 100
+            or type(page) is not int or not 0 <= page < MAX_VERSION // limit
+            or query is not None and (
+                not isinstance(query, str) or not 1 <= len(query.strip()) <= 80
+                or any(ord(char) < 32 or ord(char) == 127 for char in query)
+            )
+        ):
+            raise PriceBookValidationError("Price book place options are invalid.")
+        async with self._operation(actor, READ) as transaction:
+            rows = await self.references.list_places(
+                country_id=country_id, query=query.strip() if query else None,
+                offset=page * limit, limit=limit + 1, language=getattr(actor, "language_code", None),
+            )
+            await self._authorize(actor, READ, transaction)
+            if len(rows) > limit + 1:
+                raise PriceBookOperationError("Price book place page differs.")
+            options = tuple(PriceBookPlaceOption.model_validate(row) for row in rows)
+            if len({item.id for item in options}) != len(options):
+                raise PriceBookOperationError("Duplicate price book places.")
+            return options[:limit], page + 1 if len(options) > limit else None
 
     async def _verify_references(self, actor, definition, transaction):
         if await self.references.are_active(

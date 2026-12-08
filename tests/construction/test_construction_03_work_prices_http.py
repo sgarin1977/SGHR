@@ -177,7 +177,10 @@ async def test_cost_and_cost_plus_patch_share_the_existing_idempotency_scope(pri
     assert created.status_code == 201, created.text
     price_id = created.json()["data"]["id"]
 
-    cost_patch = {"expected_row_version": 1, "internal_cost_unit": "8.125"}
+    cost_patch = {"expected_row_version": 1, "internal_cost_unit": "8.125", "expected_currency": "EUR"}
+    wrong = await call(c, "PATCH", book, price_id=price_id, body=cost_patch | {"expected_currency": "USD"}, key="wrong-cost")
+    assert wrong.status_code == 409, wrong.text
+    assert wrong.json()["error"]["code"] == "PRICE_BOOK_CURRENCY_CHANGED"
     fixed = await call(c, "PATCH", book, price_id=price_id, body=cost_patch, key="cost")
     assert fixed.status_code == 200, fixed.text
     assert fixed.json()["data"]["base_sell_price"] == "14"
@@ -290,3 +293,47 @@ async def test_switch_back_to_fixed_is_explicit_even_when_sale_amount_is_unchang
     assert updated.status_code == 200, updated.text
     assert updated.json()["data"]["base_sell_price"] == "18"
     assert updated.json()["data"]["row_version"] == 3
+
+
+@pytest.mark.asyncio
+async def test_fixed_price_write_checks_reviewed_currency_and_preserves_replay(prices_http):
+    c = prices_http
+    book = await create_book(c)
+    fixed = body(c, "45.00")
+    mismatched = await call(c, "POST", book, body=fixed | {"expected_currency": "USD"}, key="wrong-currency")
+    assert mismatched.status_code == 409, mismatched.text
+    assert mismatched.json()["error"]["code"] == "PRICE_BOOK_CURRENCY_CHANGED"
+    assert c.sync.execute(select(c.prices)).all() == audits(c) == []
+    assert c.sync.execute(select(c.receipts)).all() == []
+
+    confirmed = fixed | {"expected_currency": "EUR"}
+    created = await call(c, "POST", book, body=confirmed, key="confirmed-currency")
+    assert created.status_code == 201, created.text
+    price_id = created.json()["data"]["id"]
+    c.sync.execute(c.books.update().where(c.books.c.id == book.id).values(currency="USD"))
+    c.sync.commit()
+
+    replay = await call(c, "POST", book, body=confirmed, key="confirmed-currency")
+    assert replay.status_code == 201, replay.text
+    assert replay.json()["data"] == created.json()["data"]
+    different = await call(c, "POST", book, body=confirmed | {"expected_currency": "USD"}, key="confirmed-currency")
+    assert different.status_code == 409, different.text
+    assert different.json()["error"]["code"] == "IDEMPOTENCY_KEY_REUSED"
+
+    stale = await call(c, "PATCH", book, price_id=price_id, key="stale-currency", body={
+        "expected_row_version": 1, "base_sell_price": "50.00", "expected_currency": "EUR",
+    })
+    assert stale.status_code == 409, stale.text
+    assert stale.json()["error"]["code"] == "PRICE_BOOK_CURRENCY_CHANGED"
+    unchanged = await call(c, "GET", book, price_id=price_id)
+    assert unchanged.json()["data"]["base_sell_price"] == "45.00"
+    assert unchanged.json()["data"]["row_version"] == 1
+    assert len(audits(c)) == len(c.sync.execute(select(c.receipts)).all()) == 1
+
+    updated = await call(c, "PATCH", book, price_id=price_id, key="reviewed-again", body={
+        "expected_row_version": 1, "base_sell_price": "50.00", "expected_currency": "USD",
+    })
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["data"]["currency"] == "USD"
+    assert updated.json()["data"]["base_sell_price"] == "50.00"
+    assert updated.json()["data"]["row_version"] == 2

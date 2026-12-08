@@ -3,7 +3,7 @@ from datetime import date
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import Boolean, Column, DefaultClause, String, Table, Uuid, insert, select, text
+from sqlalchemy import JSON, Boolean, Column, DefaultClause, String, Table, Uuid, insert, select, text
 
 from database.models import ConstructionPriceBook
 from database.repositories.construction.construction_price_books import (
@@ -22,9 +22,12 @@ def books(case):
     c = case
     c.sync.rollback()
     metadata = c.table.metadata
-    countries = Table("countries", metadata, Column("id", Uuid, primary_key=True), Column("is_active", Boolean))
+    countries = Table("countries", metadata, Column("id", Uuid, primary_key=True),
+                      Column("is_active", Boolean), Column("code", String(2)),
+                      Column("name", String), Column("name_uk", String))
     cities = Table("cities", metadata, Column("id", Uuid, primary_key=True),
-                   Column("country_id", Uuid), Column("is_active", Boolean))
+                   Column("country_id", Uuid), Column("is_active", Boolean),
+                   Column("name", String), Column("name_uk", String), Column("metadata", JSON))
     currencies = Table("currencies", metadata, Column("code", String(3), primary_key=True),
                        Column("is_active", Boolean))
     table = ConstructionPriceBook.__table__.to_metadata(metadata)
@@ -40,9 +43,13 @@ def books(case):
     metadata.create_all(c.sync.get_bind(), tables=[countries, cities, currencies, table])
     c.country, c.city, c.inactive_country = uuid4(), uuid4(), uuid4()
     c.sync.execute(insert(countries), [
-        {"id": c.country, "is_active": True}, {"id": c.inactive_country, "is_active": False},
+        {"id": c.country, "is_active": True, "name": "Portugal", "name_uk": "Португалія"},
+        {"id": c.inactive_country, "is_active": False, "name": "Inactive", "name_uk": None},
     ])
-    c.sync.execute(insert(cities), {"id": c.city, "country_id": c.country, "is_active": True})
+    c.sync.execute(insert(cities), {
+        "id": c.city, "country_id": c.country, "is_active": True,
+        "name": "Lisboa", "name_uk": None, "metadata": {"localized_names": {"uk": "Лісабон"}},
+    })
     c.sync.execute(insert(currencies), [
         {"code": "EUR", "is_active": True}, {"code": "USD", "is_active": False},
     ])

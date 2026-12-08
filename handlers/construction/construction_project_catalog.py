@@ -7,6 +7,7 @@ from aiogram import F, Router
 from aiogram.types import InlineKeyboardMarkup
 
 from handlers.construction.construction_lead_create import lock_for, private
+from handlers.construction.construction_project_menu_recovery import answer_expired_project_menu
 from handlers.construction.construction_project_areas import button, back_rows
 from services.construction.construction_bot_api_entry import construction_bot_api_entry
 from ui.construction_project_catalog import tr, project_label
@@ -69,7 +70,7 @@ async def catalog_navigation_middleware(handler, event, data):
     state = data.get("state")
     if (
         state is not None and private(event)
-        and not (event.data or "").startswith(("PJA:", "AT:", "PAV:", "PDE:", "PL:", "PA:", "AC:", "AE:", "PT:", "PG:", "PX:", "TP:", "AP:project:"))
+        and not (event.data or "").startswith(("PPB:", "PJA:", "AT:", "PAV:", "PDE:", "PL:", "PA:", "AC:", "AE:", "PT:", "PG:", "PX:", "TP:", "AP:project:"))
     ):
         saved = (await state.get_data()).get(LIST)
         if isinstance(saved, dict) and saved.get("telegram_user_id") == event.from_user.id:
@@ -242,6 +243,8 @@ async def catalog_callback(callback, state, bot=None, event_update=None):
                     )])
                 from ui.construction_project_adjustments import tr as adjustment_tr
                 if result.get("can_read_pricing_adjustments") is True:
+                    from ui.construction_project_price_book import tr as price_book_tr
+                    rows.append([button(price_book_tr("title", language), "PPB:open:" + card["nonce"])])
                     rows.append([button(adjustment_tr("title", language),
                                         "PJA:open:" + card["nonce"])])
                 from ui.construction_project_areas import tr as area_tr
@@ -272,7 +275,7 @@ async def catalog_callback(callback, state, bot=None, event_update=None):
                     [[button(tr("refresh_list", language), "PL:open")], *back_rows(language)],
                 )
             else:
-                await callback.message.answer(t("construction_lead_form_stale", language))
+                await answer_expired_project_menu(callback)
 
 # project_activity_terminal_v1
 

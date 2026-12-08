@@ -1,7 +1,7 @@
 """Manage price books for the current Construction organization."""
 import base64
 from datetime import date
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import Depends, Header, Query, Request, Response
@@ -23,7 +23,7 @@ from services.construction.construction_price_book_workflow import (
 )
 from services.construction.construction_price_books import (
     EDIT, READ, PriceBookChange, PriceBookDefinition, PriceBookNotFoundError, PriceBookPage,
-    PriceBookState, PriceBookValidationError, build_construction_price_book_service,
+    PriceBookPlaceOption, PriceBookState, PriceBookValidationError, build_construction_price_book_service,
 )
 
 CURSOR_PREFIX = b"PB\x01"
@@ -92,12 +92,25 @@ class PriceBookPagination(BaseModel):
 
 
 class PriceBookPageMeta(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     pagination: PriceBookPagination
+
+
+class PriceBookPlaceOptions(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    kind: Literal["countries", "cities"]
+    country_id: UUID | None
+    items: list[PriceBookPlaceOption]
+    next_page: Annotated[int, Field(strict=True, ge=1)] | None
+
+
+class PriceBookPlacePageMeta(PriceBookPageMeta):
+    place_options: PriceBookPlaceOptions
 
 
 class PriceBookListEnvelope(BaseModel):
     data: list[PriceBookData]
-    meta: PriceBookPageMeta
+    meta: PriceBookPlacePageMeta | PriceBookPageMeta
     request_id: str
 
 
@@ -209,36 +222,60 @@ async def list_price_books(
     request: Request, response: Response,
     limit: int = Query(default=20, ge=1, le=100),
     cursor: str | None = Query(default=None, min_length=CURSOR_LENGTH, max_length=CURSOR_LENGTH),
+    place_catalog: Literal["countries", "cities"] | None = Query(default=None),
+    country_id: UUID | None = Query(default=None),
+    q: str | None = Query(default=None, min_length=1, max_length=80),
+    page: int = Query(default=0, ge=0),
     actor=Depends(get_current_actor), service=Depends(get_price_book_service),
 ):
     try:
-        check_query(request, ("limit", "cursor"))
-        page = await service.list_books(actor=actor, limit=limit, after_id=cursor_position(actor, cursor))
-        if not isinstance(page, PriceBookPage) or len(page.items) > limit:
+        fields = ("limit", "cursor")
+        if place_catalog is not None:
+            fields += ("place_catalog", "country_id", "q", "page")
+        check_query(request, fields)
+        if place_catalog is not None and (place_catalog == "cities") != (country_id is not None):
+            raise PriceBookValidationError("Place catalog country is required for cities only.")
+        book_page = await service.list_books(actor=actor, limit=limit, after_id=cursor_position(actor, cursor))
+        if not isinstance(book_page, PriceBookPage) or len(book_page.items) > limit:
             raise ValueError("Invalid price book page.")
-        data = [public_book(book, actor) for book in page.items]
+        data = [public_book(book, actor) for book in book_page.items]
         continuation = None
-        if page.next_after_id is not None:
-            if len(data) != limit or data[-1].id != page.next_after_id:
+        if book_page.next_after_id is not None:
+            if len(data) != limit or data[-1].id != book_page.next_after_id:
                 raise ValueError("Invalid price book continuation.")
-            continuation = cursor_for(actor, page.next_after_id)
+            continuation = cursor_for(actor, book_page.next_after_id)
+        meta = {"pagination": {"next_cursor": continuation}}
+        if place_catalog is not None:
+            places, next_page = await service.list_book_places(
+                actor=actor, country_id=country_id, query=q, page=page, limit=limit,
+            )
+            meta["place_options"] = PriceBookPlaceOptions(
+                kind=place_catalog, country_id=country_id, items=list(places), next_page=next_page,
+            ).model_dump()
     except Exception as error:
         raise route_error(error) from None
-    return respond(request, response, data, {"pagination": {"next_cursor": continuation}})
+    return respond(request, response, data, meta)
 
 
 @router.get("/{book_id}", response_model=PriceBookEnvelope,
             dependencies=[Depends(read_permission)], responses=NOT_FOUND)
 async def get_price_book(
     book_id: UUID, request: Request, response: Response,
+    include_geography: Literal["false", "true"] = Query(default="false"),
     actor=Depends(get_current_actor), service=Depends(get_price_book_service),
 ):
     try:
-        check_query(request)
-        data = public_book(await service.get_book(actor=actor, book_id=book_id), actor, book_id)
+        check_query(request, ("include_geography",))
+        meta = None
+        if include_geography == "true":
+            book, geography = await service.get_book_with_geography(actor=actor, book_id=book_id)
+            meta = {"geography": geography.model_dump(mode="json") if geography is not None else None}
+        else:
+            book = await service.get_book(actor=actor, book_id=book_id)
+        data = public_book(book, actor, book_id)
     except Exception as error:
         raise route_error(error) from None
-    return respond(request, response, data)
+    return respond(request, response, data, meta)
 
 
 def public_write(result, actor, book_id=None):

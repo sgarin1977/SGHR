@@ -111,6 +111,17 @@ async def read_construction_navigation(*, actor, context, access, organizations)
     except (ConstructionPermissionDeniedError, ConstructionScopeDeniedError):
         can_edit_pricing_profiles = False
 
+    can_edit_work_costs = False
+    if can_edit_pricing_profiles:
+        try:
+            require_construction_access(
+                actor=actor, access_context=context,
+                permission_code="construction.costs.edit",
+            )
+            can_edit_work_costs = True
+        except (ConstructionPermissionDeniedError, ConstructionScopeDeniedError):
+            pass
+
     return {
         "tenant_id": str(actor.tenant_id),
         "name": organization.name,
@@ -123,4 +134,5 @@ async def read_construction_navigation(*, actor, context, access, organizations)
         "can_manage_team": can_manage_team,
         "can_edit_tax_profiles": can_edit_tax_profiles,
         "can_edit_pricing_profiles": can_edit_pricing_profiles,
+        "can_edit_work_costs": can_edit_work_costs,
     }

@@ -43,7 +43,15 @@ class CurrencySaved(BaseModel):
 class ConstructionCurrencyBotApi(ConstructionLanguageBotApi):
     """Reuses session binding and the same existing settings authority."""
 
-    async def read(
+    async def read(self, **binding):
+        session, result = await self._catalog(**binding)
+        return {**result, "can_manage": await self._capabilities(session)}
+
+    async def catalog(self, **binding):
+        _, result = await self._catalog(**binding)
+        return result
+
+    async def _catalog(
         self, *, telegram_user_id, tenant_id, expected_user_id=None,
     ):
         session, home = await self._session(
@@ -68,13 +76,11 @@ class ConstructionCurrencyBotApi(ConstructionLanguageBotApi):
                 raise ValueError("Currency context differs.")
         except (ValueError, TypeError, KeyError, AttributeError):
             raise problem() from None
-        can_manage = await self._capabilities(session)
-        return {
+        return session, {
             "item": item.model_dump(mode="json"),
             "actor_user_id": str(session.user_id),
             "organization": home["name"],
             "language": language,
-            "can_manage": can_manage,
         }
 
     async def write(

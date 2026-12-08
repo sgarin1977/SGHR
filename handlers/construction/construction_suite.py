@@ -412,6 +412,13 @@ construction_suite_router.callback_query.outer_middleware(
 )
 construction_suite_router.include_router(construction_stage2_settings_router)
 
+from handlers.construction.construction_work_catalog import (
+    router as construction_work_catalog_router,
+    navigation_middleware as work_catalog_navigation_middleware,
+)
+construction_suite_router.callback_query.outer_middleware(work_catalog_navigation_middleware)
+construction_suite_router.include_router(construction_work_catalog_router)
+
 # CON_STAGE2_TELEGRAM_TAX_PROFILES_V1
 from handlers.construction.construction_tax_profiles import (
     router as construction_tax_profiles_bot_router,
@@ -441,6 +448,13 @@ construction_suite_router.callback_query.outer_middleware(
     project_adjustments_navigation_middleware,
 )
 construction_suite_router.include_router(construction_project_adjustments_router)
+
+from handlers.construction.construction_project_price_book import (
+    router as construction_project_price_book_router,
+    navigation_middleware as project_price_book_navigation_middleware,
+)
+construction_suite_router.callback_query.outer_middleware(project_price_book_navigation_middleware)
+construction_suite_router.include_router(construction_project_price_book_router)
 
 # CON_STAGE2_TELEGRAM_CALCULATION_SETTINGS_V1
 from handlers.construction.construction_calculation_settings import (

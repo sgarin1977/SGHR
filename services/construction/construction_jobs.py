@@ -219,6 +219,7 @@ class ConstructionBackgroundJobWorker:
         if job is None:
             return None
 
+        job_id = job.id
         raw_job_type = job.job_type
         job_type = (
             raw_job_type.value
@@ -232,13 +233,13 @@ class ConstructionBackgroundJobWorker:
             failed_at = self.clock()
 
             await self.queue.mark_failed(
-                job_id=job.id,
+                job_id=job_id,
                 lease_owner=self.lease_owner,
                 error_code="HANDLER_NOT_CONFIGURED",
                 now=failed_at,
             )
 
-            return job.id
+            return job_id
 
         try:
             result_reference = await handler(job)
@@ -246,46 +247,46 @@ class ConstructionBackgroundJobWorker:
             retry_requested_at = self.clock()
 
             await self.queue.schedule_retry(
-                job_id=job.id,
+                job_id=job_id,
                 lease_owner=self.lease_owner,
                 error_code=exc.error_code,
                 available_at=exc.available_at,
                 now=retry_requested_at,
             )
 
-            return job.id
+            return job_id
         except ConstructionJobPermanentError as exc:
             failed_at = self.clock()
 
             await self.queue.mark_failed(
-                job_id=job.id,
+                job_id=job_id,
                 lease_owner=self.lease_owner,
                 error_code=exc.error_code,
                 now=failed_at,
             )
 
-            return job.id
+            return job_id
         except JobLeaseLostError:
             raise
         except Exception:
             failed_at = self.clock()
 
             await self.queue.mark_failed(
-                job_id=job.id,
+                job_id=job_id,
                 lease_owner=self.lease_owner,
                 error_code="UNEXPECTED_JOB_ERROR",
                 now=failed_at,
             )
 
-            return job.id
+            return job_id
 
         completed_at = self.clock()
 
         await self.queue.mark_ready(
-            job_id=job.id,
+            job_id=job_id,
             lease_owner=self.lease_owner,
             result_reference=result_reference,
             now=completed_at,
         )
 
-        return job.id
+        return job_id

@@ -7,6 +7,7 @@ import pytest
 from sqlalchemy import select
 
 from api import construction_project_price_book_recommendations as wire
+from api.routes import construction_project_read as read_routes
 from test_construction_02_tax_profiles import case
 from test_construction_03_price_books import books, create as create_book
 from test_construction_03_project_price_book import selection_case, selection_events
@@ -64,6 +65,37 @@ async def test_recommendations_are_opt_in_and_preserve_explicit_selection(recomm
     }]
     assert c.platform_opens == 1 and c.session.commits == commits
     assert c.sync.execute(select(c.projects.c.price_book_id)).scalar_one() is None and selection_events(c) == []
+
+
+@pytest.mark.asyncio
+async def test_recommendations_keep_selection_after_project_state_expires(recommendation_http, monkeypatch):
+    c = recommendation_http
+    book = await create_book(c, valid_from=date(2000, 1, 1), valid_until=date(2100, 12, 31))
+    c.sync.execute(
+        c.projects.update().where(c.projects.c.id == c.project_id).values(price_book_id=book.id)
+    )
+    c.sync.commit()
+
+    reader = c.app.dependency_overrides[read_routes.get_project_read_service]()
+    read_project, recommend = reader.get_project, c.selection.recommend
+    project = None
+
+    async def capture_project(**kwargs):
+        nonlocal project
+        project = await read_project(**kwargs)
+        return project
+
+    async def expire_project(**kwargs):
+        result = await recommend(**kwargs)
+        # The ORM field is unavailable after the recommendation authorization refresh.
+        del project.price_book_id
+        return result
+
+    monkeypatch.setattr(reader, "get_project", capture_project)
+    monkeypatch.setattr(c.selection, "recommend", expire_project)
+    response = await get(c, {wire.RECOMMENDATIONS_SELECTOR: "true"})
+    assert response.status_code == 200, response.text
+    assert response.json()["data"]["price_book_id"] == str(book.id)
 
 
 @pytest.mark.asyncio

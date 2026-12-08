@@ -299,6 +299,8 @@ async def project_create_callback(callback, state, bot=None, event_update=None):
                         rows.append([button(edit_tr("edit", language), "PDE:open:" + form["id"])])
                     from ui.construction_project_adjustments import tr as adjustment_tr
                     if result.get("can_read_pricing_adjustments") is True:
+                        from ui.construction_project_price_book import tr as price_book_tr
+                        rows.append([button(price_book_tr("title", language), "PPB:open:" + form["id"])])
                         rows.append([button(adjustment_tr("title", language),
                                             "PJA:open:" + form["id"])])
                     from ui.construction_project_team import tr as project_team_tr

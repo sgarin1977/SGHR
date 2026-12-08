@@ -172,3 +172,76 @@ async def test_required_key_strict_dates_and_rollback_after_receipt_flush(books_
     c.fail_complete = None
     retried = await call(c, "POST", body=c.body, key="retry")
     assert retried.status_code == 201, retried.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["country", "region", "city"])
+async def test_explicit_price_book_geography_uses_shared_names(books_http, scope):
+    c = books_http
+    c.actor.language_code = "uk"
+    fields = {}
+    if scope == "region":
+        fields = {"region_name": "Лісабонський регіон"}
+    elif scope == "city":
+        fields = {"country_id": None, "city_id": str(c.city)}
+    created = await call(c, "POST", body=c.body | fields, key="geography")
+    assert created.status_code == 201, created.text
+    path = "/" + created.json()["data"]["id"]
+
+    original = await call(c, "GET", path)
+    enriched = await call(c, "GET", path, params={"include_geography": "true"})
+    assert enriched.status_code == 200, enriched.text
+    assert original.json()["meta"] == {}
+    assert enriched.json()["data"] == original.json()["data"]
+    assert enriched.json()["meta"] == {"geography": {
+        "country_id": str(c.country), "country_name": "Португалія",
+        "city_id": str(c.city) if scope == "city" else None,
+        "city_name": "Лісабон" if scope == "city" else None,
+    }}
+    c.sync.execute(c.books.update().values(tenant_id=c.foreign))
+    c.sync.commit()
+    hidden = await call(c, "GET", path, params={"include_geography": "true"})
+    assert hidden.status_code == 404 and "data" not in hidden.json()
+
+
+@pytest.mark.asyncio
+async def test_price_book_place_options_read_active_shared_geography(books_http):
+    c = books_http
+    c.actor.language_code = "uk"
+    country, city = (c.table.metadata.tables[name] for name in ("countries", "cities"))
+    another_country = uuid4()
+    c.sync.execute(country.insert().values(
+        id=another_country, code="ES", name="Spain", name_uk="Іспанія", is_active=True,
+    ))
+    c.sync.execute(city.insert(), [
+        {"id": uuid4(), "country_id": another_country, "name": "Lisboa", "name_uk": "Інше місто", "is_active": True},
+        {"id": uuid4(), "country_id": c.country, "name": "Lisboa old", "name_uk": "Старий запис", "is_active": False},
+        {"id": uuid4(), "country_id": c.inactive_country, "name": "Hidden", "name_uk": "Приховане", "is_active": True},
+    ])
+    c.sync.execute(country.update().where(country.c.id == c.country).values(code="PT"))
+    c.sync.commit()
+
+    plain = await call(c, "GET", params={"limit": 1})
+    countries = await call(c, "GET", params={"limit": 1, "place_catalog": "countries"})
+    assert countries.status_code == 200, countries.text
+    body = countries.json()
+    assert plain.json()["meta"] == {"pagination": {"next_cursor": None}}
+    assert body["data"] == plain.json()["data"] == []
+    assert body["meta"]["place_options"] == {
+        "kind": "countries", "country_id": None, "items": [{"id": str(another_country), "name": "Іспанія"}],
+        "next_page": 1,
+    }
+    second = await call(c, "GET", params={"limit": 1, "place_catalog": "countries", "page": 1})
+    assert second.json()["meta"]["place_options"]["items"] == [{"id": str(c.country), "name": "Португалія"}]
+    by_code = await call(c, "GET", params={"place_catalog": "countries", "q": "pt"})
+    assert by_code.json()["meta"]["place_options"]["items"] == [{"id": str(c.country), "name": "Португалія"}]
+    cities = await call(c, "GET", params={"place_catalog": "cities", "country_id": str(c.country), "q": "Lisboa"})
+    assert cities.status_code == 200, cities.text
+    assert cities.json()["meta"]["place_options"] == {
+        "kind": "cities", "country_id": str(c.country), "items": [{"id": str(c.city), "name": "Лісабон"}],
+        "next_page": None,
+    }
+    hidden = await call(c, "GET", params={"place_catalog": "cities", "country_id": str(c.inactive_country)})
+    assert hidden.json()["meta"]["place_options"]["items"] == []
+    for invalid in ({"q": "PT"}, {"place_catalog": "cities"}, {"place_catalog": "countries", "country_id": str(c.country)}):
+        assert (await call(c, "GET", params=invalid)).status_code == 422

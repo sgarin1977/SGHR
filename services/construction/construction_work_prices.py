@@ -21,6 +21,10 @@ class WorkPriceAlreadyExistsError(PriceBookOperationError):
     pass
 
 
+class WorkPriceCurrencyChangedError(PriceBookOperationError):
+    pass
+
+
 COST_READ = "construction.costs.read"
 COST_FIELDS = frozenset(("internal_cost_unit", "pricing_model", "markup_percent"))
 
@@ -121,12 +125,14 @@ def _cost_state(row, price):
 
 
 class ConstructionWorkPriceService(ConstructionPriceBookAccess):
-    async def _book_currency(self, actor, book_id, *, lock=False):
+    async def _book_currency(self, actor, book_id, *, lock=False, expected_currency=None):
         currency = await self.repository.book_currency(tenant_id=actor.tenant_id, book_id=book_id, lock=lock)
         if currency is None:
             raise PriceBookNotFoundError("Price book is unavailable.")
         if not isinstance(currency, str) or re.fullmatch(r"[A-Z]{3}", currency) is None:
             raise PriceBookOperationError("Stored price book currency is invalid.")
+        if expected_currency is not None and currency != expected_currency:
+            raise WorkPriceCurrencyChangedError("Price book currency changed.")
         return currency
 
     async def get_price(self, *, actor, book_id, price_id):
@@ -166,7 +172,7 @@ class ConstructionWorkPriceService(ConstructionPriceBookAccess):
 
     async def create_price(
         self, *, actor, book_id, work_item_id, base_sell_price=None, internal_cost_unit=None,
-        markup_percent=None, trace_id=None, manage_transaction=True,
+        markup_percent=None, trace_id=None, manage_transaction=True, expected_currency=None,
     ):
         _ids(book_id, work_item_id)
         cost_fields = {}
@@ -187,7 +193,7 @@ class ConstructionWorkPriceService(ConstructionPriceBookAccess):
         async with self._operation(actor, EDIT) as transaction:
             if cost_fields:
                 await self._authorize(actor, COST_EDIT, transaction)
-            currency = await self._book_currency(actor, book_id, lock=True)
+            currency = await self._book_currency(actor, book_id, lock=True, expected_currency=expected_currency)
             exists = await self.repository.has_work_item(tenant_id=actor.tenant_id, work_item_id=work_item_id)
             await self._authorize(actor, EDIT, transaction)
             if cost_fields:
@@ -225,7 +231,7 @@ class ConstructionWorkPriceService(ConstructionPriceBookAccess):
 
     async def update_price(
         self, *, actor, book_id, price_id, expected_row_version, base_sell_price,
-        trace_id=None, manage_transaction=True, pricing_model=None,
+        trace_id=None, manage_transaction=True, pricing_model=None, expected_currency=None,
     ):
         _ids(book_id, price_id)
         amount = _amount(base_sell_price)
@@ -236,7 +242,7 @@ class ConstructionWorkPriceService(ConstructionPriceBookAccess):
         async with self._operation(actor, EDIT) as transaction:
             if pricing_model is not None:
                 await self._authorize(actor, COST_EDIT, transaction)
-            currency = await self._book_currency(actor, book_id, lock=True)
+            currency = await self._book_currency(actor, book_id, lock=True, expected_currency=expected_currency)
             row = await self.repository.get_item(tenant_id=actor.tenant_id, item_id=price_id, for_update=True)
             await self._authorize(actor, EDIT, transaction)
             if pricing_model is not None:
@@ -292,28 +298,30 @@ class ConstructionWorkPriceService(ConstructionPriceBookAccess):
 
     async def update_fixed_cost(
         self, *, actor, book_id, price_id, expected_row_version, internal_cost_unit,
-        trace_id=None, manage_transaction=True,
+        trace_id=None, manage_transaction=True, expected_currency=None,
     ):
         cost = None if internal_cost_unit is None else _amount(internal_cost_unit)
         return await self._update_cost(
             actor=actor, book_id=book_id, price_id=price_id, expected_row_version=expected_row_version,
             cost=cost, trace_id=trace_id, manage_transaction=manage_transaction,
+            expected_currency=expected_currency,
         )
 
     async def update_cost_plus(
         self, *, actor, book_id, price_id, expected_row_version, internal_cost_unit, markup_percent,
-        trace_id=None, manage_transaction=True,
+        trace_id=None, manage_transaction=True, expected_currency=None,
     ):
         cost, markup = _amount(internal_cost_unit), _amount(markup_percent)
         sale = _cost_plus_sale(cost, markup)
         return await self._update_cost(
             actor=actor, book_id=book_id, price_id=price_id, expected_row_version=expected_row_version,
             cost=cost, markup=markup, sale=sale, trace_id=trace_id, manage_transaction=manage_transaction,
+            expected_currency=expected_currency,
         )
 
     async def _update_cost(
         self, *, actor, book_id, price_id, expected_row_version, cost, trace_id, manage_transaction,
-        markup=None, sale=None,
+        markup=None, sale=None, expected_currency=None,
     ):
         _ids(book_id, price_id)
         cost_plus = sale is not None
@@ -324,7 +332,7 @@ class ConstructionWorkPriceService(ConstructionPriceBookAccess):
         async with self._operation(actor, COST_EDIT) as transaction:
             if cost_plus:
                 await self._authorize(actor, EDIT, transaction)
-            currency = await self._book_currency(actor, book_id, lock=True)
+            currency = await self._book_currency(actor, book_id, lock=True, expected_currency=expected_currency)
             row = await self.repository.get_item(tenant_id=actor.tenant_id, item_id=price_id, for_update=True)
             await self._authorize(actor, COST_EDIT, transaction)
             if cost_plus:
