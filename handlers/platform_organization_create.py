@@ -1,13 +1,16 @@
 """Organization onboarding through the shared Platform API only."""
 import logging
 import re
+from contextlib import suppress
 from time import time
 from uuid import UUID, uuid4
 
 from aiogram import F, Router
+from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import BaseFilter
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
+from api.marketplace_chat_notifications import CHAT_NOTICE_PREFIX
 from handlers.construction.construction_lead_create import lock_for, owns, private
 from services.construction.construction_api_client import ConstructionApiClientError
 from services.construction.construction_bot_api_entry import construction_bot_api_entry
@@ -92,11 +95,21 @@ async def organization_navigation_middleware(handler, event, data):
     value = getattr(event, "data", None)
     state = data.get("state")
     sender = getattr(event, "from_user", None)
-    if (
-        state is not None and sender is not None
-        and not (isinstance(value, str) and value.startswith("OC:"))
-    ):
-        # Only this new form's state is touched; authorization is unchanged.
+    if state is None or sender is None or not isinstance(value, str) or value.startswith("OC:"):
+        return await handler(event, data)
+
+    menu_action = (
+        value in ("M_RENTAL", "M_JOBS", "M_SUITES", "M_SUITE_CONSTRUCTION")
+        or value.startswith(("CS_", "RL:")) and not value.startswith(CHAT_NOTICE_PREFIX)
+    )
+    async with lock_for(data.get("bot"), sender.id):
+        source = getattr(event, "message", None)
+        if menu_action and source is not None and private(event):
+            current = await state.get_data()
+            form = current.get(FORM)
+            if live(form, current, sender.id) and source.message_id != form["menu_id"]:
+                await event.answer(tr("stale", form["language"]), show_alert=True)
+                return
         await suspend_organization_form(state, telegram_user_id=sender.id)
     return await handler(event, data)
 
@@ -207,6 +220,11 @@ async def display(event, state, form, *, notice=None):
             FORM: {**shown, "menu_id": sent.message_id},
             "last_menu_message_id": sent.message_id,
         })
+        if sent.message_id != form["menu_id"] and getattr(event, "message", None) is None:
+            with suppress(TelegramAPIError):
+                await event.bot.edit_message_reply_markup(
+                    chat_id=event.chat.id, message_id=form["menu_id"], reply_markup=None,
+                )
 
 
 async def begin(callback, state, existing, *, bot, event_update, force_new=False):

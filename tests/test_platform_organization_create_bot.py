@@ -48,6 +48,7 @@ def wizard(monkeypatch):
     c.message = NS(
         from_user=sender, chat=NS(id=123, type="private"),
         text="", answer=answer,
+        bot=NS(edit_message_reply_markup=AsyncMock()),
     )
     c.service = NS(
         organization_form=AsyncMock(return_value={
@@ -250,6 +251,70 @@ async def test_input_and_callbacks_are_isolated_from_legacy_and_stale_menus(wiza
     assert c.data[handler.FORM]["phase"] == "language"
     c.data[handler.CONTEXT] = {"telegram_user_id": 123, "tenant_id": str(c.tenant)}
     assert not await check(c.message, c.state)
+    c.service.create_organization.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_old_organization_list_button_keeps_live_currency_step(wizard):
+    c = wizard
+    await open_form(c)
+    previous = c.data["last_menu_message_id"]
+    await text(c, "Organization")
+    c.message.bot.edit_message_reply_markup.assert_awaited_once_with(
+        chat_id=123, message_id=previous, reply_markup=None,
+    )
+    await click(c, "lang_uk")
+    c.callback.data = "CS_ORGS"
+    c.callback.message.message_id = previous
+    forward = AsyncMock()
+    await handler.organization_navigation_middleware(forward, c.callback, {"state": c.state})
+    forward.assert_not_awaited()
+    assert c.callback.answer.await_args.kwargs["show_alert"] is True
+    await text(c, "Eur")
+    assert c.data[handler.FORM]["phase"] == "review"
+    assert c.data[handler.FORM]["payload"]["currency"] == "EUR"
+    c.service.create_organization.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("old_action", ["M_RENTAL", "M_JOBS", "RL:old:job-remote", "M_SUITES", "M_SUITE_CONSTRUCTION"])
+async def test_old_cross_menu_button_keeps_live_organization_form(wizard, old_action):
+    c = wizard
+    await open_form(c)
+    previous = c.data["last_menu_message_id"]
+    await text(c, "Organization")
+    await click(c, "lang_uk")
+    saved = deepcopy(c.data)
+    c.callback.data = old_action
+    c.callback.message.message_id = previous
+    forward = AsyncMock()
+
+    await handler.organization_navigation_middleware(forward, c.callback, {"state": c.state})
+
+    forward.assert_not_awaited()
+    assert c.callback.answer.await_args.kwargs["show_alert"] is True
+    assert c.data == saved
+    await text(c, "Eur")
+    assert c.data[handler.FORM]["phase"] == "review"
+    c.service.create_organization.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("destination", ["organizations", "chat_notice"])
+async def test_current_org_list_and_chat_notice_can_leave_form(wizard, destination):
+    c = wizard
+    await open_form(c)
+    if destination == "organizations":
+        c.callback.data = "CS_ORGS"
+        c.callback.message.message_id = c.data["last_menu_message_id"]
+    else:
+        c.callback.data = handler.CHAT_NOTICE_PREFIX + "j:" + uuid4().hex
+        c.callback.message.message_id = c.data["last_menu_message_id"] + 10
+    forward = AsyncMock()
+    await handler.organization_navigation_middleware(forward, c.callback, {"state": c.state})
+
+    forward.assert_awaited_once()
+    assert c.data[handler.FORM] == {}
     c.service.create_organization.assert_not_awaited()
 
 

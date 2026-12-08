@@ -162,6 +162,18 @@ async def test_picking_city_uses_selected_country_and_rejects_old_country_button
 
 
 @pytest.mark.asyncio
+async def test_jobs_callback_after_state_loss_shows_generic_recovery(picker):
+    await tap(picker, rental.marketplace_jobs.ENTRY)
+    old = action(picker, "job-seek")
+    picker.state.data.clear()
+    outcome = await tap(picker, old, message_id=10)
+    outcome.answer.assert_awaited_once_with(
+        rental.t("marketplace_screen_expired", "uk"), show_alert=True,
+    )
+    assert rental.FORM not in picker.state.data
+
+
+@pytest.mark.asyncio
 async def test_typed_name_and_paging_stay_bound_to_current_screen(picker):
     await tap(picker, rental.OPEN)
     await tap(picker, action(picker, "find"))
@@ -190,6 +202,58 @@ async def test_other_navigation_clears_picker_and_group_cannot_open(picker):
     )
     assert picker.state.data[rental.FORM] is None
     assert not await rental.RentalPlaceInput()(message(), picker.state)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry, next_action", [(rental.OPEN, "find"), (rental.marketplace_jobs.ENTRY, "job-seek")])
+@pytest.mark.parametrize("old_action", ["M_SUITES", "M_SUITE_CONSTRUCTION", "CS_ORGS", "OC:cancel:old:1"])
+async def test_old_construction_button_preserves_current_marketplace_menu(picker, entry, next_action, old_action):
+    await tap(picker, entry)
+    current = picker.state.data.copy()
+    stale = callback(old_action)
+    stale.message = stale.message.model_copy(update={"message_id": 9})
+    forward = AsyncMock()
+
+    await rental.rental_navigation_middleware(
+        forward, stale, {"state": picker.state, "bot": picker.bot},
+    )
+
+    forward.assert_not_awaited()
+    stale.answer.assert_awaited_once_with(
+        rental.t("construction_lead_form_stale", "uk"), show_alert=True,
+    )
+    assert picker.state.data == current
+    picker.bot.delete_message.assert_not_awaited()
+    await tap(picker, action(picker, next_action))
+    assert picker.state.data[rental.FORM]["step"] != "home"
+
+
+@pytest.mark.asyncio
+async def test_old_jobs_entry_preserves_current_rental_menu(picker):
+    await tap(picker, rental.OPEN)
+    current = picker.state.data.copy()
+    stale = callback(rental.marketplace_jobs.ENTRY)
+    stale.message = stale.message.model_copy(update={"message_id": 9})
+
+    async def dispatch(event, data):
+        await rental.rental_location_callback(event, data["state"], picker.bot, object())
+
+    await rental.rental_navigation_middleware(dispatch, stale, {"state": picker.state})
+    stale.answer.assert_awaited_once_with(
+        rental.t("marketplace_screen_expired", "uk"), show_alert=True,
+    )
+    assert picker.state.data == current
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("leave", ["menu", "start"])
+async def test_current_main_menu_and_start_still_leave_marketplace(picker, leave):
+    await tap(picker, rental.OPEN)
+    event = callback("GLOBAL_MAIN_MENU") if leave == "menu" else message(content="/start")
+    forward = AsyncMock()
+    await rental.rental_navigation_middleware(forward, event, {"state": picker.state})
+    forward.assert_awaited_once()
+    assert picker.state.data[rental.FORM] is None
 
 
 @pytest.mark.asyncio

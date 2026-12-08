@@ -122,16 +122,27 @@ async def rental_navigation_middleware(handler, event, data):
         leaving = bool(command and command[0].split("@", 1)[0] == "/start")
     else:
         value = getattr(event, "data", None) or ""
-        leaving = value != OPEN and not value.startswith(PREFIX)
+        leaving = value not in (OPEN, marketplace_jobs.ENTRY) and not value.startswith(PREFIX)
     if state is not None and leaving and (await state.get_data()).get(FORM):
         async with main_menu_transition_lock(state):
-            form = (await state.get_data()).get(FORM)
+            current = await state.get_data()
+            form = current.get(FORM)
             if form:
-                previous_booking_chat = (await state.get_data()).get(FORM) or {}
+                if not isinstance(event, Message) and (
+                    value in ("M_SUITES", "M_SUITE_CONSTRUCTION") or value.startswith(("CS_", "OC:"))
+                ):
+                    source = event.message
+                    sender = event.from_user
+                    if (
+                        is_private(source, sender)
+                        and current_form(current, sender.id) is not None
+                        and source.message_id != form["menu"]
+                    ):
+                        await event.answer(t("construction_lead_form_stale", form["language"]), show_alert=True)
+                        return
                 await state.update_data(**{FORM: None})
                 await clear_booking_chat_messages(
-                    data.get("bot"), previous_booking_chat.get("sender"),
-                    previous_booking_chat.get("booking_chat_message_ids"),
+                    data.get("bot"), form["sender"], form.get("booking_chat_message_ids"),
                 )
                 await cleanup_rental_messages(
                     data.get("bot"), form["sender"], listing_card_message_ids(form),
@@ -1171,6 +1182,7 @@ async def rental_location_callback(callback: CallbackQuery, state, bot, event_up
     if not is_private(callback.message, callback.from_user):
         await callback.answer(t(reopen, language), show_alert=True)
         return
+    reopen = "marketplace_screen_expired"
     async with main_menu_transition_lock(state):
         data = await state.get_data()
         menu = callback.message.message_id
@@ -1193,8 +1205,6 @@ async def rental_location_callback(callback: CallbackQuery, state, bot, event_up
                     }
             else:
                 existing = current_form(data, callback.from_user.id)
-                if existing and marketplace_jobs.has_jobs(existing):
-                    reopen = "jobs_reopen"
                 parts = callback.data.split(":")
                 if (
                     existing and len(parts) == 3 and parts[1] == existing["token"]

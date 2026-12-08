@@ -1,4 +1,5 @@
 """Vacancy screens using the shared Telegram marketplace place selector."""
+import logging
 from uuid import UUID
 
 from api.platform_bot_context import make_platform_bot_api_context
@@ -8,6 +9,7 @@ from services.platform_bot_api_client import PlatformBotApiClient
 from ui.texts import t
 
 
+logger = logging.getLogger(__name__)
 ENTRY = "M_JOBS"
 TEXT_LIMITS = {
     "job_search_title": 160, "job_title": 160, "job_description": 4000,
@@ -268,7 +270,12 @@ async def render_job_screen(form, *, button, app, bot, event_update):
                 title_query=title_query,
                 cursor=form["pages"][-1], limit=5,
             )
-        except (TelegramAuthenticationError, ConstructionApiClientError):
+        except (TelegramAuthenticationError, ConstructionApiClientError) as error:
+            logger.warning(
+                "marketplace_job_search_failed type=%s status=%s code=%s request_id=%s",
+                type(error).__name__, getattr(error, "status_code", None),
+                getattr(error, "code", None), getattr(error, "request_id", None),
+            )
             return place + "\n\n" + t("rental_load_failed", lang), [
                 job_button(form, button, "search_geo_retry", "retry"),
                 *filters,
