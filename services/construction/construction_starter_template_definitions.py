@@ -1,14 +1,16 @@
 """Data-only starter definition v1. No execution, prices or work creation."""
 import json
+import operator
 import re
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
 from hashlib import sha256
 from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, model_validator
+from pydantic_core import SchemaError, SchemaValidator, core_schema
 from services.construction.construction_units import UnitCode
 
 PHASES = (
@@ -79,6 +81,170 @@ def _decimal(value):
     return result
 
 
+NUMERIC_BOUNDS = (
+    ("minimum", operator.ge),
+    ("maximum", operator.le),
+    ("exclusiveMinimum", operator.gt),
+    ("exclusiveMaximum", operator.lt),
+)
+
+
+def _same_answer(value, expected):
+    if isinstance(value, Decimal):
+        try:
+            return value == _decimal(expected)
+        except (ValueError, ArithmeticError):
+            return False
+    return type(value) is type(expected) and value == expected
+
+
+def _matches_answer_type(value, expected, *, numeric_text):
+    allowed = [expected] if isinstance(expected, str) else expected
+    if isinstance(value, Decimal):
+        return (
+            "number" in allowed
+            or ("integer" in allowed and value == value.to_integral_value())
+            or ("string" in allowed and numeric_text)
+        )
+    if type(value) is int:
+        return "integer" in allowed or "number" in allowed
+    json_type = {
+        str: "string", bool: "boolean", list: "array", dict: "object", type(None): "null",
+    }.get(type(value))
+    return json_type in allowed
+
+
+def _matches_answer_format(value, declared_format):
+    if declared_format == "decimal":
+        _decimal(value)
+        return True
+    if declared_format == "date":
+        return date.fromisoformat(value).isoformat() == value
+    if declared_format == "date-time":
+        return value[10:11] in ("T", "t") and datetime.fromisoformat(value).utcoffset() is not None
+    if declared_format == "uuid":
+        return str(UUID(value)) == value.lower()
+    return True
+
+
+def _matches_answer_schema(value, schema, *, numeric_text=False):
+    if not isinstance(schema, dict):
+        return schema is not False
+    expected = schema.get("type")
+    if expected is not None and not _matches_answer_type(value, expected, numeric_text=numeric_text):
+        return False
+    if "const" in schema and not _same_answer(value, schema["const"]):
+        return False
+    if "enum" in schema and not any(_same_answer(value, item) for item in schema["enum"]):
+        return False
+    actual = value
+    if type(value) is int or (isinstance(value, str) and schema.get("format") == "decimal"):
+        actual = _decimal(value)
+    if isinstance(actual, Decimal) and any(
+        name in schema and not check(actual, _decimal(schema[name]))
+        for name, check in NUMERIC_BOUNDS
+    ):
+        return False
+    if isinstance(value, Decimal) and numeric_text:
+        value = str(value)
+    if isinstance(value, str):
+        if "format" in schema and not _matches_answer_format(value, schema["format"]):
+            return False
+        if "minLength" in schema and len(value) < schema["minLength"]:
+            return False
+        if "maxLength" in schema and len(value) > schema["maxLength"]:
+            return False
+        if "pattern" in schema:
+            validator = SchemaValidator(core_schema.str_schema(pattern=schema["pattern"], regex_engine="rust-regex"))
+            validator.validate_python(value, strict=True)
+    if isinstance(value, list):
+        if "minItems" in schema and len(value) < schema["minItems"]:
+            return False
+        if "maxItems" in schema and len(value) > schema["maxItems"]:
+            return False
+        if "items" in schema:
+            return all(_matches_answer_schema(item, schema["items"]) for item in value)
+    if isinstance(value, dict):
+        properties = schema.get("properties", {})
+        if set(schema.get("required", ())) - value.keys():
+            return False
+        if schema.get("additionalProperties") is False and value.keys() - properties.keys():
+            return False
+        return all(_matches_answer_schema(value[key], child) for key, child in properties.items() if key in value)
+    return True
+
+
+def _normalize_answer_uuid(value):
+    if isinstance(value, UUID):
+        return str(value)
+    if not isinstance(value, str):
+        return None
+    canonical = str(UUID(value))
+    return canonical if canonical == value.lower() else None
+
+
+def _normalize_attachment_reference(value):
+    if isinstance(value, dict):
+        return value or None
+    return _normalize_answer_uuid(value)
+
+
+def normalize_survey_answer(kind, value, *, schemas, choice_values=None):
+    """Return a normalized answer or None when the supplied answer does not qualify."""
+    if value is None:
+        return None
+    try:
+        if kind in ("NUMBER", "CALCULATED"):
+            value = value if isinstance(value, Decimal) else _decimal(value)
+            if not value.is_finite():
+                return None
+        elif kind == "BOOLEAN":
+            if type(value) is not bool:
+                return None
+        elif kind in ("TEXT", "SINGLE_CHOICE"):
+            if not isinstance(value, str) or not value.strip():
+                return None
+            if kind == "SINGLE_CHOICE" and choice_values is not None and value not in choice_values:
+                return None
+        elif kind == "MULTI_CHOICE":
+            if (
+                not isinstance(value, (list, tuple)) or not value
+                or any(not isinstance(item, str) or not item.strip() for item in value)
+                or len(set(value)) != len(value)
+                or (choice_values is not None and any(item not in choice_values for item in value))
+            ):
+                return None
+            value = list(value)
+        elif kind == "DATE":
+            if type(value) is date:
+                value = value.isoformat()
+            if not isinstance(value, str) or date.fromisoformat(value).isoformat() != value:
+                return None
+        elif kind == "ELEMENT":
+            value = _normalize_answer_uuid(value)
+            if value is None:
+                return None
+        elif kind in ("PHOTO", "DOCUMENT"):
+            if isinstance(value, (list, tuple)):
+                value = [_normalize_attachment_reference(item) for item in value]
+                if not value or any(item is None for item in value):
+                    return None
+            else:
+                value = _normalize_attachment_reference(value)
+                if value is None:
+                    return None
+        else:
+            return value
+        if not all(
+            _matches_answer_schema(value, schema, numeric_text=kind in ("NUMBER", "CALCULATED"))
+            for schema in schemas
+        ):
+            return None
+    except (ValueError, TypeError, ArithmeticError, SchemaError):
+        return None
+    return str(value) if isinstance(value, Decimal) else value
+
+
 def _walk(value, depth=0, count=None):
     count = [0] if count is None else count
     count[0] += 1
@@ -96,7 +262,9 @@ def _walk(value, depth=0, count=None):
         raise ValueError("Use JSON values and exact decimal strings, never floats.")
 
 
-def _schema(value, depth=0):
+def _schema(value, depth=0, *, allow_boolean=False):
+    if allow_boolean and depth <= 10 and type(value) is bool:
+        return
     allowed = {
         "type", "format", "minimum", "maximum", "exclusiveMinimum",
         "exclusiveMaximum", "minLength", "maxLength", "minItems", "maxItems",
@@ -139,9 +307,9 @@ def _schema(value, depth=0):
         _key(name)
         if _commercial(name):
             raise ValueError("Commercial fields are not starter structure.")
-        _schema(child, depth + 1)
+        _schema(child, depth + 1, allow_boolean=allow_boolean)
     if "items" in value:
-        _schema(value["items"], depth + 1)
+        _schema(value["items"], depth + 1, allow_boolean=allow_boolean)
     if "required" in value:
         required = value["required"]
         if (
@@ -151,6 +319,35 @@ def _schema(value, depth=0):
             or not set(required).issubset(properties)
         ):
             raise ValueError("Invalid required property references.")
+
+
+def validate_survey_schema_for_publication(schema, *, allow_boolean=False):
+    _schema(schema, allow_boolean=allow_boolean)
+    _check_schema_constraints(schema)
+
+
+def _check_schema_constraints(schema):
+    if type(schema) is bool:
+        return
+    for lower_key in ("minimum", "exclusiveMinimum"):
+        for upper_key in ("maximum", "exclusiveMaximum"):
+            if lower_key in schema and upper_key in schema:
+                lower, upper = _decimal(schema[lower_key]), _decimal(schema[upper_key])
+                exclusive = (lower_key, upper_key) != ("minimum", "maximum")
+                if lower > upper or (lower == upper and exclusive):
+                    raise ValueError("Question schema has an empty numeric range.")
+    for lower_key, upper_key in (("minLength", "maxLength"), ("minItems", "maxItems")):
+        if lower_key in schema and upper_key in schema and schema[lower_key] > schema[upper_key]:
+            raise ValueError("Question schema has reversed length or count bounds.")
+    if "pattern" in schema:
+        try:
+            SchemaValidator(core_schema.str_schema(pattern=schema["pattern"], regex_engine="rust-regex"))
+        except SchemaError:
+            raise ValueError("Question schema has an invalid pattern.") from None
+    for child in schema.get("properties", {}).values():
+        _check_schema_constraints(child)
+    if "items" in schema:
+        _check_schema_constraints(schema["items"])
 
 
 class Closed(BaseModel):
@@ -260,8 +457,13 @@ class Section(Closed):
     active: StrictBool
     questions: tuple[Question, ...] = Field(min_length=1, max_length=2000)
 
+    def phase_rank(self):
+        if self.work_phase_code not in PHASES:
+            raise ValueError("Unknown base work phase.")
+        return 2 * PHASES.index(self.work_phase_code)
 
-def _condition(rule, previous, depth=0):
+
+def validate_question_condition(rule, previous, depth=0):
     if not isinstance(rule, dict) or depth > 8:
         raise ValueError("Invalid show_if condition.")
     if set(rule) in ({"all"}, {"any"}):
@@ -269,7 +471,7 @@ def _condition(rule, previous, depth=0):
         if not isinstance(children, list) or not 1 <= len(children) <= 32:
             raise ValueError("Invalid condition group.")
         for child in children:
-            _condition(child, previous, depth + 1)
+            validate_question_condition(child, previous, depth + 1)
         return
     if not {"question_code", "operator"}.issubset(rule) or not set(rule).issubset({
         "question_code", "operator", "value",
@@ -287,9 +489,10 @@ def _condition(rule, previous, depth=0):
         raise ValueError("Condition value is missing.")
     value = rule["value"]
     if question.question_type == "MULTI_CHOICE":
-        if operator != "CONTAINS" or not isinstance(value, str) or value not in {
-            option.value for option in question.options
-        }:
+        if (
+            operator != "CONTAINS" or not isinstance(value, str)
+            or (question.options is not None and value not in {option.value for option in question.options})
+        ):
             raise ValueError("Invalid multi-choice condition.")
         return
     if operator not in ("EQ", "NE", "IN"):
@@ -301,7 +504,9 @@ def _condition(rule, previous, depth=0):
         if question.question_type == "BOOLEAN":
             valid = type(item) is bool
         elif question.question_type == "SINGLE_CHOICE":
-            valid = isinstance(item, str) and item in {option.value for option in question.options}
+            valid = isinstance(item, str) and (
+                question.options is None or item in {option.value for option in question.options}
+            )
         elif question.question_type == "NUMBER":
             _decimal(item)
             valid = True
@@ -336,11 +541,10 @@ class Definition(Closed):
             used.add(_key(section.label_key))
             if (
                 section.code in section_codes
-                or section.work_phase_code not in PHASES
                 or section.sort_order <= section_order
             ):
                 raise ValueError("Section identity/order differs.")
-            rank = PHASES.index(section.work_phase_code)
+            rank = section.phase_rank()
             if rank < phase_rank:
                 raise ValueError("Base technological phases cannot be reordered.")
             section_codes.add(section.code)
@@ -362,7 +566,7 @@ class Definition(Closed):
                 if question.work_phase_code not in (None, section.work_phase_code):
                     raise ValueError("Question phase differs from its section.")
                 if question.show_if is not None:
-                    _condition(question.show_if, previous)
+                    validate_question_condition(question.show_if, previous)
                 previous[question.code] = question
                 question_order = question.sort_order
                 used.add(question.label_key)
@@ -450,3 +654,17 @@ def _validate_definition(value, *, source_language, definition_model):
 def validate_starter_definition(value, *, source_language):
     return _validate_definition(
         value, source_language=source_language, definition_model=Definition)
+
+# CON_038_SURVEY_NUMERIC_AND_BOOLEAN_ANSWERS_V1
+
+# CON_038_TEXT_DATE_CHOICE_ELEMENT_ANSWERS_V1
+
+# CON_038_ANSWER_SCHEMA_SHAPE_AND_FORMAT_V1
+
+# CON_039A_VERSIONED_TEMPLATE_PHASE_V1
+
+# CON_039C_VALIDATE_PARAMETER_SCHEMAS_AT_PUBLICATION_V1
+
+# CON_038_PHOTO_ANSWER_SHAPE_V1
+
+# CON_039C_DOCUMENT_ANSWER_SHAPE_V1

@@ -30,10 +30,11 @@ HEADER_FIELDS = frozenset({
     "created_at", "updated_at", "published_at",
 })
 SECTION_FIELDS = tuple(
-    name for name in OrganizationSection.model_fields if name != "questions")
+    name for name in OrganizationSection.model_fields if name not in {"questions", "after_base_phase_code"})
+SECTION_CONTENT_FIELDS = (*SECTION_FIELDS, "after_base_phase_code")
 QUESTION_FIELDS = tuple(OrganizationQuestion.model_fields)
 UUID_QUESTION_FIELDS = ("work_type_id", "pinned_work_type_version_id")
-SECTION_COLUMNS = frozenset(SECTION_FIELDS) | {
+SECTION_COLUMNS = frozenset(SECTION_CONTENT_FIELDS) | {
     "id", "tenant_id", "template_version_id", "row_version", "created_at", "updated_at",
 }
 QUESTION_COLUMNS = frozenset(QUESTION_FIELDS) | {
@@ -102,6 +103,17 @@ class OrganizationTemplateSummary:
 
 
 @dataclass(frozen=True)
+class OrganizationTemplateDraftSummary:
+    tenant_id: UUID
+    template_id: UUID
+    version_id: UUID
+    code: str
+    version: int
+    source_language: str
+    title: str
+
+
+@dataclass(frozen=True)
 class OrganizationTemplateQuestionReference:
     id: UUID
     code: str
@@ -128,7 +140,7 @@ class OrganizationTemplatePage:
     next_cursor: OrganizationTemplateCursor | None
 
 
-def _summary(row, *, tenant_id, as_of, requested_id=None):
+def _summary(row, *, tenant_id, as_of, requested_id=None, draft=False):
     try:
         if (
             not isinstance(row, Mapping) or set(row) != HEADER_FIELDS
@@ -139,16 +151,13 @@ def _summary(row, *, tenant_id, as_of, requested_id=None):
             or row["source_starter_version_id"] is not None
                 and not isinstance(row["source_starter_version_id"], UUID)
             or type(row["active"]) is not bool
-            or row["status"] != "PUBLISHED"
+            or row["status"] != ("DRAFT" if draft else "PUBLISHED")
             or not isinstance(row["code"], str)
             or re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", row["code"]) is None
             or type(row["version"]) is not int
             or not 1 <= row["version"] <= 2**31 - 1
             or type(row["definition_schema_version"]) is not int
             or row["definition_schema_version"] != 1
-            or not isinstance(row["content_hash"], str)
-            or re.fullmatch(r"[0-9a-f]{64}", row["content_hash"]) is None
-            or _time(row["published_at"]) > as_of
         ):
             raise ValueError()
         _counter(row["template_row_version"])
@@ -183,6 +192,20 @@ def _summary(row, *, tenant_id, as_of, requested_id=None):
         description = (
             None if row["description_key"] is None
             else source[row["description_key"]])
+        if draft:
+            if row["content_hash"] is not None or row["published_at"] is not None:
+                raise ValueError()
+            return OrganizationTemplateDraftSummary(
+                tenant_id=row["tenant_id"], template_id=row["template_id"],
+                version_id=row["version_id"], code=row["code"], version=row["version"],
+                source_language=row["source_language"], title=title,
+            )
+        if (
+            not isinstance(row["content_hash"], str)
+            or re.fullmatch(r"[0-9a-f]{64}", row["content_hash"]) is None
+            or _time(row["published_at"]) > as_of
+        ):
+            raise ValueError()
         return OrganizationTemplateSummary(
             tenant_id=row["tenant_id"], template_id=row["template_id"],
             code=row["code"], active=row["active"],
@@ -199,8 +222,8 @@ def _summary(row, *, tenant_id, as_of, requested_id=None):
             "Stored organization template header is invalid.") from None
 
 
-def _rows(rows, *, fields, maximum, summary):
-    if not isinstance(rows, (list, tuple)) or not 1 <= len(rows) <= maximum:
+def _rows(rows, *, fields, maximum, summary, minimum=1):
+    if not isinstance(rows, (list, tuple)) or not minimum <= len(rows) <= maximum:
         raise ValueError()
     seen = set()
     for row in rows:
@@ -226,7 +249,7 @@ class _OrganizationTemplateContentContext:
 
 
 def assemble_organization_template_content(
-    header, content, *, tenant_id, version_id, source_language,
+    header, content, *, tenant_id, version_id, source_language, allow_empty=False,
 ):
     summary = _OrganizationTemplateContentContext(
         tenant_id, version_id, source_language)
@@ -234,8 +257,9 @@ def assemble_organization_template_content(
         if not isinstance(content, Mapping) or set(content) != {"sections", "questions"}:
             raise ValueError()
         sections, questions = content["sections"], content["questions"]
-        _rows(sections, fields=SECTION_COLUMNS, maximum=100, summary=summary)
-        _rows(questions, fields=QUESTION_COLUMNS, maximum=2000, summary=summary)
+        minimum = 0 if allow_empty else 1
+        _rows(sections, fields=SECTION_COLUMNS, maximum=100, summary=summary, minimum=minimum)
+        _rows(questions, fields=QUESTION_COLUMNS, maximum=2000, summary=summary, minimum=minimum)
         if list(sections) != sorted(sections, key=lambda row: (row["sort_order"], row["id"])):
             raise ValueError()
         grouped = {row["id"]: [] for row in sections}
@@ -263,7 +287,7 @@ def assemble_organization_template_content(
                 question_refs.append(OrganizationTemplateQuestionReference(
                     row["id"], row["code"], row["row_version"]))
             definition_sections.append(
-                {name: section[name] for name in SECTION_FIELDS}
+                {name: section[name] for name in SECTION_CONTENT_FIELDS}
                 | {"questions": data_questions})
             references.append(OrganizationTemplateSectionReference(
                 section["id"], section["code"], section["row_version"],
@@ -271,7 +295,7 @@ def assemble_organization_template_content(
         definition = validate_organization_template_definition({
             "title_key": header["title_key"], "description_key": header["description_key"],
             "labels": header["labels"], "sections": definition_sections,
-        }, source_language=summary.source_language)
+        }, source_language=summary.source_language, allow_empty=allow_empty)
         return definition, tuple(references)
     except (ValueError, TypeError, KeyError):
         raise ConstructionOrganizationTemplateOperationError(
@@ -358,6 +382,33 @@ class ConstructionOrganizationTemplateService:
                     actor.tenant_id, actor.user_id, items[-1].template_id)
             return OrganizationTemplatePage(items, cursor)
 
+    async def list_drafts(self, *, actor, limit=20, after_version_id=None):
+        if (
+            type(limit) is not int or not 1 <= limit <= 100
+            or after_version_id is not None and not isinstance(after_version_id, UUID)
+        ):
+            raise ConstructionOrganizationTemplateValidationError("Draft page parameters are invalid.")
+        async with self.authorizer._operation(actor, write=False) as transaction:
+            rows = await self.repository.list_drafts(
+                tenant_id=actor.tenant_id, limit=limit + 1, after_version_id=after_version_id,
+            )
+            self.authorizer._same_transaction(transaction)
+            if not isinstance(rows, tuple) or len(rows) > limit + 1:
+                raise ConstructionOrganizationTemplateOperationError("Draft page is invalid.")
+            previous = after_version_id
+            items = []
+            for row in rows:
+                item = _summary(row, tenant_id=actor.tenant_id, as_of=self.authorizer._now(), draft=True)
+                if previous is not None and item.version_id <= previous:
+                    raise ConstructionOrganizationTemplateOperationError("Draft page order differs.")
+                items.append(item)
+                previous = item.version_id
+            await self.authorizer._authorize(actor)
+            self.authorizer._same_transaction(transaction)
+            next_after = items[limit - 1].version_id if len(items) > limit else None
+            return tuple(items[:limit]), next_after
+
+
 
 def build_construction_organization_template_service(*, session, now_provider=None):
     from database.repositories.construction.construction_organization_templates import (
@@ -372,3 +423,5 @@ def build_construction_organization_template_service(*, session, now_provider=No
     return ConstructionOrganizationTemplateService(
         session=session, repository=ConstructionOrganizationTemplateRepository(session),
         authorizer=authorizer)
+
+# CON_039A_VERSIONED_TEMPLATE_PHASE_V1

@@ -25,6 +25,7 @@ from services.construction.construction_organization_templates import (
     OrganizationTemplateQuestionReference as QuestionReference,
     SECTION_FIELDS, UUID_QUESTION_FIELDS,
 )
+from services.construction.construction_starter_template_definitions import PHASES
 from services.construction.construction_organization_template_definitions import (
     OrganizationTemplateDefinitionError,
     validate_organization_template_definition,
@@ -78,6 +79,7 @@ def _plan(before, payload, *, actor, kind, section_id, code, instant):
         new_section_id = identity()
         sections.append({
             **{name: deepcopy(definition[name]) for name in SECTION_FIELDS},
+            "after_base_phase_code": definition.get("after_base_phase_code"),
             "id": new_section_id,
             "tenant_id": before.tenant_id,
             "template_version_id": before.version_id,
@@ -176,6 +178,11 @@ class ConstructionTemplateDraftAppendService:
         ):
             raise Validation("Invalid draft addition.")
         requested = deepcopy(body)
+        if (
+            kind == "SECTION" and requested.get("code") in PHASES
+            and requested.get("work_phase_code") != requested["code"]
+        ):
+            raise Validation("A base phase code must match its work phase.")
 
         async with self.authorizer._operation(actor, write=True) as transaction:
             before = await self.content._locked(
@@ -312,3 +319,5 @@ def build_construction_template_draft_append_service(*, session, now_provider=No
         repository=ConstructionTemplateDraftItemRepository(session),
         content_service=build_construction_template_draft_content_service(
             session=session, now_provider=now_provider))
+
+# CON_039A_VERSIONED_TEMPLATE_PHASE_V1

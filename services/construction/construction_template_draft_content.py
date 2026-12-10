@@ -2,7 +2,8 @@
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import datetime
-from uuid import UUID
+import re
+from uuid import UUID, uuid4
 
 from services.construction.construction_audit import ConstructionAuditChange
 from services.construction.construction_foundation import (
@@ -10,13 +11,14 @@ from services.construction.construction_foundation import (
 )
 from services.construction.construction_onboarding import (
     ConstructionOnboardingValidationError as Validation,
+    ConstructionOnboardingStateConflictError as Conflict,
     ConstructionOnboardingOperationError as Operation,
     _version, MAX_VERSION,
 )
 from services.construction.construction_template_drafts import (
     ConstructionTemplateDraftService,
     ConstructionTemplateDraftNotFound as NotFound,
-    _root, _aware,
+    _root, _aware, _verify,
 )
 from services.construction.construction_organization_templates import (
     OrganizationTemplateSectionReference,
@@ -114,7 +116,7 @@ def _state(snapshot, *, actor, template_id, version_id):
             row,
             {"sections": snapshot["sections"], "questions": snapshot["questions"]},
             tenant_id=actor.tenant_id, version_id=version_id,
-            source_language=row["source_language"])
+            source_language=row["source_language"], allow_empty=True)
         return ConstructionTemplateDraftState(
             tenant_id=actor.tenant_id, template_id=template_id,
             code=root["code"], active=root["active"],
@@ -184,6 +186,86 @@ class ConstructionTemplateDraftContentService:
             self.authorizer._same_transaction(transaction)
             return state
 
+    async def create_template(
+        self, *, actor, code, source_language, title, description=None,
+        trace_id=None, manage_transaction=True,
+    ):
+        """Create an organization-owned template and its first draft."""
+        if (
+            not isinstance(code, str) or re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", code) is None
+            or not isinstance(source_language, str)
+            or type(manage_transaction) is not bool
+        ):
+            raise Validation("Invalid organization template request.")
+        labels = {"title": title}
+        description_key = None
+        if description is not None:
+            description_key = "description"
+            labels[description_key] = description
+        try:
+            checked = validate_organization_template_definition(
+                {
+                    "title_key": "title", "description_key": description_key,
+                    "labels": {source_language: labels}, "sections": [],
+                },
+                source_language=source_language, allow_empty=True,
+            )
+        except OrganizationTemplateDefinitionError:
+            raise Validation("Template labels or source language are invalid.") from None
+
+        async with self.authorizer._operation(actor, write=True) as transaction:
+            template_id, version_id = uuid4(), uuid4()
+            now = self.authorizer._now()
+            scope = dict(tenant_id=actor.tenant_id, template_id=template_id, version_id=version_id)
+            header = checked.payload()
+            template = dict(
+                id=template_id, tenant_id=actor.tenant_id, code=code, active=True,
+                row_version=1, created_by=actor.user_id, created_at=now, updated_at=now,
+            )
+            version = dict(
+                id=version_id, tenant_id=actor.tenant_id, template_id=template_id, version=1,
+                status="DRAFT", source_starter_version_id=None, definition_schema_version=1,
+                source_language=source_language, title_key=header["title_key"],
+                description_key=header["description_key"], labels=header["labels"],
+                content_hash=None, row_version=1, created_by=actor.user_id,
+                created_at=now, updated_at=now, published_at=None,
+            )
+            plan = dict(template=template, version=version, sections=(), questions=())
+            created = await self.repository.create_template(tenant_id=actor.tenant_id, row=template)
+            self.authorizer._same_transaction(transaction)
+            if created is None:
+                raise Conflict("Template code already exists in this organization.")
+            await self.repository.create_version(
+                tenant_id=actor.tenant_id, template_id=template_id, row=version,
+            )
+            self.authorizer._same_transaction(transaction)
+            saved = await self.repository.get_copy(**scope)
+            self.authorizer._same_transaction(transaction)
+            _verify(saved, plan=plan)
+            await self.authorizer._authorize(actor)
+            self.authorizer._same_transaction(transaction)
+
+            await self.authorizer.audit.record_operation(
+                actor=actor, event_type="construction_measurement_template_draft_created",
+                entity_type="construction_measurement_template", entity_id=template_id,
+                operation="create_template", trace_id=trace_id,
+                changes=(
+                    ConstructionAuditChange("code", None, code),
+                    ConstructionAuditChange("template_version_id", None, str(version_id)),
+                ),
+                details={"template_version_id": str(version_id), "version": 1},
+            )
+            self.authorizer._same_transaction(transaction)
+            await self.authorizer._authorize(actor)
+            self.authorizer._same_transaction(transaction)
+            persisted = await self.repository.get_copy(**scope)
+            self.authorizer._same_transaction(transaction)
+            _verify(persisted, plan=plan)
+            result = _state(persisted, actor=actor, template_id=template_id, version_id=version_id)
+            if manage_transaction:
+                await self.session.commit()
+            return result
+
     async def edit_header(
         self, *, actor, template_id, version_id, expected_row_version,
         fields, trace_id=None, manage_transaction=True,
@@ -213,7 +295,7 @@ class ConstructionTemplateDraftContentService:
                 if name != "source_language"})
             try:
                 checked = validate_organization_template_definition(
-                    candidate, source_language=language)
+                    candidate, source_language=language, allow_empty=True)
             except OrganizationTemplateDefinitionError:
                 raise Validation("Draft labels or source language are invalid.") from None
 

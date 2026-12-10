@@ -1,7 +1,7 @@
 """Registered sparse draft-header PATCH with local encrypted workflows."""
 from copy import deepcopy
 from unittest.mock import AsyncMock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi import Depends
@@ -71,6 +71,43 @@ def test_request_preserves_omission_and_explicit_null():
     request = routes.TemplateDraftHeaderPatchRequest(
         expected_row_version=1, description_key=None)
     assert request.patch_fields() == {"description_key": None}
+
+
+@pytest.mark.asyncio
+async def test_empty_draft_header_is_editable_and_publication_is_blocked(header_http):
+    c = header_http
+    loaded = await current(c)
+    version_id = UUID(loaded["version_id"])
+    repo = c.draft_repo
+    for table in (repo.questions, repo.sections):
+        c.sync.execute(table.delete().where(table.c.template_version_id == version_id))
+    language = loaded["source_language"]
+    title_key = loaded["definition"]["title_key"]
+    c.sync.execute(repo.versions.update().where(repo.versions.c.id == version_id).values(
+        source_starter_version_id=None,
+        description_key=None,
+        labels={language: {title_key: loaded["title"]}},
+    ))
+    c.sync.commit()
+
+    draft = await current(c)
+    assert draft["definition"]["sections"] == draft["section_references"] == []
+    body = renamed(draft, "New organization template")
+    response = await patch(c, body, key="rename-empty-draft")
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    assert data["section_count"] == data["question_count"] == 0
+    assert data["title"] == "New organization template"
+    replay = await patch(c, body, key="rename-empty-draft")
+    assert replay.status_code == 200 and replay.json()["data"] == data
+
+    for operation in ("validate", "publish"):
+        result = await call(
+            c, "POST", f"{c.path}/{operation}", key=f"empty-draft-{operation}",
+            body={"expected_row_version": data["version_row_version"]},
+        )
+        assert result.status_code == 422, result.text
+    assert (await current(c))["status"] == "DRAFT"
 
 
 @pytest.mark.asyncio

@@ -95,7 +95,7 @@ def draft_write_result(result):
         raise _invalid()
     state = result.draft
     checked = validate_organization_template_definition(
-        state.definition.canonical_json, source_language=state.source_language)
+        state.definition.canonical_json, source_language=state.source_language, allow_empty=True)
     if checked != state.definition:
         raise _invalid()
     payload = checked.payload()
@@ -177,7 +177,8 @@ def decode_draft_write(payload, *, operation, actor, request):
             or not 1 <= values["version"] <= 2**31 - 1
             or values["definition_schema_version"] != 1
             or values["status"] != "DRAFT"
-            or not 1 <= values["section_count"] <= 100
+            or not 0 <= values["section_count"] <= 100
+            or (values["section_count"] == 0 and values["question_count"] != 0)
             or not values["section_count"] <= values["question_count"] <= 2000
             or not isinstance(values["code"], str)
             or re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", values["code"]) is None

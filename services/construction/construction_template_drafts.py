@@ -116,6 +116,7 @@ def _plan(*, actor, root, source, number, instant):
         section_id = identity()
         sections.append(
             {name: deepcopy(section[name]) for name in SECTION_FIELDS}
+            | {"after_base_phase_code": section.get("after_base_phase_code")}
             | dict(
                 id=section_id, tenant_id=actor.tenant_id,
                 template_version_id=version_id, row_version=1,
@@ -300,3 +301,5 @@ def build_construction_template_draft_service(*, session, now_provider=None):
         session=session, repository=ConstructionTemplateDraftRepository(session),
         template_service=build_construction_organization_template_service(
             session=session, now_provider=now_provider))
+
+# CON_039A_VERSIONED_TEMPLATE_PHASE_V1

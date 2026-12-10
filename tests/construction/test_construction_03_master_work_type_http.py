@@ -1,5 +1,6 @@
 """Registered HTTP boundary for CON-021 using the local settings authorization fixture."""
 from dataclasses import replace
+from hashlib import sha256
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -17,6 +18,7 @@ from api.errors import ApiHttpError
 from api.routes import construction_master_work_types as routes
 from api.routes.construction import get_construction_access_context, get_construction_scoped_session
 from services.api_rate_limits import ApiRequestRateLimitExceededError
+from services.construction.construction_content_translation import ConstructionContentTranslator
 from services.construction.construction_master_work_types import MasterWorkTypeCursor
 from services.module_access import ModuleDisabledError, SuiteDisabledError
 from test_construction_03_master_work_type_service import WORK, VERSION, case, catalog, onboarding, parameter, row
@@ -156,6 +158,169 @@ async def test_ukrainian_projection_preserves_canonical_version(master_http, ver
     original = await call(c, path=DETAIL)
     assert original.status_code == 200 and original.json()["meta"] == {}
     assert c.session.commits == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("state", "language"), [
+    ("VERIFIED", "pl"), ("VERIFIED", "uk"), ("AUTO_TRANSLATED", "pl"),
+    ("STALE", "pl"), ("wrong_version", "pl"), ("wrong_tenant", "pl"),
+])
+async def test_master_localized_read_uses_exact_cache_and_keeps_source(master_http, state, language):
+    c = master_http
+    c.actor.language_code = language
+    canonical = row(c, name="Wall priming", source_language="en", version=2)
+    param = dict(parameter(100, 11, "AREA", 1), label="Priming area")
+    c.master_repository.list_latest.return_value = [canonical]
+    c.master_repository.get_version.return_value = canonical
+    c.master_repository.list_parameters.return_value = [param]
+
+    async def cached(*, tenant_id, key):
+        assert tenant_id == c.actor.tenant_id
+        assert (key.source_language, key.target_language, key.source_version) == ("en", language, 2)
+        if key.field_name == "name":
+            assert key.entity_type == "construction.master_work_type_version"
+            assert key.entity_id == VERSION
+            original = "Wall priming"
+            translated = "Ґрунтування стін" if language == "uk" else "Gruntowanie ścian"
+        else:
+            assert key.field_name == "label"
+            assert key.entity_type == "construction.master_work_type_parameter"
+            assert key.entity_id == param["id"]
+            original = "Priming area"
+            translated = "Площа ґрунтування" if language == "uk" else "Powierzchnia gruntowania"
+        assert key.source_text_hash == sha256(original.encode()).hexdigest()
+        return {
+            **vars(key), "tenant_id": c.foreign if state == "wrong_tenant" else tenant_id,
+            "source_version": 1 if state == "wrong_version" else 2,
+            "translated_text": translated,
+            "translation_status": "VERIFIED" if state.startswith("wrong_") else state,
+            "translated_at": canonical["published_at"], "reviewed_by": None,
+        }
+
+    cache = AsyncMock(side_effect=cached)
+    c.catalog.translation_repository = NS(session=c.session, get_exact=cache)
+    original = await call(c, path=DETAIL)
+    assert original.status_code == 200, original.text
+    assert original.json()["meta"] == {}
+    cache.assert_not_awaited()
+    args = {"include_translations": "true"}
+    listing = await call(c, params=args)
+    detail = await call(c, path=DETAIL, params=args)
+    if state.startswith("wrong_"):
+        assert listing.status_code == detail.status_code == 500
+        return
+    assert listing.status_code == detail.status_code == 200, (listing.text, detail.text)
+    assert listing.json()["data"][0]["name"] == "Wall priming"
+    assert detail.json()["data"]["parameters"][0]["label"] == "Priming area"
+    assert cache.await_count == 3
+    if state == "STALE":
+        assert "localized_names" not in listing.json()["meta"]
+        assert detail.json()["meta"] == {}
+    elif language == "uk":
+        assert listing.json()["meta"]["ukrainian_names"] == {str(VERSION): "Ґрунтування стін"}
+        assert detail.json()["meta"] == {"ukrainian": {
+            "name": "Ґрунтування стін", "parameters": {"AREA": "Площа ґрунтування"},
+        }}
+    else:
+        assert listing.json()["meta"]["localized_names"] == {str(VERSION): "Gruntowanie ścian"}
+        assert detail.json()["meta"]["localized"] == {
+            "language": "pl", "name": "Gruntowanie ścian",
+            "parameters": {"AREA": "Powierzchnia gruntowania"},
+        }
+    assert c.session.commits == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["absent", "stale", "winner", "unavailable", "revoked", "ukrainian"])
+async def test_master_automatic_translation_uses_authorized_cache(master_http, state):
+    c = master_http
+    c.actor.language_code = "uk" if state == "ukrainian" else "pl"
+    facts = (
+        {"code": "WALL_PRIMING", "name": "Грунтование стен", "source_language": "ru"}
+        if state == "ukrainian" else {"name": "Wall priming", "source_language": "en"}
+    )
+    c.master_repository.get_version.return_value = row(c, **facts)
+    c.master_repository.list_latest.return_value = [row(c, **facts)]
+    c.master_repository.list_parameters.return_value = [
+        dict(parameter(100, 11, "AREA", 1), label="Priming area"),
+    ]
+    stored = {}
+
+    def cache_row(tenant_id, key, text, status, row_version):
+        return {
+            **vars(key), "tenant_id": tenant_id, "translated_text": text,
+            "translation_status": status, "translated_at": c.now,
+            "reviewed_by": None, "row_version": row_version,
+        }
+
+    async def get(*, tenant_id, key, for_update=False):
+        assert tenant_id == c.actor.tenant_id
+        if for_update:
+            c.serialization.lock_member.assert_awaited()
+        if state == "stale" and key not in stored:
+            stored[key] = cache_row(tenant_id, key, "Old translation", "STALE", 4)
+        if state == "winner" and for_update and key not in stored:
+            stored[key] = cache_row(tenant_id, key, "Verified winner", "VERIFIED", 1)
+        return stored.get(key)
+
+    async def save(*, tenant_id, record, as_of, expected_row_version=None):
+        assert as_of == c.now and record.translation_status.value == "AUTO_TRANSLATED"
+        assert expected_row_version == (4 if state == "stale" else None)
+        stored[record.key] = cache_row(
+            tenant_id, record.key, record.translated_text, "AUTO_TRANSLATED", (expected_row_version or 0) + 1,
+        )
+        return stored[record.key]
+
+    async def translate(*, text, source_language, target_language):
+        assert target_language == c.actor.language_code
+        c.serialization.lock_member.assert_not_awaited()
+        if state == "unavailable":
+            raise RuntimeError("provider unavailable")
+        if state == "revoked":
+            c.membership = False
+        return {"Wall priming": "Gruntowanie ścian", "Priming area": "Powierzchnia gruntowania"}[text]
+
+    provider = NS(translate=AsyncMock(side_effect=translate))
+    c.catalog.translator_factory = lambda: ConstructionContentTranslator(
+        provider=provider, now_provider=lambda: c.now,
+    )
+    repo = NS(
+        session=c.session, get_exact=AsyncMock(side_effect=get),
+        insert_automatic=AsyncMock(side_effect=save), replace_stale_automatic=AsyncMock(side_effect=save),
+    )
+    c.catalog.translation_repository = repo
+
+    if state == "ukrainian":
+        result = await call(c, params={"include_translations": "true"})
+        assert result.status_code == 200, result.text
+        assert result.json()["meta"]["ukrainian_names"] == {str(VERSION): "Ґрунтування стін"}
+        provider.translate.assert_not_awaited()
+        assert c.session.commits == 0
+        return
+
+    response = await call(c, path=DETAIL, params={"include_translations": "true"})
+    assert provider.translate.await_count == 2
+    if state in ("revoked", "unavailable"):
+        assert response.status_code == (403 if state == "revoked" else 200), response.text
+        if state == "unavailable":
+            assert response.json()["meta"] == {}
+        repo.insert_automatic.assert_not_awaited()
+        repo.replace_stale_automatic.assert_not_awaited()
+        assert c.session.commits == 0
+        return
+
+    assert response.status_code == 200, response.text
+    assert response.json()["data"]["version"]["name"] == "Wall priming"
+    name = "Verified winner" if state == "winner" else "Gruntowanie ścian"
+    assert response.json()["meta"]["localized"]["name"] == name
+    assert repo.insert_automatic.await_count == (2 if state == "absent" else 0)
+    assert repo.replace_stale_automatic.await_count == (2 if state == "stale" else 0)
+    assert c.session.commits == (0 if state == "winner" else 1)
+
+    repeat = await call(c, path=DETAIL, params={"include_translations": "true"})
+    assert repeat.status_code == 200 and repeat.json()["meta"] == response.json()["meta"]
+    assert provider.translate.await_count == 2
+    assert c.session.commits == (0 if state == "winner" else 1)
 
 
 @pytest.mark.asyncio

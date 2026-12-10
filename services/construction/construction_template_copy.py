@@ -101,7 +101,7 @@ def _plan(*, actor, source, code, instant):
         sections.append(
             {key: section[key] for key in SECTION_FIELDS}
             | dict(
-                id=section_id, tenant_id=actor.tenant_id,
+                after_base_phase_code=None, id=section_id, tenant_id=actor.tenant_id,
                 template_version_id=version_id, row_version=1,
                 created_at=instant, updated_at=instant))
         for question in section["questions"]:
@@ -351,8 +351,17 @@ def build_construction_template_copy_service(
     from database.repositories.construction.construction_template_copy import (
         ConstructionTemplateCopyRepository,
     )
+    from services.construction.construction_template_work_type_bindings import (
+        ConstructionTemplateWorkTypeBindingValidator,
+    )
+    if binding_validator is None:
+        binding_validator = ConstructionTemplateWorkTypeBindingValidator(
+            session=session, now_provider=now_provider,
+        )
     return ConstructionTemplateCopyService(
         session=session, repository=ConstructionTemplateCopyRepository(session),
         starter_service=build_construction_starter_template_service(
             session=session, now_provider=now_provider),
         binding_validator=binding_validator)
+
+# CON_039A_VERSIONED_TEMPLATE_PHASE_V1

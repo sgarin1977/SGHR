@@ -1,10 +1,11 @@
 """Organization work-type draft persistence in the caller transaction."""
 from uuid import uuid4
 
-from sqlalchemy import case, func, select, update
+from sqlalchemy import and_, case, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 
 from database.models import (
+    ConstructionMeasurementTemplate, ConstructionMeasurementTemplateSection, ConstructionMeasurementTemplateVersion,
     ConstructionOrganizationWorkType,
     ConstructionOrganizationWorkTypeParameter,
     ConstructionOrganizationWorkTypeVersion,
@@ -17,6 +18,38 @@ class ConstructionOrganizationWorkTypeRepository:
         self.work_types = ConstructionOrganizationWorkType.__table__
         self.versions = ConstructionOrganizationWorkTypeVersion.__table__
         self.parameters = ConstructionOrganizationWorkTypeParameter.__table__
+
+    phase_templates = ConstructionMeasurementTemplate.__table__
+    phase_versions = ConstructionMeasurementTemplateVersion.__table__
+    phase_sections = ConstructionMeasurementTemplateSection.__table__
+
+    async def custom_phase_exists(self, *, tenant_id, phase_code, as_of):
+        templates, versions, sections = self.phase_templates, self.phase_versions, self.phase_sections
+        template, version, section = templates.c, versions.c, sections.c
+        newer = versions.alias("newer_published_phase_template").c
+        newer_published = select(newer.id).where(
+            newer.tenant_id == version.tenant_id,
+            newer.template_id == version.template_id,
+            newer.status == "PUBLISHED",
+            newer.published_at <= as_of,
+            newer.version > version.version,
+        ).correlate(versions).exists()
+        joined = sections.join(
+            versions, (version.tenant_id == section.tenant_id) & (version.id == section.template_version_id),
+        ).join(
+            templates, (template.tenant_id == version.tenant_id) & (template.id == version.template_id),
+        )
+        candidate = select(section.id).select_from(joined).where(
+            section.tenant_id == tenant_id, section.work_phase_code == phase_code,
+            section.after_base_phase_code.is_not(None), section.active.is_(True), template.active.is_(True),
+            or_(
+                version.status == "DRAFT",
+                and_(version.status == "PUBLISHED", version.published_at <= as_of, ~newer_published),
+            ),
+        )
+        return (await self.session.execute(
+            select(candidate.exists()).execution_options(autoflush=False),
+        )).scalar_one()
 
     def _insert(self, table):
         return insert(table)
@@ -181,6 +214,20 @@ class ConstructionOrganizationWorkTypeRepository:
             version.status == "PUBLISHED", version.published_at <= as_of,
         )
 
+    async def read_latest_published_version(self, *, tenant_id, work_type_id, as_of):
+        """Read the latest selectable organization publication and its parameters."""
+        candidates = self.versions.alias("publication_candidate").c
+        latest = select(candidates.id).where(
+            candidates.tenant_id == tenant_id,
+            candidates.organization_work_type_id == work_type_id,
+            candidates.status == "PUBLISHED",
+            candidates.published_at <= as_of,
+        ).order_by(candidates.version.desc()).limit(1).scalar_subquery()
+        return await self._read_version(
+            *self._version_predicates(tenant_id=tenant_id, work_type_id=work_type_id, version_id=latest),
+            self.work_types.c.active.is_(True),
+        )
+
     async def _read_version(self, *predicates):
         root, version, parameter = self.work_types, self.versions, self.parameters
         joined = root.join(
@@ -205,3 +252,7 @@ class ConstructionOrganizationWorkTypeRepository:
                 for row in rows if row[parameter.c.id] is not None
             ),
         )
+
+# CON_039J_ORGANIZATION_CURRENT_PUBLICATION_V1
+
+# CON_039A_ORGANIZATION_WORK_TYPE_PHASE_V1

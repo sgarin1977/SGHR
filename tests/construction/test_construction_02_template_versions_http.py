@@ -26,6 +26,7 @@ from services.api_rate_limits import (
     ApiRequestRateLimitExceededError,
 )
 from services.module_access import ModuleDisabledError, SuiteDisabledError
+from services.construction.construction_template_create_workflow import ConstructionTemplateCreateWorkflow
 from services.construction.construction_template_publication import (
     ConstructionTemplatePublicationService,
 )
@@ -125,6 +126,98 @@ async def create(c):
     })
     assert response.status_code == 201, response.text
     return response.json()["data"]
+
+
+@pytest.fixture
+def own_template_http(version_http, monkeypatch):
+    c = version_http
+    monkeypatch.setattr(c.content.repository, "_identity_insert", c.copy_repo._identity_insert)
+    workflow = ConstructionTemplateCreateWorkflow(
+        session=c.session, content_service=c.content, idempotency_service=c.idempotency,
+    )
+    c.app.dependency_overrides[routes.get_template_create_workflow] = lambda: workflow
+    c.initial_template = {"code": "OWN_SURVEY", "source_language": "uk", "title": "Own survey"}
+    return c
+
+
+@pytest.mark.asyncio
+async def test_initial_template_http_creates_draft_and_replays_receipt(own_template_http):
+    c = own_template_http
+    body = c.initial_template
+    before = snapshot(c)
+    missing_key = await call(c, "POST", PREFIX, body=body)
+    assert missing_key.status_code == 422, missing_key.text
+    assert snapshot(c) == before
+
+    created = await call(c, "POST", PREFIX, body=body, key="new-template")
+    assert created.status_code == 201, created.text
+    assert created.headers["cache-control"] == "private, no-store"
+    data = created.json()["data"]
+    assert data["status"] == "DRAFT" and data["version"] == 1
+    assert data["version_row_version"] == data["template_row_version"] == 1
+    assert data["code"] == body["code"] and data["tenant_id"] == str(c.tenant)
+    path = f'{PREFIX}/{data["template_id"]}/drafts/{data["version_id"]}'
+    draft = await call(c, "GET", path)
+    assert draft.status_code == 200, draft.text
+    assert draft.json()["data"]["definition"]["sections"] == []
+
+    after = snapshot(c)
+    replay = await call(c, "POST", PREFIX, body=body, key="new-template")
+    assert replay.status_code == 201 and replay.json()["data"] == data
+    mismatch = await call(c, "POST", PREFIX, body=body | {"title": "Other"}, key="new-template")
+    assert mismatch.status_code == 409 and mismatch.json()["error"]["code"] == "IDEMPOTENCY_KEY_REUSED"
+    duplicate = await call(c, "POST", PREFIX, body=body, key="other-template")
+    assert duplicate.status_code == 409
+    assert snapshot(c) == after
+
+
+@pytest.mark.asyncio
+async def test_draft_list_reopens_new_templates_without_changing_published_list(own_template_http):
+    c = own_template_http
+    path = PREFIX + "/drafts"
+    empty = await call(c, "GET", path)
+    assert empty.status_code == 200 and empty.json()["data"] == []
+
+    created = []
+    for code in ("OWN_FIRST", "OWN_SECOND"):
+        response = await call(c, "POST", PREFIX, body=c.initial_template | {"code": code}, key=code)
+        assert response.status_code == 201, response.text
+        created.append(response.json()["data"])
+    created.sort(key=lambda item: item["version_id"])
+
+    before, commits = snapshot(c), c.session.commits
+    page = await call(c, "GET", path + "?limit=1")
+    assert page.status_code == 200, page.text
+    assert page.headers["cache-control"] == "private, no-store"
+    first = page.json()["data"][0]
+    assert first["version_id"] == created[0]["version_id"] and first["status"] == "DRAFT"
+    assert first["template_id"] == created[0]["template_id"] and first["title"] == c.initial_template["title"]
+    cursor = page.json()["meta"]["next_after_version_id"]
+    assert cursor == first["version_id"]
+    second = await call(c, "GET", path + f"?limit=1&after_version_id={cursor}")
+    assert second.status_code == 200, second.text
+    assert [item["version_id"] for item in second.json()["data"]] == [created[1]["version_id"]]
+    assert second.json()["meta"]["next_after_version_id"] is None
+
+    published = await call(c, "GET", PREFIX)
+    assert published.status_code == 200, published.text
+    assert [item["template_id"] for item in published.json()["data"]] == [str(c.base.template_id)]
+    assert snapshot(c) == before and c.session.commits == commits
+    invalid = await call(c, "GET", path + "?limit=1&limit=2")
+    assert invalid.status_code == 422
+    c.grant.role, c.grant.scope_type = "OBSERVER", "project"
+    denied = await call(c, "GET", path)
+    assert denied.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_initial_template_receipt_failure_rolls_back_creation_and_audit(own_template_http):
+    c = own_template_http
+    c.fail_complete = "error"
+    before, commits = snapshot(c), c.session.commits
+    response = await call(c, "POST", PREFIX, body=c.initial_template, key="failed-template")
+    assert response.status_code == 500 and response.json()["error"]["code"] == "internal_error"
+    assert snapshot(c) == before and c.session.commits == commits
 
 
 @pytest.mark.asyncio

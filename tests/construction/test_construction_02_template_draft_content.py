@@ -1,9 +1,10 @@
 """Draft reads and header edits with local SQLite and mandatory audit."""
 import asyncio
 from copy import deepcopy
+from decimal import Decimal
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy.dialects import postgresql
@@ -22,14 +23,63 @@ from services.construction.construction_foundation import ConstructionRowVersion
 from services.construction.construction_onboarding import (
     ConstructionOnboardingOperationError as Operation,
     ConstructionOnboardingValidationError as Validation,
+    ConstructionOnboardingStateConflictError as Conflict,
 )
 from services.construction.construction_permissions import (
     ConstructionPermissionDeniedError, ConstructionScopeDeniedError,
 )
+from services.construction.construction_organization_template_definitions import (
+    validate_organization_template_definition,
+)
+from test_construction_02_starter_template_catalog import definition
 from test_construction_02_template_drafts import (
     case, onboarding, catalog_case, copy_case, read_case, drafts,
     begin, create, create_copy, snapshot,
 )
+
+
+@pytest.mark.parametrize(("answers", "area_visible", "detail_visible"), [
+    ({"DEMO_GATE": "YES", "AREA": 0, "FLAG": False}, True, True),
+    ({"DEMO_GATE": "YES", "AREA": "1.2500", "FLAG": False}, True, True),
+    ({"DEMO_GATE": "YES", "AREA": "2", "PICK": ["A"], "FLAG": False}, True, True),
+    ({"DEMO_GATE": "YES", "AREA": "3", "PICK": ["A"], "FLAG": False}, True, False),
+    ({"DEMO_GATE": "YES", "AREA": "0", "FLAG": 0}, True, False),
+    ({"DEMO_GATE": "YES"}, True, False),
+    ({"DEMO_GATE": "NO", "AREA": "0", "PICK": ["A"], "FLAG": False}, False, False),
+    ({"DEMO_GATE": "NEEDS_CLARIFICATION", "AREA": "0", "FLAG": False}, False, False),
+])
+def test_conditional_visibility_controls_required_flags(answers, area_visible, detail_visible):
+    raw = definition()
+    raw["labels"]["en"].update(pick="Pick", flag="Flag", detail="Detail", option_a="Option A")
+    checks = (
+        ("PICK", "MULTI_CHOICE", {"question_code": "AREA", "operator": "IS_SET"}),
+        ("FLAG", "BOOLEAN", {"any": [
+            {"question_code": "AREA", "operator": "IN", "value": ["0.000", "1.25"]},
+            {"question_code": "PICK", "operator": "CONTAINS", "value": "A"},
+        ]}),
+        ("DETAIL", "TEXT", {"all": [
+            {"question_code": "FLAG", "operator": "EQ", "value": False},
+            {"question_code": "AREA", "operator": "NE", "value": "3"},
+        ]}),
+    )
+    for order, (code, kind, rule) in enumerate(checks, start=30):
+        body = dict(code=code, question_type=kind, label_key=code.lower(),
+                    required=True, active=True, sort_order=order, show_if=rule)
+        if code == "PICK":
+            body["options"] = [{"value": "A", "label_key": "option_a"}]
+        raw["sections"][0]["questions"].append(body)
+
+    template = validate_organization_template_definition(raw, source_language="en")
+    states = {item.code: item for item in template.question_visibility(answers)}
+    assert states["AREA"].visible is states["AREA"].required is area_visible
+    assert states["DETAIL"].visible is states["DETAIL"].required is detail_visible
+    assert states["DEMO_GATE"].visible is states["DEMO_GATE"].required is True
+
+    raw["sections"][0]["active"] = False
+    disabled = validate_organization_template_definition(raw, source_language="en")
+    states = {item.code: item for item in disabled.question_visibility(answers)}
+    assert all(not states[code].visible and not states[code].required
+               for code in ("DEMO_GATE", "AREA", "PICK", "FLAG", "DETAIL"))
 
 
 @pytest.fixture
@@ -66,6 +116,67 @@ def renamed(state):
     labels = deepcopy(state.definition.payload()["labels"])
     labels[state.source_language]["title"] = "Organization template"
     return {"labels": labels}
+
+
+async def create_own_template(c, **options):
+    begin(c)
+    return await c.content.create_template(**({
+        "actor": c.actor, "code": "OWN_SURVEY", "source_language": "uk",
+        "title": "Own survey template", "description": "Organization survey",
+        "trace_id": "own-template-test",
+    } | options))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["OWNER", "ADMIN"])
+async def test_create_own_template_uses_first_empty_draft(editable, monkeypatch, role):
+    c = editable
+    c.grant.role = role
+    monkeypatch.setattr(c.content_repo, "_identity_insert", c.copy_repo._identity_insert)
+    before, commits = snapshot(c), c.session.commits
+    created = await create_own_template(c)
+    assert created.tenant_id == c.tenant and created.created_by == c.user
+    assert created.version == created.version_row_version == created.template_row_version == 1
+    assert created.status == "DRAFT" and created.source_starter_version_id is None
+    assert created.title == "Own survey template" and created.description == "Organization survey"
+    assert created.sections == () and c.session.commits == commits + 1
+    actual = await read(c, template_id=created.template_id, version_id=created.version_id)
+    assert actual == created
+    after = snapshot(c)
+    assert len(after[0]) == len(before[0]) + 1 and len(after[1]) == len(before[1]) + 1
+    assert after[2:7] == before[2:7] and len(after[-1]) == len(before[-1]) + 1
+    audit = c.events.create_event.await_args.kwargs
+    assert audit["entity_id"] == created.template_id
+    assert audit["payload"]["operation"] == "create_template"
+    assert audit["payload"]["template_version_id"] == str(created.version_id)
+
+    with pytest.raises(Conflict):
+        await create_own_template(c)
+    assert snapshot(c) == after
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["audit", "revoked", "forbidden", "title"])
+async def test_create_own_template_rolls_back_on_failure(editable, monkeypatch, failure):
+    c = editable
+    monkeypatch.setattr(c.content_repo, "_identity_insert", c.copy_repo._identity_insert)
+    before, commits = snapshot(c), c.session.commits
+    options = {}
+    if failure == "audit":
+        c.fail_audit = True
+        error = Operation
+    elif failure == "revoked":
+        c.after_audit = lambda: setattr(c, "membership", False)
+        error = (ConstructionPermissionDeniedError, ConstructionScopeDeniedError)
+    elif failure == "forbidden":
+        c.grant.role, c.grant.scope_type = "OBSERVER", "project"
+        error = (ConstructionPermissionDeniedError, ConstructionScopeDeniedError)
+    else:
+        options["title"] = ""
+        error = Validation
+    with pytest.raises(error):
+        await create_own_template(c, **options)
+    assert snapshot(c) == before and c.session.commits == commits
 
 
 @pytest.mark.asyncio
@@ -309,3 +420,174 @@ def test_factory_binds_one_session_without_opening_connections(editable):
     assert service.repository.session is c.session
     assert service.authorizer.session is c.session
     assert service.authorizer.verifier is None
+
+
+@pytest.mark.parametrize("area,flag,expected", [
+    ("0", False, False),
+    ("5.0000000000000000000000000001", False, False),
+    ("5", 0, False),
+    (True, False, False),
+    (Decimal("NaN"), False, False),
+    (Decimal("0.0000000000000000000000000001"), False, True),
+    ("5.0000", True, True),
+])
+def test_invalid_numeric_and_boolean_answers_do_not_trigger_template_conditions(area, flag, expected):
+    raw = definition()
+    section = raw["sections"][0]
+    section["questions"][1]["input_schema"]["exclusiveMinimum"] = "0"
+    section["questions"][1]["validation_schema"]["maximum"] = "5"
+    section["questions"].extend((
+        dict(code="FLAG", question_type="BOOLEAN", label_key="gate", active=True, required=False, sort_order=30),
+        dict(code="FOLLOWUP", question_type="TEXT", label_key="area", active=True, required=True, sort_order=40,
+             show_if={"all": [
+                 {"question_code": "AREA", "operator": "IS_SET"},
+                 {"question_code": "FLAG", "operator": "IS_SET"},
+             ]}),
+    ))
+    template = validate_organization_template_definition(raw, source_language="en")
+    visibility = {item.code: item for item in template.question_visibility({
+        "DEMO_GATE": "YES", "AREA": area, "FLAG": flag,
+    })}
+    assert visibility["AREA"].required
+    assert visibility["FOLLOWUP"].visible is visibility["FOLLOWUP"].required is expected
+
+# CON_038_SURVEY_NUMERIC_AND_BOOLEAN_ANSWERS_V1
+
+
+@pytest.mark.parametrize("kind,value,options,schema,expected", [
+    ("TEXT", "A1234", (), {"maxLength": 4}, False),
+    ("TEXT", "ABCD", (), {"pattern": "^[A-Z]+$", "maxLength": 4}, True),
+    ("TEXT", "AB1", (), {"pattern": "^[A-Z]+$"}, False),
+    ("TEXT", "AB", (), {"pattern": "("}, False),
+    ("TEXT", "  ", (), {}, False),
+    ("SINGLE_CHOICE", "WRONG", ("A", "B"), {}, False),
+    ("SINGLE_CHOICE", "A", ("A", "B"), {}, True),
+    ("MULTI_CHOICE", ["A", "WRONG"], ("A", "B"), {}, False),
+    ("MULTI_CHOICE", ["A", "A"], ("A", "B"), {}, False),
+    ("MULTI_CHOICE", [], ("A", "B"), {}, False),
+    ("MULTI_CHOICE", ["A", "B"], ("A", "B"), {"minItems": 2, "maxItems": 2}, True),
+    ("MULTI_CHOICE", ["A"], ("A", "B"), {"minItems": 2}, False),
+    ("DATE", "2026-02-29", (), {}, False),
+    ("DATE", "2028-02-29", (), {}, True),
+    ("ELEMENT", "WALL", (), {}, False),
+    ("ELEMENT", uuid4(), (), {}, True),
+])
+def test_template_conditions_use_only_valid_typed_answers(kind, value, options, schema, expected):
+    raw = definition()
+    raw["sections"][0]["questions"].extend((
+        dict(code="TYPED_ANSWER", question_type=kind, label_key="area",
+             active=True, required=False, sort_order=30, validation_schema=schema,
+             options=[{"value": option, "label_key": "yes"} for option in options]),
+        dict(code="FOLLOWUP", question_type="TEXT", label_key="area",
+             active=True, required=True, sort_order=40,
+             show_if={"question_code": "TYPED_ANSWER", "operator": "IS_SET"}),
+    ))
+    template = validate_organization_template_definition(raw, source_language="en")
+    result = {item.code: item for item in template.question_visibility({
+        "DEMO_GATE": "YES", "TYPED_ANSWER": value,
+    })}
+    assert result["FOLLOWUP"].visible is result["FOLLOWUP"].required is expected
+
+# CON_038_TEXT_DATE_CHOICE_ELEMENT_ANSWERS_V1
+
+
+@pytest.mark.parametrize("kind,value,schema,photo_policy,expected", [
+    ("NUMBER", "5.2500000000000000001", {"type": "string", "format": "decimal"}, "NONE", True),
+    ("NUMBER", "5", {"type": "integer"}, "NONE", True),
+    ("NUMBER", "5.25", {"type": "integer"}, "NONE", False),
+    ("TEXT", "2026-12-09T10:00:00", {"format": "date-time"}, "NONE", False),
+    ("TEXT", "2026-12-09T10:00:00Z", {"format": "date-time"}, "NONE", True),
+    ("TEXT", "2026-12-09 10:00:00Z", {"format": "date-time"}, "NONE", False),
+    ("TEXT", "not an id", {"format": "uuid"}, "NONE", False),
+    ("PHOTO", False, {}, "OPTIONAL", False),
+    ("PHOTO", "unverified text", {}, "OPTIONAL", False),
+    ("PHOTO", [], {}, "OPTIONAL", False),
+    ("PHOTO", str(UUID(int=400)), {"type": "string", "format": "uuid"}, "OPTIONAL", True),
+    ("PHOTO", {"width": 1, "extra": True}, {
+        "type": "object", "properties": {"width": {"type": "integer", "minimum": 1}},
+        "required": ["width"], "additionalProperties": False,
+    }, "OPTIONAL", False),
+    ("PHOTO", {}, {
+        "type": "object", "properties": {"width": {"type": "integer"}},
+        "required": ["width"],
+    }, "OPTIONAL", False),
+    ("PHOTO", {"width": False}, {
+        "type": "object", "properties": {"width": {"type": "integer"}},
+        "required": ["width"],
+    }, "OPTIONAL", False),
+    ("PHOTO", [{"width": 0}], {
+        "type": "array", "items": {
+            "type": "object", "properties": {"width": {"type": "integer", "minimum": 1}},
+            "required": ["width"], "additionalProperties": False,
+        },
+    }, "OPTIONAL", False),
+    ("PHOTO", [{"width": 2}], {
+        "type": "array", "items": {
+            "type": "object", "properties": {"width": {"type": "integer", "minimum": 1}},
+            "required": ["width"], "additionalProperties": False,
+        },
+    }, "OPTIONAL", True),
+])
+def test_template_answer_schema_applies_type_format_and_nested_properties(kind, value, schema, photo_policy, expected):
+    raw = definition()
+    raw["sections"][0]["questions"].extend((
+        dict(code="SCHEMA_ANSWER", question_type=kind, label_key="area",
+             active=True, required=False, sort_order=30, validation_schema=schema, photo_policy=photo_policy),
+        dict(code="SCHEMA_FOLLOWUP", question_type="TEXT", label_key="area",
+             active=True, required=True, sort_order=40,
+             show_if={"question_code": "SCHEMA_ANSWER", "operator": "IS_SET"}),
+    ))
+    template = validate_organization_template_definition(raw, source_language="en")
+    result = {item.code: item for item in template.question_visibility({
+        "DEMO_GATE": "YES", "SCHEMA_ANSWER": value,
+    })}
+    assert result["SCHEMA_FOLLOWUP"].visible is result["SCHEMA_FOLLOWUP"].required is expected
+
+# CON_038_ANSWER_SCHEMA_SHAPE_AND_FORMAT_V1
+
+
+@pytest.mark.parametrize(("gate_answer", "shows_fields"), [
+    ("YES", True),
+    ("NO", False),
+    ("NEEDS_CLARIFICATION", False),
+    (None, False),
+    ("UNKNOWN", False),
+    (True, False),
+])
+def test_phase_confirmation_controls_unconditional_fields_and_hides_stale_answers(
+    gate_answer, shows_fields,
+):
+    raw = definition()
+    demolition, painting = raw["sections"]
+    demolition["questions"].append(dict(
+        code="DEMOLITION_FACT", question_type="TEXT", label_key="area",
+        required=True, active=True, sort_order=30,
+    ))
+    painting["questions"].extend((
+        dict(
+            code="PAINT_FACT", question_type="TEXT", label_key="area",
+            required=True, active=True, sort_order=20,
+        ),
+        dict(
+            code="PAINT_FOLLOWUP", question_type="TEXT", label_key="area",
+            required=True, active=True, sort_order=30,
+            show_if={"question_code": "DEMOLITION_FACT", "operator": "IS_SET"},
+        ),
+    ))
+
+    template = validate_organization_template_definition(raw, source_language="en")
+    answers = {"DEMOLITION_FACT": "Previously entered detail", "PAINT_GATE": "YES"}
+    if gate_answer is not None:
+        answers["DEMO_GATE"] = gate_answer
+    states = {item.code: item for item in template.question_visibility(answers)}
+
+    assert states["DEMO_GATE"].visible is states["DEMO_GATE"].required is True
+    assert states["PAINT_GATE"].visible is states["PAINT_GATE"].required is True
+    assert states["DEMOLITION_FACT"].visible is states["DEMOLITION_FACT"].required is shows_fields
+    assert states["AREA"].visible is states["AREA"].required is shows_fields
+    assert states["PAINT_FACT"].visible is states["PAINT_FACT"].required is True
+    assert states["PAINT_FOLLOWUP"].visible is states["PAINT_FOLLOWUP"].required is shows_fields
+
+# CON_038_REQUIRE_PHASE_CONFIRMATION_V1
+
+# CON_038_PHOTO_ANSWER_SHAPE_V1

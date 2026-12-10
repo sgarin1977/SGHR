@@ -1,4 +1,5 @@
 """Versioned organization work-type branches with exact immutable source data."""
+from datetime import timedelta
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
@@ -108,3 +109,55 @@ async def test_revision_and_parameter_copies_roll_back_with_audit(publication, f
     assert remaining["id"] == base.version_id and remaining["status"] == "PUBLISHED"
     assert parameter["organization_work_type_version_id"] == base.version_id
     assert len(audits) == c.session.commits == 2
+
+
+@pytest.mark.asyncio
+async def test_current_organization_work_type_uses_exact_published_contract(publication):
+    c = publication
+    first = await create(c, payload())
+    await publish(c, first)
+    as_of = c.now
+    second = await branch(c, first)
+    await edit(c, second, fields={"name": "Next published name"})
+    lookup = {"tenant_id": c.tenant, "work_type_id": first.work_type_id}
+
+    current = await c.org_repo.read_latest_published_version(**lookup, as_of=as_of)
+    assert (current[1]["id"], current[1]["version"]) == (first.version_id, 1)
+    assert await c.org_repo.read_published_version(**lookup, version_id=second.version_id, as_of=as_of) is None
+    await c.session.rollback()
+
+    c.now = as_of + timedelta(days=1)
+    await publish(c, second, 2)
+    third = await branch(c, second)
+    commits = c.session.commits
+    audit_count = c.events.create_event.await_count
+
+    still_first = await c.org_repo.read_latest_published_version(**lookup, as_of=as_of)
+    assert still_first == current
+    selected = await c.org_repo.read_latest_published_version(**lookup, as_of=c.now)
+    assert selected[1]["id"] == second.version_id and selected[1]["id"] != third.version_id
+    assert selected[1]["name"] == "Next published name"
+    parameter, = selected[2]
+    assert parameter["organization_work_type_version_id"] == second.version_id
+    pinned = await c.org_repo.read_published_version(**lookup, version_id=first.version_id, as_of=c.now)
+    assert pinned == current
+    assert await c.org_repo.read_latest_published_version(
+        tenant_id=c.foreign, work_type_id=first.work_type_id, as_of=c.now,
+    ) is None
+    assert await c.org_repo.read_published_version(
+        tenant_id=c.tenant, work_type_id=uuid4(), version_id=first.version_id, as_of=c.now,
+    ) is None
+    assert (c.session.commits, c.events.create_event.await_count) == (commits, audit_count)
+
+
+@pytest.mark.asyncio
+async def test_current_organization_work_type_omits_inactive_roots(publication):
+    c = publication
+    inactive = await create(c, payload(active=False))
+    await publish(c, inactive)
+    lookup = {"tenant_id": c.tenant, "work_type_id": inactive.work_type_id, "as_of": c.now}
+    assert await c.org_repo.read_latest_published_version(**lookup) is None
+    historical = await c.org_repo.read_published_version(**lookup, version_id=inactive.version_id)
+    assert historical[1]["id"] == inactive.version_id
+
+# CON_039J_ORGANIZATION_CURRENT_PUBLICATION_V1

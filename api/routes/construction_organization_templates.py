@@ -30,6 +30,7 @@ from services.construction.construction_organization_templates import (
     OrganizationTemplateCursor as Cursor,
     OrganizationTemplatePage as Page,
     OrganizationTemplateSummary as Summary,
+    OrganizationTemplateDraftSummary as DraftSummary,
     OrganizationTemplateVersionState as VersionState,
     OrganizationTemplateSectionReference as SectionReference,
     OrganizationTemplateQuestionReference as QuestionReference,
@@ -117,6 +118,27 @@ class OrganizationTemplateListMeta(Closed):
 class OrganizationTemplateListEnvelope(Closed):
     data: list[OrganizationTemplateSummaryData]
     meta: OrganizationTemplateListMeta
+    request_id: StrictStr = Field(min_length=1)
+
+
+class OrganizationTemplateDraftSummaryData(Closed):
+    tenant_id: UUID
+    template_id: UUID
+    version_id: UUID
+    code: StrictStr = Field(pattern=r"^[A-Z][A-Z0-9_]{0,63}$")
+    version: int = Field(strict=True, ge=1, le=2**31 - 1)
+    status: Literal["DRAFT"]
+    source_language: StrictStr = Field(pattern=r"^[A-Za-z0-9_-]{1,10}$")
+    title: StrictStr = Field(min_length=1, max_length=120)
+
+
+class OrganizationTemplateDraftListMeta(Closed):
+    next_after_version_id: UUID | None
+
+
+class OrganizationTemplateDraftListEnvelope(Closed):
+    data: list[OrganizationTemplateDraftSummaryData]
+    meta: OrganizationTemplateDraftListMeta
     request_id: StrictStr = Field(min_length=1)
 
 
@@ -338,6 +360,40 @@ async def list_organization_templates(
     no_store(response)
     return success_envelope(
         data=data, meta=meta, request_id=request.state.request_id)
+
+
+@router.get(
+    "/drafts", response_model=OrganizationTemplateDraftListEnvelope,
+    dependencies=[Depends(permission)],
+    description="List editable organization template drafts in bounded pages.",
+)
+async def list_organization_template_drafts(
+    request: Request, response: Response,
+    limit: int = Query(default=20, ge=1, le=100),
+    after_version_id: UUID | None = Query(default=None),
+    actor=Depends(get_current_actor),
+    service=Depends(get_organization_template_service),
+):
+    try:
+        if (
+            set(request.query_params) - {"limit", "after_version_id"}
+            or any(len(request.query_params.getlist(name)) != 1 for name in request.query_params)
+        ):
+            raise Validation("Invalid draft list query.")
+        items, next_after = await service.list_drafts(
+            actor=actor, limit=limit, after_version_id=after_version_id,
+        )
+        data = []
+        for item in items:
+            if not isinstance(item, DraftSummary) or item.tenant_id != actor.tenant_id:
+                raise ValueError("Draft page response context differs.")
+            data.append(OrganizationTemplateDraftSummaryData(**asdict(item), status="DRAFT"))
+    except Exception as error:
+        raise operation_error(error) from None
+    no_store(response)
+    return success_envelope(
+        data=data, meta={"next_after_version_id": next_after}, request_id=request.state.request_id,
+    )
 
 
 @router.get(

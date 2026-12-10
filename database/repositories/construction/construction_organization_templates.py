@@ -69,6 +69,18 @@ class ConstructionOrganizationTemplateRepository:
         )).mappings().all()
         return tuple(dict(row) for row in rows)
 
+    async def list_drafts(self, *, tenant_id, limit, after_version_id=None):
+        if type(limit) is not int or not 1 <= limit <= 101:
+            raise ValueError("Organization template query must be bounded.")
+        t, v = self.templates, self.versions
+        query = select(*self._columns()).select_from(self._join()).where(
+            t.c.tenant_id == tenant_id, v.c.tenant_id == tenant_id, v.c.status == "DRAFT",
+        )
+        if after_version_id is not None:
+            query = query.where(v.c.id > after_version_id)
+        rows = (await self.session.execute(query.order_by(v.c.id).limit(limit))).mappings().all()
+        return tuple(dict(row) for row in rows)
+
     async def get_content(self, *, tenant_id, version_id):
         result = {}
         for name, table, maximum, ordering in (

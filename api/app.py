@@ -140,6 +140,8 @@ from api.routes.construction_access_issuance import router as construction_acces
 from api.routes.construction_team_block import router as construction_team_block_router
 
 from api.routes.construction_project_read import router as construction_project_read_router
+from api.routes.construction_work_type_search import router as construction_work_type_search_router
+from api.routes.construction_work_type_commercial_mappings import router as construction_work_type_commercial_mappings_router
 from api.routes.construction_project_patch import router as construction_project_patch_router
 from api.routes.construction_project_catalog import router as construction_project_catalog_router
 from api.routes.construction_project_areas import router as construction_project_areas_router
@@ -381,6 +383,8 @@ def create_app() -> FastAPI:
         tags=["Construction"],
     )
     application.include_router(construction_project_read_router, prefix=API_PREFIX, tags=['Construction'])
+    application.include_router(construction_work_type_search_router, prefix=API_PREFIX, tags=['Construction'])
+    application.include_router(construction_work_type_commercial_mappings_router, prefix=API_PREFIX, tags=["Construction settings"])
     application.include_router(construction_project_patch_router, prefix=API_PREFIX, tags=['Construction'])
     application.include_router(construction_project_catalog_router, prefix=API_PREFIX, tags=['Construction'])
     application.include_router(construction_project_areas_router, prefix=API_PREFIX, tags=['Construction'])

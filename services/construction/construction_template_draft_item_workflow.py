@@ -16,7 +16,7 @@ from services.construction.construction_starter_template_definitions import (
     _walk, MAX_BYTES,
 )
 from services.construction.construction_organization_templates import (
-    SECTION_FIELDS, QUESTION_FIELDS, UUID_QUESTION_FIELDS,
+    SECTION_CONTENT_FIELDS, QUESTION_FIELDS, UUID_QUESTION_FIELDS,
 )
 from services.construction.construction_template_draft_items import (
     ConstructionTemplateDraftItemService, UNSET,
@@ -58,7 +58,7 @@ def _uuid(value):
 
 def normalize_item_request(*, kind, fields, labels=UNSET):
     allowed = (
-        set(SECTION_FIELDS) if kind == "SECTION"
+        set(SECTION_CONTENT_FIELDS) if kind == "SECTION"
         else set(QUESTION_FIELDS) if kind == "QUESTION"
         else None
     )
@@ -221,3 +221,5 @@ def build_construction_template_draft_item_workflow(
             session=session, now_provider=now_provider),
         idempotency_service=build_api_idempotency_service(
             session, encryption_key=idempotency_encryption_key))
+
+# CON_039A_DRAFT_PHASE_POSITION_V1

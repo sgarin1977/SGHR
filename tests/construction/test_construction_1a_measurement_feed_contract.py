@@ -116,5 +116,14 @@ def test_contract_has_no_runtime_route_or_surrogate_measurement_table():
     assert MEASUREMENT_FEED_PATH not in app.openapi()['paths']
     assert not any(getattr(route, 'path', None) == MEASUREMENT_FEED_PATH for route in app.routes)
     assert set(Base.metadata.tables) == before
-    assert not any('measurement' in name for name in before)
+    template_tables = {
+        'construction_starter_measurement_templates',
+        'construction_starter_measurement_template_versions',
+        'construction_measurement_templates',
+        'construction_measurement_template_versions',
+        'construction_measurement_template_sections',
+        'construction_measurement_template_questions',
+    }
+    measurement_tables = {name for name in before if 'measurement' in name}
+    assert not (measurement_tables - template_tables)
     assert set(document['paths']) == {MEASUREMENT_FEED_PATH}

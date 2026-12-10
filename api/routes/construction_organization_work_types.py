@@ -464,20 +464,34 @@ async def publish_work_type_draft(
 )
 async def read_published_work_type_version(
     work_type_id: UUID, version_id: UUID, request: Request, response: Response,
+    include_translations: Literal["true", "false"] = Query(default="false"),
     actor=Depends(get_current_actor), service=Depends(get_draft_service),
 ):
     try:
-        no_query(request)
-        result = await service.read_published_version(actor=actor, work_type_id=work_type_id, version_id=version_id)
+        if set(request.query_params) - {"include_translations"} or len(
+            request.query_params.getlist("include_translations")
+        ) > 1:
+            raise ConstructionOnboardingValidationError("Invalid work-type version translation selector.")
+        result = await service.read_published_version(
+            actor=actor, work_type_id=work_type_id, version_id=version_id,
+            include_translations=include_translations == "true",
+        )
         if (result.work_type.id, result.version.id) != (work_type_id, version_id):
             raise ValueError("Requested published work-type version differs.")
         data = OrganizationWorkTypePublishedData(
             work_type=result.work_type, version=result.version, parameters=result.parameters,
         )
+        meta = {}
+        if result.localized_name is not None or result.localized_parameters:
+            meta["localized"] = {
+                "language": actor.language_code,
+                "name": result.localized_name,
+                "parameters": result.localized_parameters,
+            }
     except Exception as error:
         raise operation_error(error) from None
     no_store(response)
-    return success_envelope(data=data, request_id=request.state.request_id)
+    return success_envelope(data=data, meta=meta, request_id=request.state.request_id)
 
 
 @router.post(

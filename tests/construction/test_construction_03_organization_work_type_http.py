@@ -1,7 +1,9 @@
 """Registered HTTP create and exact read for organization work-type drafts."""
 from datetime import datetime, timedelta
+from hashlib import sha256
 from types import SimpleNamespace
-from uuid import uuid4
+from unittest.mock import AsyncMock
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
@@ -14,6 +16,7 @@ from api.errors import ApiHttpError
 from api.routes import construction_organization_work_types as routes
 from api.routes.construction import get_construction_scoped_session
 from services.api_rate_limits import ApiRequestRateLimitExceededError
+from services.construction.construction_content_translation import ConstructionContentTranslator
 from services.module_access import ModuleDisabledError, SuiteDisabledError
 from test_construction_02_onboarding_progress import onboarding
 from test_construction_02_tax_profiles import LocalUTC, case
@@ -200,7 +203,7 @@ def test_registered_openapi_exact_routes_and_row_versions():
     published = schema["paths"][PATH + "/{work_type_id}/versions/{version_id}"]["get"]
     assert {"200", "404", "429"} <= set(published["responses"])
     assert {(p["in"], p["name"]) for p in published["parameters"]} == {
-        ("path", "work_type_id"), ("path", "version_id"),
+        ("path", "work_type_id"), ("path", "version_id"), ("query", "include_translations"),
     }
     detail = schema["paths"][PATH + "/{work_type_id}/drafts/{version_id}"]["get"]
     patch = schema["paths"][PATH + "/{work_type_id}/drafts/{version_id}"]["patch"]
@@ -572,6 +575,84 @@ async def published_base_for_revision(c):
     )
     assert response.status_code == 200, response.text
     return response.json()["data"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cache_mode", ["verified", "automatic", "foreign"])
+async def test_published_work_type_translation_uses_organization_sources(publication_http, cache_mode):
+    c = publication_http
+    state = await published_base_for_revision(c)
+    path = f"/{state['work_type_id']}/versions/{state['version_id']}"
+    c.actor.language_code = "pl"
+    stored = {}
+
+    async def get(*, tenant_id, key, for_update=False):
+        assert tenant_id == c.actor.tenant_id
+        assert (key.source_language, key.target_language, key.source_version) == ("en", "pl", 1)
+        if key.field_name == "name":
+            assert key.entity_type == "construction.organization_work_type_version"
+            assert key.entity_id == UUID(state["version_id"])
+            original, translated = "Wall coating", "Powłoka ścienna"
+        else:
+            assert key.field_name == "label"
+            assert key.entity_type == "construction.organization_work_type_parameter"
+            assert key.entity_id == UUID(canonical["parameters"][0]["id"])
+            original, translated = "LENGTH", "Długość"
+        assert key.source_text_hash == sha256(original.encode()).hexdigest()
+        if cache_mode == "automatic":
+            return stored.get(key)
+        return {
+            **vars(key), "tenant_id": c.foreign if cache_mode == "foreign" else tenant_id,
+            "translated_text": translated, "translation_status": "VERIFIED",
+            "translated_at": c.now, "reviewed_by": None,
+        }
+
+    async def save(*, tenant_id, record, as_of):
+        assert tenant_id == c.actor.tenant_id and as_of == c.now
+        result = {
+            **vars(record.key), "tenant_id": tenant_id, "translated_text": record.translated_text,
+            "translation_status": record.translation_status.value,
+            "translated_at": record.translated_at, "reviewed_by": None,
+        }
+        stored[record.key] = result
+        return result
+
+    async def translate(*, text, source_language, target_language):
+        assert (source_language, target_language) == ("en", "pl")
+        return {"Wall coating": "Powłoka ścienna", "LENGTH": "Długość"}[text]
+
+    cache = SimpleNamespace(
+        session=c.session, get_exact=AsyncMock(side_effect=get), insert_automatic=AsyncMock(side_effect=save),
+    )
+    provider = SimpleNamespace(translate=AsyncMock(side_effect=translate))
+    c.org_service.translation_repository = cache
+    c.org_service.translator_factory = lambda: ConstructionContentTranslator(
+        provider=provider, now_provider=lambda: c.now,
+    )
+    before = c.session.commits
+    plain = await call(c, "GET", path=path)
+    assert plain.status_code == 200, plain.text
+    canonical = plain.json()["data"]
+    assert plain.json()["meta"] == {}
+    cache.get_exact.assert_not_awaited()
+
+    result = await call(c, "GET", path=path, params={"include_translations": "true"})
+    if cache_mode == "foreign":
+        assert result.status_code == 500, result.text
+        provider.translate.assert_not_awaited()
+        assert c.session.commits == before
+        return
+    assert result.status_code == 200, result.text
+    assert result.json()["data"] == canonical
+    expected = {"localized": {
+        "language": "pl", "name": "Powłoka ścienna", "parameters": {"LENGTH": "Długość"},
+    }}
+    assert result.json()["meta"] == expected
+    repeat = await call(c, "GET", path=path, params={"include_translations": "true"})
+    assert repeat.status_code == 200 and repeat.json()["meta"] == expected
+    count = 2 if cache_mode == "automatic" else 0
+    assert provider.translate.await_count == cache.insert_automatic.await_count == count
+    assert c.session.commits == before + (count > 0)
 
 
 @pytest.mark.asyncio

@@ -21,6 +21,9 @@ from services.construction.construction_organization_templates import (
     ConstructionOrganizationTemplateService,
     OrganizationTemplateVersionState,
 )
+from services.construction.construction_starter_template_definitions import (
+    PHASES, validate_survey_schema_for_publication,
+)
 from services.construction.construction_organization_template_definitions import (
     validate_organization_template_definition,
 )
@@ -121,6 +124,8 @@ class ConstructionTemplatePublicationService:
         return count
 
     async def _ready(self, *, actor, state, transaction):
+        if not state.sections:
+            raise Validation("A template needs at least one section before publication.")
         if state.version_row_version == MAX_VERSION:
             raise Operation("Template row version is exhausted.")
         checked = validate_organization_template_definition(
@@ -128,6 +133,15 @@ class ConstructionTemplatePublicationService:
             source_language=state.source_language)
         if checked != state.definition:
             raise Operation("Canonical draft definition differs.")
+        for section in checked.payload()["sections"]:
+            if section["code"] in PHASES and section["code"] != section["work_phase_code"]:
+                raise Validation("A base phase code must match its work phase.")
+            for question in section["questions"]:
+                try:
+                    validate_survey_schema_for_publication(question["input_schema"])
+                    validate_survey_schema_for_publication(question["validation_schema"])
+                except (ValueError, ArithmeticError) as error:
+                    raise Validation(str(error)) from None
         count = await self._bindings(
             actor=actor, definition=checked, transaction=transaction)
         return ConstructionTemplatePublicationReadiness(
@@ -256,6 +270,13 @@ def build_construction_template_publication_service(
     from services.construction.construction_organization_templates import (
         build_construction_organization_template_service,
     )
+    from services.construction.construction_template_work_type_bindings import (
+        ConstructionTemplateWorkTypeBindingValidator,
+    )
+    if binding_validator is None:
+        binding_validator = ConstructionTemplateWorkTypeBindingValidator(
+            session=session, now_provider=now_provider,
+        )
     return ConstructionTemplatePublicationService(
         session=session,
         repository=ConstructionTemplatePublicationRepository(session),
@@ -264,3 +285,5 @@ def build_construction_template_publication_service(
         published_service=build_construction_organization_template_service(
             session=session, now_provider=now_provider),
         binding_validator=binding_validator)
+
+# CON_039C_VALIDATE_PARAMETER_SCHEMAS_AT_PUBLICATION_V1

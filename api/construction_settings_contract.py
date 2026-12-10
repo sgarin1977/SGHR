@@ -144,6 +144,9 @@ def install_settings_openapi_precision(application):
         "OrganizationWorkTypeRevisionData": "work_type_row_version",
         "MasterWorkTypeSettingsPatch": "expected_row_version",
         "MasterWorkTypePreference": "row_version",
+        "CommercialMappingPatchRequest": "expected_row_version",
+        "CommercialMappingUpdatedData": "row_version",
+        "CommercialMappingReadData": "row_version",
     }
     previous_openapi = application.openapi
 
@@ -185,3 +188,7 @@ def install_settings_openapi_precision(application):
 # con_011_row_version_v1
 
 # con_012_currency_settings_v1
+
+# CON_039H_BASE_MAPPING_PATCH_HTTP_V1
+
+# CON_039H_BASE_MAPPING_ADMIN_READ_V1

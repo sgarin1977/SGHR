@@ -1,7 +1,7 @@
 """Registered item PATCH routes using real local domain workflows."""
 from copy import deepcopy
 from unittest.mock import AsyncMock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi import Depends
@@ -13,6 +13,7 @@ from api.routes import construction_template_versions as routes
 from api.routes.construction import get_construction_scoped_session
 from services.api_rate_limits import ApiRequestRateLimitExceededError
 from services.module_access import ModuleDisabledError, SuiteDisabledError
+from services.construction.construction_organization_templates import SECTION_FIELDS
 from services.construction.construction_template_draft_items import (
     ConstructionTemplateDraftItemService,
 )
@@ -124,6 +125,78 @@ async def test_edit_preserves_identity_and_replays_without_second_write(item_htt
     assert event["payload"]["item_id"] == old["id"]
     assert response.headers["Cache-Control"] == "private, no-store"
     assert response.headers["Pragma"] == "no-cache"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("field", "schema", "status"), [
+    ("validation_schema", {"minimum": "5", "exclusiveMaximum": "5"}, 422),
+    ("validation_schema", {"exclusiveMinimum": "5.01", "maximum": "5"}, 422),
+    ("input_schema", {"type": "string", "minLength": 9, "maxLength": 3}, 422),
+    ("validation_schema", {"items": {"minItems": 3, "maxItems": 1}}, 422),
+    ("validation_schema", {"minimum": "0.125", "maximum": "0.125"}, 200),
+])
+async def test_template_readiness_checks_question_schema_ranges(item_http, field, schema, status):
+    c = item_http
+    edited = await patch(c, {field: schema})
+    assert edited.status_code == 200, edited.text
+    state = await current(c)
+    question = state["definition"]["sections"][0]["questions"][1]
+    assert question[field] == schema
+
+    body = {"expected_row_version": state["version_row_version"]}
+    before = snapshot(c)
+    ready = await call(c, "POST", c.path + "/validate", body=body)
+    assert ready.status_code == status, ready.text
+    assert snapshot(c) == before
+    published = await call(c, "POST", c.path + "/publish", body=body, key="publish-schema-bounds")
+    assert published.status_code == status, published.text
+    if status == 422:
+        assert published.json()["error"]["code"] == "validation_error"
+        assert snapshot(c) == before
+        assert (await current(c))["status"] == "DRAFT"
+
+
+@pytest.mark.asyncio
+async def test_base_phase_can_change_display_label_and_active_but_not_identity(item_http):
+    c = item_http
+    section_id = UUID(c.initial["section_references"][0]["id"])
+    sections = c.items.repository.sections
+    c.sync.execute(sections.update().where(sections.c.id == section_id).values(code="DEMOLITION"))
+    c.sync.commit()
+    state = await current(c)
+    labels = deepcopy(state["definition"]["labels"])
+    labels[state["source_language"]]["demo"] = "Removal and preparation"
+    renamed = await patch(c, {"active": False}, kind="SECTION", extra={"labels": labels})
+    assert renamed.status_code == 200, renamed.text
+    state = await current(c)
+    first = state["definition"]["sections"][0]
+    assert first["code"] == first["work_phase_code"] == "DEMOLITION"
+    assert first["active"] is False
+    assert state["definition"]["labels"][state["source_language"]][first["label_key"]] == "Removal and preparation"
+
+    before = snapshot(c)
+    for index, fields in enumerate(({"code": "CUSTOM_DEMO"}, {"work_phase_code": "PAINT_FINISH"})):
+        denied = await patch(c, fields, kind="SECTION", expected=state["version_row_version"], key=f"phase-{index}")
+        assert denied.status_code == 422, denied.text
+        assert snapshot(c) == before
+
+
+@pytest.mark.asyncio
+async def test_readiness_rejects_legacy_draft_using_wrong_base_phase_code(item_http):
+    c = item_http
+    section_id = UUID(c.initial["section_references"][0]["id"])
+    sections = c.items.repository.sections
+    c.sync.execute(sections.update().where(sections.c.id == section_id).values(code="PAINT_FINISH"))
+    c.sync.commit()
+    state = await current(c)
+    assert state["definition"]["sections"][0]["work_phase_code"] == "DEMOLITION"
+    before = snapshot(c)
+
+    result = await call(c, "POST", c.path + "/validate", body={
+        "expected_row_version": state["version_row_version"],
+    })
+    assert result.status_code == 422, result.text
+    assert snapshot(c) == before
 
 
 @pytest.mark.asyncio
@@ -387,7 +460,10 @@ async def test_wire_openapi_has_both_routes_and_exact_version_bounds(item_http):
         "{template_id}/drafts/{version_id}/")
     schemas = document["components"]["schemas"]
     for segment, title, allowed in (
-        ("sections", "TemplateDraftSectionPatchRequest", routes.SECTION_FIELDS),
+        (
+            "sections", "TemplateDraftSectionPatchRequest",
+            (*SECTION_FIELDS, "after_base_phase_code"),
+        ),
         ("questions", "TemplateDraftQuestionPatchRequest", routes.QUESTION_FIELDS),
     ):
         operation = document["paths"][prefix + segment + "/{item_id}"]["patch"]

@@ -21,7 +21,7 @@ from services.construction.construction_template_draft_content import (
     _state,
 )
 from services.construction.construction_organization_templates import (
-    SECTION_FIELDS, QUESTION_FIELDS, UUID_QUESTION_FIELDS,
+    SECTION_CONTENT_FIELDS, QUESTION_FIELDS, UUID_QUESTION_FIELDS,
 )
 from services.construction.construction_organization_template_definitions import (
     OrganizationTemplateDefinitionError,
@@ -100,7 +100,7 @@ class ConstructionTemplateDraftItemService:
         self.content._ids(template_id, version_id)
         expected = _version(expected_row_version)
         allowed = (
-            set(SECTION_FIELDS) if kind == "SECTION"
+            set(SECTION_CONTENT_FIELDS) if kind == "SECTION"
             else set(QUESTION_FIELDS) if kind == "QUESTION"
             else None
         )
@@ -124,7 +124,16 @@ class ConstructionTemplateDraftItemService:
             target, reference = _locate(
                 before, candidate, kind=kind, item_id=item_id)
             original_item = deepcopy(target)
+            if (
+                kind == "SECTION" and "after_base_phase_code" in requested
+                and original_item.get("after_base_phase_code") is None
+            ):
+                raise Validation("Only an additional phase can change its base-phase anchor.")
             target.update(requested)
+            if kind == "SECTION" and original_item["code"] == original_item["work_phase_code"]:
+                identity = ("code", "work_phase_code")
+                if any(target[name] != original_item[name] for name in identity):
+                    raise Validation("Base work phase identity cannot be changed.")
             new_code = target["code"]
             if labels is not UNSET:
                 candidate["labels"] = deepcopy(labels)
@@ -141,7 +150,7 @@ class ConstructionTemplateDraftItemService:
                 normalized, kind=kind, code=new_code)
             item_changes = {
                 name: normalized_item[name] for name in allowed
-                if normalized_item[name] != original_item[name]
+                if normalized_item.get(name) != original_item.get(name)
             }
             old_labels = before.definition.payload()["labels"]
             label_changes = (
@@ -258,3 +267,5 @@ def build_construction_template_draft_item_service(*, session, now_provider=None
         repository=ConstructionTemplateDraftItemRepository(session),
         content_service=build_construction_template_draft_content_service(
             session=session, now_provider=now_provider))
+
+# CON_039A_DRAFT_PHASE_POSITION_V1

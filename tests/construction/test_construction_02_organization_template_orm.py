@@ -25,7 +25,7 @@ MODELS = (Template, Version, Section, Question)
 
 
 @pytest.mark.parametrize("model,count", [
-    (Template, 8), (Version, 17), (Section, 11), (Question, 29),
+    (Template, 8), (Version, 17), (Section, 12), (Question, 29),
 ])
 def test_mapping_preserves_storage_shape_and_server_generated_metadata(model, count):
     table = model.__table__
@@ -183,3 +183,5 @@ def test_question_fk_rejects_foreign_or_inconsistent_section(local_storage, fail
                 work_phase_code="DEMOLITION", photo_policy="NONE",
                 help_text_key=None, help_media_ref=None,
                 sort_order=10, active=True))
+
+# CON_039A_VERSIONED_TEMPLATE_PHASE_V1

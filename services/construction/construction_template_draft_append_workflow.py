@@ -59,7 +59,7 @@ def normalize_append_request(*, kind, body, labels=UNSET):
             normalized, _ = normalize_item_request(
                 kind="QUESTION", fields=body)
         elif kind == "SECTION":
-            if not set(body).issubset(set(SECTION_FIELDS) | {"questions"}):
+            if not set(body).issubset(set(SECTION_FIELDS) | {"questions", "after_base_phase_code"}):
                 raise ValueError()
             questions = body.get("questions")
             if not isinstance(questions, list) or not 1 <= len(questions) <= 2000:
@@ -67,7 +67,12 @@ def normalize_append_request(*, kind, body, labels=UNSET):
             normalized, _ = normalize_item_request(
                 kind="SECTION",
                 fields={name: value for name, value in body.items()
-                        if name != "questions"})
+                        if name not in {"questions", "after_base_phase_code"}})
+            anchor = body.get("after_base_phase_code")
+            if anchor is not None:
+                if not isinstance(anchor, str):
+                    raise ValueError()
+                normalized["after_base_phase_code"] = anchor
             normalized["questions"] = [
                 normalize_item_request(kind="QUESTION", fields=question)[0]
                 for question in questions
@@ -194,10 +199,11 @@ def decode_result(payload, *, actor, request):
             {"schema_version": 1, "operation": OPERATION,
              "result": values["draft"]},
             operation=OPERATION, actor=actor, request=request)
+        minimum_questions = expected_questions if kind == "SECTION" else 2
         if (
             draft.changed is not True
-            or draft.section_count < 1 + len(sections)
-            or draft.question_count < 1 + len(questions)
+            or draft.section_count < 1
+            or draft.question_count < minimum_questions
         ):
             raise _invalid()
 
@@ -304,3 +310,5 @@ def build_construction_template_draft_append_workflow(
             session=session, now_provider=now_provider),
         idempotency_service=build_api_idempotency_service(
             session, encryption_key=idempotency_encryption_key))
+
+# CON_039A_VERSIONED_TEMPLATE_PHASE_V1

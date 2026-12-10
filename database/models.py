@@ -14,6 +14,7 @@ from sqlalchemy import (
     Text,
     Integer,
     BigInteger,
+    Computed,
     SmallInteger,
     LargeBinary,
     Boolean,
@@ -6879,6 +6880,64 @@ class ConstructionOrganizationWorkTypeParameter(Base):
     sort_order: Mapped[int] = mapped_column(Integer, nullable=False)
 
 
+class ConstructionWorkTypeCommercialMapping(Base):
+    __tablename__ = "work_type_commercial_mappings"
+    __table_args__ = (
+        PrimaryKeyConstraint("id", name="work_type_commercial_mappings_pkey"),
+        CheckConstraint(
+            "work_type_source IN ('MASTER', 'ORGANIZATION')",
+            name="ck_con_039h_mapping_source",
+        ),
+        CheckConstraint("technology_card_version_id IS NULL", name="ck_con_039h_mapping_technology_deferred"),
+        CheckConstraint(
+            "(valid_from IS NULL OR isfinite(valid_from)) "
+            "AND (valid_until IS NULL OR isfinite(valid_until)) "
+            "AND (valid_from IS NULL OR valid_until IS NULL OR valid_from < valid_until)",
+            name="ck_con_039h_mapping_validity",
+        ),
+        CheckConstraint("row_version > 0", name="ck_con_039h_mapping_row_version"),
+        ForeignKeyConstraint(
+            ["master_work_type_version_id"], ["master_work_type_versions.id"],
+            name="fk_con_039h_mapping_master_version", ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["tenant_id", "organization_work_type_version_id"],
+            ["organization_work_type_versions.tenant_id", "organization_work_type_versions.id"],
+            name="fk_con_039h_mapping_organization_version", ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["tenant_id", "organization_work_item_id"],
+            ["organization_work_items.tenant_id", "organization_work_items.id"],
+            name="fk_con_039h_mapping_commercial_work", ondelete="RESTRICT",
+        ),
+        Index(
+            "ix_con_039h_active_mapping_lookup",
+            "tenant_id", "work_type_source", "work_type_version_id", "technology_card_version_id",
+            postgresql_where=text("active IS TRUE"),
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, server_default=text("gen_random_uuid()"))
+    tenant_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    work_type_source: Mapped[str] = mapped_column(Text, nullable=False)
+    work_type_version_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    technology_card_version_id: Mapped[Optional[uuid.UUID]] = mapped_column(nullable=True)
+    organization_work_item_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    valid_from: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    valid_until: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    active: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    row_version: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default=text("1"))
+    master_work_type_version_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        Computed("CASE WHEN work_type_source = 'MASTER' THEN work_type_version_id END", persisted=True),
+        nullable=True,
+    )
+    organization_work_type_version_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        Computed("CASE WHEN work_type_source = 'ORGANIZATION' THEN work_type_version_id END", persisted=True),
+        nullable=True,
+    )
+    __mapper_args__ = {"version_id_col": row_version}
+
+
 class ConstructionStarterMeasurementTemplate(Base):
     """Platform-owned starter identity; Construction runtime reads only."""
     __tablename__ = "construction_starter_measurement_templates"
@@ -7101,6 +7160,17 @@ class ConstructionMeasurementTemplateVersion(Base):
     __mapper_args__ = {"version_id_col": row_version, "eager_defaults": True}
 
 
+_CON_TEMPLATE_BASE_PHASES_SQL = """
+    'DEMOLITION', 'PARTITIONS_OPENINGS', 'CHASING',
+    'ROUGH_ELECTRICAL', 'ROUGH_WATER', 'ROUGH_DRAINAGE',
+    'HVAC_VENTILATION', 'PLASTER_PREP', 'WATERPROOFING',
+    'SCREED_LEVELING', 'TILING_STONE', 'PUTTY_PRIMER',
+    'PAINT_FINISH', 'FINISH_FLOOR', 'DOORS_WINDOWS',
+    'FINISH_ELECTRICAL', 'FINISH_PLUMBING', 'EQUIPMENT_FURNITURE',
+    'FINAL_SEALING', 'CLEANING_WASTE'
+"""
+
+
 class ConstructionMeasurementTemplateSection(Base):
     """Section belonging to exactly one organization template version."""
     __tablename__ = "construction_measurement_template_sections"
@@ -7129,17 +7199,15 @@ class ConstructionMeasurementTemplateSection(Base):
         CheckConstraint(
             "label_key ~ '^[A-Za-z][A-Za-z0-9_.-]{0,127}$'",
             name="con_mts_label_ck"),
-        CheckConstraint("""
-            work_phase_code IN (
-                'DEMOLITION', 'PARTITIONS_OPENINGS', 'CHASING',
-                'ROUGH_ELECTRICAL', 'ROUGH_WATER', 'ROUGH_DRAINAGE',
-                'HVAC_VENTILATION', 'PLASTER_PREP', 'WATERPROOFING',
-                'SCREED_LEVELING', 'TILING_STONE', 'PUTTY_PRIMER',
-                'PAINT_FINISH', 'FINISH_FLOOR', 'DOORS_WINDOWS',
-                'FINISH_ELECTRICAL', 'FINISH_PLUMBING',
-                'EQUIPMENT_FURNITURE', 'FINAL_SEALING', 'CLEANING_WASTE'
-            )
-        """, name="con_mts_phase_ck"),
+        CheckConstraint(f"""
+            CASE
+                WHEN after_base_phase_code IS NULL
+                    THEN work_phase_code IN ({_CON_TEMPLATE_BASE_PHASES_SQL})
+                ELSE after_base_phase_code IN ({_CON_TEMPLATE_BASE_PHASES_SQL})
+                     AND work_phase_code NOT IN ({_CON_TEMPLATE_BASE_PHASES_SQL})
+                     AND work_phase_code = code
+            END
+        """, name="con_mts_phase_position_ck"),
         CheckConstraint("sort_order >= 0", name="con_mts_order_ck"),
         CheckConstraint("row_version > 0", name="con_mts_row_version_ck"),
         CheckConstraint(
@@ -7154,6 +7222,7 @@ class ConstructionMeasurementTemplateSection(Base):
     work_phase_code: Mapped[str] = mapped_column(Text, nullable=False)
     sort_order: Mapped[int] = mapped_column(Integer, nullable=False)
     active: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    after_base_phase_code: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     row_version: Mapped[int] = mapped_column(
         BigInteger, nullable=False, default=1, server_default=text("1"),
         server_onupdate=_ConTemplateFetchedValue())
@@ -7657,3 +7726,5 @@ class PlatformModuleUsage(Base):
         DateTime(timezone=True), nullable=False, server_default=text("now()"))
 
     __mapper_args__ = {"eager_defaults": True}
+
+# CON_039A_VERSIONED_TEMPLATE_PHASE_V1

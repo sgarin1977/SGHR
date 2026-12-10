@@ -2,10 +2,10 @@
 import asyncio
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import update
+from sqlalchemy import Boolean, Column, DateTime, MetaData, String, Table, Uuid, update
 from sqlalchemy.dialects import postgresql
 
 from database.repositories.construction.construction_template_publication import (
@@ -16,6 +16,7 @@ from services.construction.construction_template_publication import (
     ConstructionTemplateBindingUnavailable as BindingUnavailable,
     build_construction_template_publication_service,
 )
+from services.construction.construction_template_work_type_bindings import ConstructionTemplateWorkTypeBindingValidator
 from services.construction.construction_template_drafts import (
     ConstructionTemplateDraftNotFound as NotFound,
 )
@@ -65,14 +66,14 @@ async def publish(c, state, **options):
         ) | options))
 
 
-async def bind(c, *, source="ORGANIZATION", policy="CURRENT_PUBLISHED"):
+async def bind(c, *, source="ORGANIZATION", policy="CURRENT_PUBLISHED", active=True):
     state = await read(c)
     question = state.sections[0].questions[1]
     c.sync.execute(update(c.publication_repo.questions).where(
         c.publication_repo.questions.c.id == question.id
     ).values(
         work_type_source=source, work_type_id=uuid4(),
-        work_type_version_policy=policy,
+        work_type_version_policy=policy, active=active,
         pinned_work_type_version_id=uuid4() if policy == "PINNED" else None))
     c.sync.commit()
     return await read(c)
@@ -188,6 +189,86 @@ async def test_publication_does_not_enable_inactive_root(publication):
     state = await read(c)
     published = await publish(c, state)
     assert published.active is False and published.template_row_version == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("source", "policy", "case_name"), [
+    ("MASTER", "CURRENT_PUBLISHED", "valid"),
+    ("MASTER", "PINNED", "wrong_parent"),
+    ("ORGANIZATION", "PINNED", "valid"),
+    ("ORGANIZATION", "CURRENT_PUBLISHED", "foreign"),
+    ("ORGANIZATION", "PINNED", "unpublished"),
+    ("MASTER", "CURRENT_PUBLISHED", "disabled"),
+    ("MASTER", "PINNED", "disabled"),
+    ("MASTER", "PINNED", "foreign_disabled"),
+    ("ORGANIZATION", "PINNED", "inactive"),
+    ("ORGANIZATION", "PINNED", "inactive_question"),
+    ("ORGANIZATION", "PINNED", "inactive_foreign"),
+])
+async def test_real_registry_binding_controls_publication(publication, source, policy, case_name):
+    c = publication
+    state = await bind(
+        c, source=source, policy=policy,
+        active=case_name not in {"inactive_question", "inactive_foreign"},
+    )
+    question = state.definition.payload()["sections"][0]["questions"][1]
+    work_id = UUID(question["work_type_id"])
+    pinned = question["pinned_work_type_version_id"]
+    version_id = uuid4() if pinned is None else UUID(pinned)
+    registry = ConstructionTemplateWorkTypeBindingValidator(session=c.session, now_provider=lambda: c.now)
+
+    metadata = MetaData()
+    master_root = Table("master_work_types", metadata,
+                        Column("id", Uuid, primary_key=True), Column("active", Boolean))
+    master_version = Table("master_work_type_versions", metadata,
+                           Column("id", Uuid, primary_key=True), Column("master_work_type_id", Uuid),
+                           Column("status", String), Column("published_at", DateTime(timezone=True)))
+    org_root = Table("organization_work_types", metadata,
+                     Column("id", Uuid, primary_key=True), Column("tenant_id", Uuid), Column("active", Boolean))
+    org_version = Table("organization_work_type_versions", metadata,
+                        Column("id", Uuid, primary_key=True), Column("tenant_id", Uuid),
+                        Column("organization_work_type_id", Uuid), Column("status", String),
+                        Column("published_at", DateTime(timezone=True)))
+    master_settings = Table(
+        "organization_work_type_settings", metadata,
+        Column("tenant_id", Uuid), Column("master_work_type_id", Uuid), Column("enabled", Boolean),
+    )
+    metadata.create_all(c.sync.connection())
+    registry.master_settings = master_settings
+    registry.master, registry.organization = (master_root, master_version), (org_root, org_version)
+    c.publication.binding_validator = registry
+
+    status = "DRAFT" if case_name == "unpublished" else "PUBLISHED"
+    row = {"id": version_id, "status": status, "published_at": c.now if status == "PUBLISHED" else None}
+    if source == "MASTER":
+        c.sync.execute(master_root.insert(), {"id": work_id, "active": True})
+        parent = uuid4() if case_name == "wrong_parent" else work_id
+        if parent != work_id:
+            c.sync.execute(master_root.insert(), {"id": parent, "active": True})
+        c.sync.execute(master_version.insert(), row | {"master_work_type_id": parent})
+        if case_name in {"disabled", "foreign_disabled"}:
+            c.sync.execute(master_settings.insert(), {
+                "tenant_id": c.tenant if case_name == "disabled" else c.foreign,
+                "master_work_type_id": work_id, "enabled": False,
+            })
+    else:
+        tenant_id = c.foreign if case_name in {"foreign", "inactive_foreign"} else c.tenant
+        c.sync.execute(org_root.insert(), {
+            "id": work_id, "tenant_id": tenant_id, "active": case_name not in {"inactive", "inactive_question"},
+        })
+        c.sync.execute(org_version.insert(), row | {"tenant_id": tenant_id, "organization_work_type_id": work_id})
+    c.sync.commit()
+
+    if case_name in {"valid", "foreign_disabled", "inactive_question"}:
+        assert (await check(c, state)).binding_count == 1
+        assert (await publish(c, state)).definition == state.definition
+    else:
+        before = snapshot(c)
+        with pytest.raises(BindingUnavailable):
+            await check(c, state)
+        with pytest.raises(BindingUnavailable):
+            await publish(c, state)
+        assert snapshot(c) == before
 
 
 @pytest.mark.asyncio
@@ -367,4 +448,7 @@ def test_factory_binds_shared_services_without_opening_connections(publication):
     assert service.repository.session is c.session
     assert service.content.session is c.session
     assert service.published.session is c.session
-    assert service.binding_validator is None
+    assert isinstance(service.binding_validator, ConstructionTemplateWorkTypeBindingValidator)
+    assert service.binding_validator.session is c.session
+
+# CON_039J_BINDING_AVAILABILITY_PARITY_V1

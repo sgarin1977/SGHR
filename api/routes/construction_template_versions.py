@@ -35,7 +35,7 @@ from services.construction.construction_organization_templates import (
     ConstructionOrganizationTemplateNotFoundError,
 )
 from services.construction.construction_organization_template_definitions import (
-    OrganizationDefinition, ValidatedOrganizationTemplateDefinition,
+    OrganizationDraftDefinition, ValidatedOrganizationTemplateDefinition,
     validate_organization_template_definition,
 )
 from services.construction.construction_template_drafts import (
@@ -44,6 +44,9 @@ from services.construction.construction_template_drafts import (
 from services.construction.construction_template_draft_content import (
     ConstructionTemplateDraftState,
     build_construction_template_draft_content_service,
+)
+from services.construction.construction_template_create_workflow import (
+    InitialTemplateCreated, InitialTemplateRequest, build_construction_template_create_workflow,
 )
 from services.construction.construction_template_draft_workflow import (
     build_construction_template_draft_workflow,
@@ -60,7 +63,7 @@ from services.construction.construction_template_draft_item_workflow import (
 )
 from services.construction.construction_template_draft_items import UNSET
 from services.construction.construction_organization_templates import (
-    SECTION_FIELDS, QUESTION_FIELDS,
+    SECTION_CONTENT_FIELDS, QUESTION_FIELDS,
 )
 from services.construction.construction_organization_template_definitions import (
     OrganizationSection, OrganizationQuestion,
@@ -138,9 +141,8 @@ class TemplateDraftData(Closed):
     created_by: UUID
     created_at: AwareDatetime
     updated_at: AwareDatetime
-    definition: OrganizationDefinition
-    section_references: list[OrganizationTemplateSectionReferenceData] = Field(
-        min_length=1, max_length=100)
+    definition: OrganizationDraftDefinition
+    section_references: list[OrganizationTemplateSectionReferenceData] = Field(max_length=100)
 
 
 class TemplatePublicationReadinessData(Closed):
@@ -202,8 +204,8 @@ class TemplateDraftWriteData(Closed):
     created_by: UUID
     created_at: AwareDatetime
     updated_at: AwareDatetime
-    section_count: StrictInt = Field(ge=1, le=100)
-    question_count: StrictInt = Field(ge=1, le=2000)
+    section_count: StrictInt = Field(ge=0, le=100)
+    question_count: StrictInt = Field(ge=0, le=2000)
     changed: StrictBool
 
 
@@ -297,6 +299,19 @@ def get_template_version_settings(_key=Depends(require_template_version_key)):
             message="Template replay is not configured.") from None
 
 
+def get_template_create_workflow(
+    settings=Depends(get_template_version_settings),
+    session=Depends(get_construction_scoped_session),
+):
+    try:
+        return build_construction_template_create_workflow(
+            session=session, idempotency_encryption_key=settings.encryption_key)
+    except (TypeError, ValueError):
+        raise ApiHttpError(
+            status_code=503, code="service_unavailable",
+            message="Template creation runtime is unavailable.") from None
+
+
 def get_draft_workflow(
     settings=Depends(get_template_version_settings),
     session=Depends(get_construction_scoped_session),
@@ -354,7 +369,7 @@ def public_draft(state, *, actor, template_id, version_id):
     ):
         raise ValueError("Draft response context differs.")
     checked = validate_organization_template_definition(
-        state.definition.canonical_json, source_language=state.source_language)
+        state.definition.canonical_json, source_language=state.source_language, allow_empty=True)
     if checked != state.definition:
         raise ValueError("Draft definition differs.")
     payload = checked.payload()
@@ -418,6 +433,29 @@ router = ConstructionAPIRouter(
     },
 )
 permission = require_construction_permission("construction.settings.manage")
+
+
+@router.post(
+    "", status_code=201,
+    response_model=TemplateVersionEnvelope[InitialTemplateCreated],
+    dependencies=[Depends(permission)],
+    description="Create an organization template and its first draft. Requires Idempotency-Key.",
+)
+async def create_organization_template(
+    body: InitialTemplateRequest, request: Request, response: Response,
+    actor=Depends(get_current_actor),
+    key=Depends(require_template_version_key),
+    workflow=Depends(get_template_create_workflow),
+):
+    try:
+        no_query(request)
+        result = await workflow.create_template(
+            actor=actor, body=body, idempotency_key=key, trace_id=request.state.request_id,
+        )
+    except Exception as error:
+        raise operation_error(error) from None
+    no_store(response)
+    return success_envelope(data=result, request_id=request.state.request_id)
 
 
 @router.post(
@@ -613,8 +651,8 @@ class TemplateDraftItemPatchRequest(Closed):
 
 class TemplateDraftSectionPatchRequest(TemplateDraftItemPatchRequest):
     fields: dict[StrictStr, Any] = Field(
-        default_factory=dict, max_length=len(SECTION_FIELDS),
-        json_schema_extra={"propertyNames": {"enum": list(SECTION_FIELDS)}},
+        default_factory=dict, max_length=len(SECTION_CONTENT_FIELDS),
+        json_schema_extra={"propertyNames": {"enum": list(SECTION_CONTENT_FIELDS)}},
         description=(
             "Sparse fields from the shared section contract. "
             "IDs, parent references, questions and counters cannot be changed. "
@@ -905,3 +943,5 @@ def install_template_version_openapi_precision(application):
 
     exact_openapi._template_version_exact_counters = True
     application.openapi = exact_openapi
+
+# CON_039A_DRAFT_PHASE_POSITION_V1

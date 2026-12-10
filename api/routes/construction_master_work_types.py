@@ -61,12 +61,15 @@ class CatalogPagination(Closed):
 class CatalogMeta(Closed):
     pagination: CatalogPagination
     ukrainian_names: dict[UUID, StrictStr] | None = None
+    localized_names: dict[UUID, StrictStr] | None = None
 
     @model_serializer(mode="wrap")
     def serialize(self, handler):
         data = handler(self)
         if self.ukrainian_names is None:
             data.pop("ukrainian_names", None)
+        if self.localized_names is None:
+            data.pop("localized_names", None)
         return data
 
 
@@ -204,7 +207,9 @@ async def list_master_work_types(
         ):
             raise ConstructionMasterWorkTypeValidationError("Invalid master catalog query.")
         after = decode_cursor(cursor, actor=actor)
-        result = await service.list_latest(actor=actor, limit=limit, after=after)
+        result = await service.list_latest(
+            actor=actor, limit=limit, after=after, include_translations=include_translations == "true",
+        )
         if not isinstance(result, MasterWorkTypePage) or len(result.items) > limit:
             raise ValueError("Invalid master catalog page.")
         if set(result.preferences) != {item.work_type_id for item in result.items}:
@@ -230,7 +235,10 @@ async def list_master_work_types(
                 labels = ukrainian_master_work_type_labels(item)
                 if labels is not None:
                     names[str(item.version_id)] = labels["name"]
+            names.update({str(version_id): name for version_id, name in result.localized_names.items()})
             meta["ukrainian_names"] = names
+        elif result.localized_names:
+            meta["localized_names"] = result.localized_names
     except Exception as error:
         raise operation_error(error) from None
     no_store(response)
@@ -255,7 +263,10 @@ async def read_master_work_type_version(
             request.query_params.getlist("include_translations")
         ) > 1:
             raise ConstructionMasterWorkTypeValidationError("Version translation selector is invalid.")
-        result = await service.get_version(actor=actor, work_type_id=work_type_id, version_id=version_id)
+        result = await service.get_version(
+            actor=actor, work_type_id=work_type_id, version_id=version_id,
+            include_translations=include_translations == "true",
+        )
         if (
             not isinstance(result, MasterWorkTypeContract)
             or (result.version.work_type_id, result.version.version_id) != (work_type_id, version_id)
@@ -267,6 +278,18 @@ async def read_master_work_type_version(
             labels = ukrainian_master_work_type_labels(data.version, data.parameters)
             if labels is not None:
                 meta["ukrainian"] = MasterWorkTypeUkrainianFields(**labels).model_dump()
+            if result.localized_name is not None or result.localized_parameters:
+                fallback = meta.get("ukrainian", {"name": data.version.name, "parameters": {}})
+                meta["ukrainian"] = {
+                    "name": result.localized_name or fallback["name"],
+                    "parameters": fallback["parameters"] | result.localized_parameters,
+                }
+        elif result.localized_name is not None or result.localized_parameters:
+            meta["localized"] = {
+                "language": actor.language_code,
+                "name": result.localized_name,
+                "parameters": result.localized_parameters,
+            }
     except Exception as error:
         raise operation_error(error) from None
     no_store(response)

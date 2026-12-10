@@ -1,6 +1,6 @@
 """Authorized creation of organization work types and their first draft."""
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Literal
 from uuid import UUID, uuid4
@@ -13,13 +13,19 @@ from services.construction.construction_foundation import (
     ConstructionRowVersionConflictError, require_expected_row_version,
 )
 from services.construction.construction_master_work_types import (
-    MasterWorkTypeVersionState, WorkTypeParameterDefinition, WorkTypeVersionDefinition,
-    build_construction_master_work_type_service,
+    MasterWorkTypeVersionState, WorkTypeMeasurementSnapshot, WorkTypeParameterDefinition, WorkTypeVersionDefinition,
+    build_construction_master_work_type_service, validate_work_type_parameter_conditions,
 )
 from services.construction.construction_onboarding import (
     ConstructionOnboardingOperationError, ConstructionOnboardingService,
     ConstructionOnboardingStateConflictError, ConstructionOnboardingValidationError,
 )
+
+
+from services.construction.construction_starter_template_definitions import (
+    PHASES, _code, validate_survey_schema_for_publication,
+)
+from services.construction.construction_work_type_translations import ConstructionWorkTypeTranslations
 
 
 class OrganizationWorkTypeCodeConflict(ConstructionOnboardingStateConflictError):
@@ -45,13 +51,20 @@ class OrganizationWorkTypeParameterInput(WorkTypeParameterDefinition):
         return exact_code(value)
 
 
+class OrganizationWorkTypeVersionDefinition(WorkTypeVersionDefinition):
+    @field_validator("survey_phase_code")
+    @classmethod
+    def known_phase(cls, value):
+        return _code(value)
+
+
 class OrganizationWorkTypeDraftInput(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
     code: str
     active: bool
     source_master_work_type_id: UUID | None = None
-    version: WorkTypeVersionDefinition
+    version: OrganizationWorkTypeVersionDefinition
     parameters: list[OrganizationWorkTypeParameterInput]
 
     @field_validator("code")
@@ -80,7 +93,7 @@ class OrganizationWorkTypeIdentityState(BaseModel):
     row_version: int = Field(ge=1, le=2**63 - 1)
 
 
-class OrganizationWorkTypeDraftVersionState(WorkTypeVersionDefinition):
+class OrganizationWorkTypeDraftVersionState(OrganizationWorkTypeVersionDefinition):
     id: UUID
     version: int = Field(ge=1, le=2**31 - 1)
     status: Literal["DRAFT"]
@@ -158,7 +171,7 @@ class OrganizationWorkTypePublishedVersionNotFound(ConstructionOnboardingStateCo
     pass
 
 
-class OrganizationWorkTypePublishedVersionState(WorkTypeVersionDefinition):
+class OrganizationWorkTypePublishedVersionState(OrganizationWorkTypeVersionDefinition):
     id: UUID
     version: int = Field(ge=1, le=2**31 - 1)
     status: Literal["PUBLISHED"]
@@ -176,6 +189,15 @@ class OrganizationWorkTypePublishedState:
     work_type: OrganizationWorkTypeIdentityState
     version: OrganizationWorkTypePublishedVersionState
     parameters: tuple[OrganizationWorkTypeDraftParameterState, ...]
+    localized_name: str | None = None
+    localized_parameters: dict[str, str] = field(default_factory=dict)
+
+    def measurement_snapshot(self):
+        return WorkTypeMeasurementSnapshot.capture(
+            work_type_source="ORGANIZATION", work_type_id=self.work_type.id,
+            work_type_version_id=self.version.id, version=self.version,
+            parameters=self.parameters,
+        )
 
 
 @dataclass(frozen=True)
@@ -207,7 +229,10 @@ class OrganizationWorkTypeDraftCreated:
 
 
 class ConstructionOrganizationWorkTypeService:
-    def __init__(self, *, repository, master_repository, authorizer):
+    def __init__(
+        self, *, repository, master_repository, authorizer,
+        translation_repository=None, translator_factory=None,
+    ):
         if (
             not isinstance(authorizer, ConstructionOnboardingService)
             or getattr(repository, "session", None) is not authorizer.session
@@ -219,11 +244,23 @@ class ConstructionOrganizationWorkTypeService:
         self.repository = repository
         self.master_repository = master_repository
         self.authorizer = authorizer
+        self.translation_repository = translation_repository
+        self.translator_factory = translator_factory
 
     async def _recheck(self, actor, transaction):
         self.authorizer._same_transaction(transaction)
         await self.authorizer._authorize(actor)
         self.authorizer._same_transaction(transaction)
+
+    async def _require_survey_phase(self, actor, phase_code, transaction):
+        if phase_code in PHASES:
+            return
+        available = await self.repository.custom_phase_exists(
+            tenant_id=actor.tenant_id, phase_code=phase_code, as_of=self.authorizer._now(),
+        )
+        await self._recheck(actor, transaction)
+        if available is not True:
+            raise ConstructionOnboardingValidationError("Organization survey phase is unavailable.")
 
     @staticmethod
     def _draft_version(row, *, tenant_id, work_type_id, version_id):
@@ -278,7 +315,7 @@ class ConstructionOrganizationWorkTypeService:
 
             original = before.model_dump(include=set(editable))
             try:
-                candidate = WorkTypeVersionDefinition.model_validate(original | requested).model_dump()
+                candidate = OrganizationWorkTypeVersionDefinition.model_validate(original | requested).model_dump()
                 changes = {
                     name: candidate[name] for name in editable if name in requested
                     and hash_request_payload(original[name]) != hash_request_payload(candidate[name])
@@ -293,6 +330,8 @@ class ConstructionOrganizationWorkTypeService:
             if before.row_version == 2**63 - 1:
                 raise ConstructionOnboardingOperationError("Draft row version is exhausted.")
 
+            if "survey_phase_code" in changes:
+                await self._require_survey_phase(actor, changes["survey_phase_code"], transaction)
             saved = await self.repository.update_draft_version(
                 **identity, expected_row_version=before.row_version, fields=changes,
             )
@@ -451,6 +490,15 @@ class ConstructionOrganizationWorkTypeService:
             ):
                 raise ConstructionOnboardingOperationError("Locked organization work-type draft differs.")
 
+            validate_work_type_parameter_conditions(draft.parameters)
+            for parameter in draft.parameters:
+                try:
+                    validate_survey_schema_for_publication(parameter.validation_schema, allow_boolean=True)
+                except (ValueError, ArithmeticError):
+                    raise ConstructionOnboardingValidationError(
+                        f"Invalid validation schema for work-type parameter {parameter.parameter_code}."
+                    ) from None
+            await self._require_survey_phase(actor, draft.version.survey_phase_code, transaction)
             published_at = self.authorizer._now()
             saved = await self.repository.update_draft_version(
                 **identity, expected_row_version=before.row_version,
@@ -625,13 +673,24 @@ class ConstructionOrganizationWorkTypeService:
             name: row[name] for name in OrganizationWorkTypeIdentityState.model_fields
         })
 
-    async def read_published_version(self, *, actor, work_type_id, version_id):
+    async def read_published_version(self, *, actor, work_type_id, version_id, include_translations=False):
         if not isinstance(work_type_id, UUID) or not isinstance(version_id, UUID):
             raise ConstructionOnboardingValidationError("Exact work-type and published version UUIDs are required.")
         async with self.authorizer._operation(actor, write=False) as transaction:
-            return await self._read_published(
+            result = await self._read_published(
                 actor=actor, work_type_id=work_type_id, version_id=version_id, transaction=transaction,
             )
+            if not include_translations or self.translation_repository is None:
+                return result
+            translations = ConstructionWorkTypeTranslations(
+                authorizer=self.authorizer, cache=self.translation_repository,
+                translator_factory=self.translator_factory, origin="organization",
+            )
+            fields = [(None, result.version, None)]
+            fields.extend((fact.parameter_code, result.version, fact) for fact in result.parameters)
+            labels = await translations.read_labels(actor, fields, transaction)
+            localized_name = labels.pop(None, None)
+            return replace(result, localized_name=localized_name, localized_parameters=labels)
 
     async def _read_published(self, *, actor, work_type_id, version_id, transaction):
         as_of = self.authorizer._now()
@@ -688,6 +747,7 @@ class ConstructionOrganizationWorkTypeService:
             raise ConstructionOnboardingValidationError("Organization work-type draft input is invalid.") from None
 
         async with self.authorizer._operation(actor, write=True) as transaction:
+            await self._require_survey_phase(actor, definition.version.survey_phase_code, transaction)
             source = definition.source_master_work_type_id
             if source is not None:
                 as_of = self.authorizer._now()
@@ -743,4 +803,11 @@ def build_construction_organization_work_type_service(*, session, now_provider=N
     return ConstructionOrganizationWorkTypeService(
         repository=ConstructionOrganizationWorkTypeRepository(session),
         master_repository=catalog.repository, authorizer=catalog.authorizer,
+        translation_repository=catalog.translation_repository, translator_factory=catalog.translator_factory,
     )
+
+# CON_039A_ORGANIZATION_WORK_TYPE_PHASE_V1
+
+# CON_039C_VALIDATE_PARAMETER_CONDITIONS_AT_PUBLICATION_V1
+
+# CON_039C_VALIDATE_PARAMETER_SCHEMAS_AT_PUBLICATION_V1

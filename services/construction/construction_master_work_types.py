@@ -1,5 +1,8 @@
 '''Authorized master work-type reads for the organization settings surface.'''
-from dataclasses import dataclass
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
+import json
+from types import SimpleNamespace
 from typing import Literal
 from uuid import UUID, uuid4
 
@@ -8,6 +11,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, JsonValue, fie
 from services.construction.construction_areas import CONSTRUCTION_PROJECT_AREA_TYPES
 from services.construction.construction_audit import ConstructionAuditChange
 from services.construction.construction_elements import CONSTRUCTION_AREA_ELEMENT_TYPES
+from services.construction.construction_content_translation import ConstructionContentTranslator
 from services.construction.construction_foundation import ConstructionRowVersionConflictError
 from services.construction.construction_onboarding import (
     ConstructionOnboardingOperationError,
@@ -15,8 +19,12 @@ from services.construction.construction_onboarding import (
     ConstructionOnboardingStateConflictError,
     ConstructionOnboardingValidationError,
 )
-from services.construction.construction_starter_template_definitions import PHASES
+from services.construction.construction_organization_template_definitions import matches_question_condition
+from services.construction.construction_starter_template_definitions import (
+    PHASES, normalize_survey_answer, validate_question_condition,
+)
 from services.construction.construction_units import require_construction_unit
+from services.construction.construction_work_type_translations import ConstructionWorkTypeTranslations
 
 
 class ConstructionMasterWorkTypeValidationError(ConstructionOnboardingValidationError):
@@ -162,12 +170,141 @@ class MasterWorkTypePage:
     items: tuple[MasterWorkTypeVersionState, ...]
     next_cursor: MasterWorkTypeCursor | None
     preferences: dict[UUID, MasterWorkTypePreference]
+    localized_names: dict[UUID, str] = field(default_factory=dict)
+
+
+def validate_work_type_parameter_conditions(
+    parameters: Iterable[WorkTypeParameterDefinition],
+) -> None:
+    """Check conditions in the order used by the survey question contract."""
+    previous = {}
+    for parameter in parameters:
+        code = parameter.parameter_code
+        try:
+            if parameter.show_if is not None:
+                validate_question_condition(parameter.show_if, previous)
+            if type(parameter.required_rule) is not bool:
+                validate_question_condition(parameter.required_rule, previous)
+        except (ValueError, ArithmeticError):
+            raise ConstructionOnboardingValidationError(
+                f"Invalid condition for work-type parameter {code}."
+            ) from None
+        previous[code] = SimpleNamespace(question_type=parameter.value_type, options=None)
+
+
+@dataclass(frozen=True)
+class MissingWorkTypeQuestion:
+    parameter: WorkTypeParameterDefinition
+    required: bool
+
+
+@dataclass(frozen=True)
+class WorkTypeMeasurementSnapshot:
+    work_type_source: Literal["MASTER", "ORGANIZATION"]
+    work_type_id: UUID
+    work_type_version_id: UUID
+    work_type_name_snapshot: str
+    _parameter_schema_json: str = field(repr=False)
+
+    @classmethod
+    def capture(
+        cls, *, work_type_source, work_type_id, work_type_version_id, version, parameters,
+    ):
+        definition_fields = set(WorkTypeParameterDefinition.model_fields)
+        schema = [parameter.model_dump(mode="json", include=definition_fields) for parameter in parameters]
+        return cls(
+            work_type_source=work_type_source,
+            work_type_id=work_type_id,
+            work_type_version_id=work_type_version_id,
+            work_type_name_snapshot=version.name,
+            _parameter_schema_json=json.dumps(schema, ensure_ascii=False, allow_nan=False),
+        )
+
+    @property
+    def parameter_schema_snapshot(self):
+        return json.loads(self._parameter_schema_json)
+
+    def question_parameters(
+        self, additional_parameters: tuple[WorkTypeParameterDefinition, ...] = (),
+    ) -> tuple[WorkTypeParameterDefinition, ...]:
+        """Merge base parameters with facts from the selected technology version."""
+        if not isinstance(additional_parameters, (list, tuple)) or any(
+            not isinstance(parameter, WorkTypeParameterDefinition) for parameter in additional_parameters
+        ):
+            raise ConstructionOnboardingValidationError("Typed technology fact parameters are required.")
+
+        base = tuple(
+            WorkTypeParameterDefinition.model_validate(payload) for payload in self.parameter_schema_snapshot
+        )
+        base_codes = {parameter.parameter_code for parameter in base}
+        definition_fields = set(WorkTypeParameterDefinition.model_fields)
+        additions = {}
+        for parameter in sorted(additional_parameters, key=lambda item: item.sort_order):
+            code = parameter.parameter_code
+            if code in base_codes:
+                continue
+            definition = WorkTypeParameterDefinition.model_validate(
+                parameter.model_dump(mode="json", include=definition_fields),
+            )
+            if code in additions and additions[code] != definition:
+                raise ConstructionOnboardingValidationError("Conflicting technology fact parameters.")
+            additions.setdefault(code, definition)
+        return (*base, *additions.values())
+
+    def missing_questions(
+        self, known_facts: Mapping[str, object], *,
+        additional_parameters: tuple[WorkTypeParameterDefinition, ...] = (),
+    ) -> tuple[MissingWorkTypeQuestion, ...]:
+        """Project unanswered questions from the merged contract and normalized facts."""
+        if not isinstance(known_facts, Mapping):
+            raise ConstructionOnboardingValidationError("Known facts must be keyed by parameter code.")
+
+        parameters = self.question_parameters(additional_parameters)
+        validate_work_type_parameter_conditions(parameters)
+        visible_answers = {}
+        missing = []
+        for parameter in parameters:
+            code, kind = parameter.parameter_code, parameter.value_type
+            show_if, required_rule = parameter.show_if, parameter.required_rule
+            if show_if is not None and not matches_question_condition(show_if, visible_answers):
+                continue
+
+            answer = normalize_survey_answer(
+                kind, known_facts.get(code), schemas=(parameter.validation_schema,),
+            )
+            if answer is not None:
+                visible_answers[code] = (kind, answer)
+                continue
+            required = (
+                required_rule if type(required_rule) is bool
+                else matches_question_condition(required_rule, visible_answers)
+            )
+            missing.append(MissingWorkTypeQuestion(parameter, required))
+        return tuple(missing)
+
+    def as_item_values(self):
+        return {
+            "work_type_source": self.work_type_source,
+            "work_type_id": self.work_type_id,
+            "work_type_version_id": self.work_type_version_id,
+            "work_type_name_snapshot": self.work_type_name_snapshot,
+            "parameter_schema_snapshot": self.parameter_schema_snapshot,
+        }
 
 
 @dataclass(frozen=True)
 class MasterWorkTypeContract:
     version: MasterWorkTypeVersionState
     parameters: tuple[MasterWorkTypeParameterState, ...]
+    localized_name: str | None = None
+    localized_parameters: dict[str, str] = field(default_factory=dict)
+
+    def measurement_snapshot(self):
+        return WorkTypeMeasurementSnapshot.capture(
+            work_type_source="MASTER", work_type_id=self.version.work_type_id,
+            work_type_version_id=self.version.version_id, version=self.version,
+            parameters=self.parameters,
+        )
 
 
 @dataclass(frozen=True)
@@ -180,7 +317,10 @@ PREFERENCE_FIELDS = ("enabled", "display_order", "preferred", "label_override")
 
 
 class ConstructionMasterWorkTypeService:
-    def __init__(self, *, session, repository, settings_repository, authorizer):
+    def __init__(
+        self, *, session, repository, settings_repository, authorizer,
+        translation_repository=None, translator_factory=None,
+    ):
         if (
             not isinstance(authorizer, ConstructionOnboardingService)
             or authorizer.session is not session or getattr(repository, "session", None) is not session
@@ -192,6 +332,10 @@ class ConstructionMasterWorkTypeService:
             raise ValueError("Master catalog requires shared-session settings authority.")
         self.repository, self.authorizer = repository, authorizer
         self.settings_repository = settings_repository
+        if translation_repository is not None and translation_repository.session is not session:
+            raise ValueError("Master catalog translations require the shared session.")
+        self.translation_repository = translation_repository
+        self.translator_factory = translator_factory
 
     async def _recheck(self, actor, transaction):
         self.authorizer._same_transaction(transaction)
@@ -257,7 +401,14 @@ class ConstructionMasterWorkTypeService:
         except (TypeError, ValueError):
             raise ConstructionMasterWorkTypeOperationError("Stored work-type parameters are invalid.") from None
 
-    async def list_latest(self, *, actor, limit=20, after=None):
+    async def _localized_labels(self, actor, fields, transaction):
+        translations = ConstructionWorkTypeTranslations(
+            authorizer=self.authorizer, cache=self.translation_repository,
+            translator_factory=self.translator_factory, origin="master",
+        )
+        return await translations.read_labels(actor, fields, transaction)
+
+    async def list_latest(self, *, actor, limit=20, after=None, include_translations=False):
         if type(limit) is not int or not 1 <= limit <= 100:
             raise ConstructionMasterWorkTypeValidationError("Catalog limit must be from 1 to 100.")
         if after is not None and (
@@ -287,13 +438,19 @@ class ConstructionMasterWorkTypeService:
             if len(states) > limit:
                 cursor = MasterWorkTypeCursor(actor.tenant_id, actor.user_id, items[-1].work_type_id)
             preferences = await self._preferences(actor, transaction, tuple(item.work_type_id for item in items))
-            return MasterWorkTypePage(items, cursor, preferences)
+            localized_names = {}
+            if include_translations and self.translation_repository is not None:
+                localized_names = await self._localized_labels(
+                    actor, ((item.version_id, item, None) for item in items), transaction,
+                )
+            return MasterWorkTypePage(items, cursor, preferences, localized_names)
 
-    async def get_version(self, *, actor, work_type_id, version_id):
+    async def get_version(self, *, actor, work_type_id, version_id, include_translations=False):
         if not isinstance(work_type_id, UUID) or not isinstance(version_id, UUID):
             raise ConstructionMasterWorkTypeValidationError("Exact work-type and version UUIDs are required.")
         return await self._read_contract(
-            actor=actor, work_type_id=work_type_id, version_id=version_id, require_active=False,
+            actor=actor, work_type_id=work_type_id, version_id=version_id,
+            require_active=False, include_translations=include_translations,
         )
 
     async def resolve_binding(
@@ -412,7 +569,9 @@ class ConstructionMasterWorkTypeService:
                 await self.authorizer.session.commit()
             return MasterWorkTypePreferenceUpdate(after, changed=True)
 
-    async def _read_contract(self, *, actor, work_type_id, version_id, require_active):
+    async def _read_contract(
+        self, *, actor, work_type_id, version_id, require_active, include_translations=False,
+    ):
         async with self.authorizer._operation(actor, write=False) as transaction:
             as_of = self.authorizer._now()
             if version_id is None:
@@ -439,11 +598,21 @@ class ConstructionMasterWorkTypeService:
                 work_type_id=work_type_id, version_id=version.version_id, as_of=as_of,
             )
             await self._recheck(actor, transaction)
-            return MasterWorkTypeContract(version, self._parameters(rows, version.version_id))
+            parameters = self._parameters(rows, version.version_id)
+            if not include_translations or self.translation_repository is None:
+                return MasterWorkTypeContract(version, parameters)
+            fields = [(None, version, None)]
+            fields.extend((parameter.parameter_code, version, parameter) for parameter in parameters)
+            labels = await self._localized_labels(actor, fields, transaction)
+            localized_name = labels.pop(None, None)
+            return MasterWorkTypeContract(version, parameters, localized_name, labels)
 
 
 def build_construction_master_work_type_service(*, session, now_provider=None):
     from database.repositories.construction import ConstructionAccessRepository
+    from database.repositories.construction.construction_content_translations import (
+        ConstructionContentTranslationRepository,
+    )
     from database.repositories.construction.construction_master_work_types import ConstructionMasterWorkTypeRepository
     from database.repositories.construction.construction_onboarding import ConstructionOnboardingRepository
     from database.repositories.construction.construction_organization_work_type_settings import (
@@ -451,6 +620,10 @@ def build_construction_master_work_type_service(*, session, now_provider=None):
     )
     from database.repositories.event import EventRepository
     from database.repositories.platform_membership_serialization import PlatformMembershipSerializationRepository
+    from services.translation import LibreTranslateProvider
+
+    def translator_factory():
+        return ConstructionContentTranslator(provider=LibreTranslateProvider(), now_provider=now_provider)
 
     authorizer = ConstructionOnboardingService(
         session=session, repository=ConstructionOnboardingRepository(session),
@@ -460,4 +633,12 @@ def build_construction_master_work_type_service(*, session, now_provider=None):
     return ConstructionMasterWorkTypeService(
         session=session, repository=ConstructionMasterWorkTypeRepository(session),
         settings_repository=ConstructionOrganizationWorkTypeSettingsRepository(session), authorizer=authorizer,
+        translation_repository=ConstructionContentTranslationRepository(session),
+        translator_factory=translator_factory,
     )
+
+# CON_038_SURVEY_NUMERIC_AND_BOOLEAN_ANSWERS_V1
+
+# CON_038_TEXT_DATE_CHOICE_ELEMENT_ANSWERS_V1
+
+# CON_039C_VALIDATE_PARAMETER_CONDITIONS_AT_PUBLICATION_V1
