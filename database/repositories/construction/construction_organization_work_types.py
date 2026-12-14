@@ -170,11 +170,17 @@ class ConstructionOrganizationWorkTypeRepository:
         row = (await self.session.execute(statement.execution_options(autoflush=False))).mappings().one_or_none()
         return None if row is None else dict(row)
 
-    async def list_work_types(self, *, tenant_id, as_of, limit, after_work_type_id=None):
+    async def list_work_types(self, *, tenant_id, as_of, limit, after_work_type_id=None, published_only=False):
         root, version = self.work_types.c, self.versions.c
         candidates = select(
             root.id, root.tenant_id, root.code, root.active, root.source_master_work_type_id, root.row_version,
         ).where(root.tenant_id == tenant_id)
+        published = (version.status == "PUBLISHED") & (version.published_at <= as_of)
+        if published_only:
+            has_publication = select(version.id).where(
+                version.tenant_id == root.tenant_id, version.organization_work_type_id == root.id, published,
+            ).correlate(self.work_types).exists()
+            candidates = candidates.where(root.active.is_(True), has_publication)
         if after_work_type_id is not None:
             candidates = candidates.where(root.id > after_work_type_id)
         page = candidates.order_by(root.id).limit(limit).cte("organization_work_type_page")
@@ -188,8 +194,7 @@ class ConstructionOrganizationWorkTypeRepository:
             page,
             (version.tenant_id == page.c.tenant_id) & (version.organization_work_type_id == page.c.id),
         )).where(
-            (version.status == "DRAFT")
-            | ((version.status == "PUBLISHED") & (version.published_at <= as_of)),
+            published if published_only else (version.status == "DRAFT") | published,
         ).subquery()
         latest = ranked.c
         statement = select(
@@ -256,3 +261,5 @@ class ConstructionOrganizationWorkTypeRepository:
 # CON_039J_ORGANIZATION_CURRENT_PUBLICATION_V1
 
 # CON_039A_ORGANIZATION_WORK_TYPE_PHASE_V1
+
+# CON_039_TELEGRAM_QUESTION_BINDING_V1

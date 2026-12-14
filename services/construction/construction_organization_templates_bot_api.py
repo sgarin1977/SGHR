@@ -6,7 +6,8 @@ import re
 from uuid import UUID
 
 from api.routes.construction_organization_templates import (
-    OrganizationTemplateListEnvelope, OrganizationTemplateVersionData,
+    OrganizationTemplateDraftListEnvelope, OrganizationTemplateListEnvelope,
+    OrganizationTemplateVersionData,
     TemplateTranslatedBatchEnvelope,
 )
 from services.construction.construction_onboarding_bot_api import OnboardingBotApi
@@ -102,6 +103,37 @@ class OrganizationTemplatesBotApi(OnboardingBotApi):
             ],
         }
 
+    async def list_drafts(self, *, after_version_id=None, **binding):
+        if after_version_id is not None and not isinstance(after_version_id, UUID):
+            raise ValueError("Invalid draft page position.")
+        session, context = await self.context(**binding)
+        limit = 6
+        params = {"limit": limit}
+        if after_version_id is not None:
+            params["after_version_id"] = str(after_version_id)
+        result = await self.entry.api.construction._request(
+            "GET", PATH + "/drafts", session=session, params=params,
+        )
+        try:
+            page = OrganizationTemplateDraftListEnvelope.model_validate({
+                "data": result.data, "meta": result.meta, "request_id": result.request_id,
+            })
+            versions = [item.version_id for item in page.data]
+            following = page.meta.next_after_version_id
+            if (
+                len(versions) > limit or versions != sorted(set(versions))
+                or any(item.tenant_id != session.tenant_id for item in page.data)
+                or (after_version_id is not None and versions and versions[0] <= after_version_id)
+                or (following is not None and (len(versions) != limit or following != versions[-1]))
+            ):
+                raise ValueError("Draft page context differs.")
+        except (ValueError, TypeError, AttributeError):
+            raise problem() from None
+        return {
+            **context, "items": [item.model_dump(mode="json") for item in page.data],
+            "next_after_version_id": None if following is None else str(following),
+        }
+
     async def get_template(self, *, version_id, **binding):
         if not isinstance(version_id, UUID):
             raise ValueError("An exact template version UUID is required.")
@@ -155,3 +187,5 @@ class OrganizationTemplatesBotApi(OnboardingBotApi):
                 "section_count": len(sections), "question_count": total,
             },
         }
+
+# CON_031_TELEGRAM_SERVER_DRAFT_LIST_V1

@@ -1136,3 +1136,207 @@ async def test_org_definition_uses_sparse_patch_on_the_exact_reviewed_draft():
         "PATCH", f"construction/settings/organization-work-types/{work}/drafts/{version}",
         session=session, idempotency_key=str(key), json_body={"expected_row_version": 7, "name": "Own updated"},
     )
+
+
+@pytest.mark.asyncio
+async def test_commercial_mapping_creation_is_version_bound_and_retries_same_post(screen, monkeypatch):
+    from services.construction.construction_work_type_commercial_mapping_bot_api import (
+        CommercialMappingBotApi, PATH,
+    )
+
+    c = screen
+    session = PlatformApiClientSession(
+        UUID(c.result["actor_user_id"]), UUID(c.result["item"]["tenant_id"]), SecretStr("test"),
+    )
+    work_type_id, version_id, target_id, mapping_id = (str(uuid4()) for _ in range(4))
+    body = {
+        "work_type_source": "MASTER", "work_type_version_id": version_id,
+        "organization_work_item_id": target_id, "active": True, "valid_from": None, "valid_until": None,
+    }
+    transport = AsyncMock(side_effect=[
+        NS(data=[], meta={"pagination": {"next_after_id": None}}, request_id="local"),
+        ConstructionApiClientError(status_code=504, code="timeout"),
+        NS(data={**body, "id": mapping_id, "row_version": 1}, meta={}, request_id="local"),
+    ])
+    api = CommercialMappingBotApi(NS(api=NS(construction=NS(_request=transport))))
+    api.context = AsyncMock(return_value=(session, {"language": "uk", "can_edit": True}))
+    api.list_items = AsyncMock(return_value={
+        "language": "uk", "original": False, "next_cursor": None,
+        "items": [{"id": target_id, "name": "Фарбування"}],
+    })
+    api.select_target = AsyncMock(return_value={"language": "uk", "name": "Фарбування"})
+    api.get_master_type = AsyncMock(return_value={
+        "language": "uk", "can_edit": True,
+        "version": {"name": "Wall painting", "version": 2, "survey_phase_code": "PAINT_FINISH"},
+        "parameters": [],
+    })
+    monkeypatch.setattr(handler, "WorkCatalogBotApi", lambda service: api)
+    monkeypatch.setattr(handler, "CommercialMappingBotApi", lambda service: api)
+    monkeypatch.setattr(handler, "construction_bot_api_entry", shell.construction_bot_api_entry)
+    monkeypatch.setattr(handler, "edit_or_replace_menu_message", c.sent)
+    await shell.settings_callback(c.callback, c.state)
+    await click(c, "workcatalog")
+    view = c.data[handler.VIEW]
+    await handler.master_card(c.callback, c.state, handler.snapshot(c.data), view, api, {
+        "work_type_id": work_type_id, "version_id": version_id,
+        "settings": {"enabled": True, "label_override": None},
+    })
+
+    async def act(action):
+        c.callback.message.message_id = c.data["last_menu_message_id"]
+        c.callback.data = handler.cb(c.data[handler.VIEW], action)
+        await handler.catalog_callback(c.callback, c.state)
+
+    await act("map_open")
+    assert transport.await_args.kwargs["params"]["work_type_version_id"] == version_id
+    await act("map_create")
+    await act("map_target0")
+    await act("map_active")
+    assert c.data[handler.VIEW]["phase"] == "mapping_review"
+    assert transport.await_count == 1
+    await act("map_save")
+    await act("map_retry")
+    read, first, replay = transport.await_args_list
+    assert read.args == ("GET", PATH) and first.args == ("POST", PATH)
+    assert first == replay and first.kwargs["json_body"] == body
+    assert first.kwargs["idempotency_key"]
+    assert c.data[handler.MAPPING_PENDING] == {}
+    assert c.data[handler.VIEW]["phase"] == "mapping_saved"
+
+# CON_039H_TELEGRAM_BASE_MAPPINGS_V1
+
+
+@pytest.mark.asyncio
+async def test_commercial_mapping_date_edit_normalizes_utc_and_retries_same_patch(screen, monkeypatch):
+    from services.construction.construction_work_type_commercial_mapping_bot_api import (
+        CommercialMappingBotApi, PATH, prepare_mapping_patch,
+    )
+
+    c = screen
+    session = PlatformApiClientSession(
+        UUID(c.result["actor_user_id"]), UUID(c.result["item"]["tenant_id"]), SecretStr("test"),
+    )
+    version_id, target_id, mapping_id = (str(uuid4()) for _ in range(3))
+    original = {
+        "id": mapping_id, "row_version": 4, "work_type_source": "MASTER",
+        "work_type_version_id": version_id, "organization_work_item_id": target_id,
+        "active": True, "valid_from": "2026-12-01T08:00:00Z", "valid_until": None,
+    }
+    for invalid in ("2026-12-15T09:00:00", "2026-11-30T09:00:00+01:00"):
+        with pytest.raises(ValueError):
+            prepare_mapping_patch(original, {"valid_until": invalid})
+
+    target_patch, desired, changed = prepare_mapping_patch(original, {
+        "organization_work_item_id": str(uuid4()), "active": False, "valid_from": None,
+    })
+    assert target_patch["expected_row_version"] == 4 and changed
+    assert desired["organization_work_item_id"] == target_patch["organization_work_item_id"]
+    assert desired["active"] is False and desired["valid_from"] is None
+    assert prepare_mapping_patch(original, {"active": True})[2] is False
+
+    expected_patch = {"expected_row_version": 4, "valid_until": "2026-12-15T08:00:00Z"}
+    transport = AsyncMock(side_effect=[
+        NS(data=original, meta={}, request_id="local"),
+        ConstructionApiClientError(status_code=504, code="timeout"),
+        NS(data=original | {
+            "row_version": 5, "valid_until": expected_patch["valid_until"], "changed": True,
+        }, meta={}, request_id="local"),
+    ])
+    api = CommercialMappingBotApi(NS(api=NS(construction=NS(_request=transport))))
+    api.context = AsyncMock(return_value=(session, {"language": "uk", "can_edit": True}))
+    api.target_name = AsyncMock(return_value="Фарбування")
+    catalog_api = NS(list_items=AsyncMock(return_value={
+        "language": "uk", "original": False, "next_cursor": None, "items": [], "can_edit": True,
+    }))
+    monkeypatch.setattr(handler, "WorkCatalogBotApi", lambda service: catalog_api)
+    monkeypatch.setattr(handler, "CommercialMappingBotApi", lambda service: api)
+    monkeypatch.setattr(handler, "construction_bot_api_entry", shell.construction_bot_api_entry)
+    monkeypatch.setattr(handler, "edit_or_replace_menu_message", c.sent)
+    await shell.settings_callback(c.callback, c.state)
+    await click(c, "workcatalog")
+    c.data[handler.VIEW].update(
+        phase="mapping_list", mapping_ids=[mapping_id],
+        mapping_source={"source": "MASTER", "version_id": version_id, "version": 2, "label": "Painting"},
+    )
+
+    async def act(action):
+        c.callback.message.message_id = c.data["last_menu_message_id"]
+        c.callback.data = handler.cb(c.data[handler.VIEW], action)
+        await handler.catalog_callback(c.callback, c.state)
+
+    await act("map_read0")
+    await act("map_valid_until")
+    message = NS(
+        from_user=c.callback.from_user, chat=c.callback.message.chat,
+        text="2026-12-15T09:00:00+01:00", answer=AsyncMock(return_value=NS(message_id=11)),
+    )
+    await handler.catalog_text_message(message, c.state)
+    assert c.data[handler.VIEW]["phase"] == "mapping_review"
+    assert c.data[handler.VIEW]["mapping_body"] == expected_patch
+    assert transport.await_count == 1
+
+    await act("map_save")
+    await act("map_retry")
+    read, first, replay = transport.await_args_list
+    assert read.args == ("GET", f"{PATH}/{mapping_id}")
+    assert first == replay and first.args == ("PATCH", f"{PATH}/{mapping_id}")
+    assert first.kwargs["json_body"] == expected_patch and first.kwargs["idempotency_key"]
+    assert c.data[handler.MAPPING_PENDING] == {}
+    assert c.data[handler.VIEW]["phase"] == "mapping_saved"
+
+# CON_039H_TELEGRAM_BASE_MAPPING_EDITS_V1
+
+
+@pytest.mark.asyncio
+async def test_master_preferences_review_and_organization_patch(screen, monkeypatch):
+    c = screen
+    work, version = uuid4(), uuid4()
+    default = dict(enabled=True, display_order=None, preferred=None, label_override=None, row_version=None)
+    item = dict(work_type_id=str(work), version_id=str(version), name="Painting", settings=default)
+    session = PlatformApiClientSession(
+        UUID(c.result["actor_user_id"]), UUID(c.result["item"]["tenant_id"]), SecretStr("test"),
+    )
+    updated = default | {"display_order": -3, "row_version": 1}
+    transport = AsyncMock(side_effect=[
+        NS(data={"work_type_id": str(work), "settings": updated, "changed": True}, meta={}),
+        ConstructionApiClientError(status_code=409, code="ROW_VERSION_CONFLICT"),
+    ])
+    api = WorkCatalogBotApi(NS(api=NS(construction=NS(_request=transport))))
+    api.context = AsyncMock(return_value=(session, {"language": "uk", "can_edit": True}))
+    api.list_master_types = AsyncMock(return_value={"language": "uk", "items": [item], "next_cursor": None})
+    api.get_master_type = AsyncMock(return_value={
+        "language": "uk", "can_edit": True, "parameters": [],
+        "version": {"name": "Painting", "version": 3, "survey_phase_code": "PAINT_FINISH"},
+    })
+    monkeypatch.setattr(handler, "WorkCatalogBotApi", lambda service: api)
+    monkeypatch.setattr(handler, "construction_bot_api_entry", shell.construction_bot_api_entry)
+    monkeypatch.setattr(handler, "edit_or_replace_menu_message", c.sent)
+    await shell.settings_callback(c.callback, c.state)
+    await click(c, "worktypes")
+
+    async def act(action):
+        c.callback.message.message_id = c.data["last_menu_message_id"]
+        c.callback.data = handler.cb(c.data[handler.VIEW], action)
+        await handler.catalog_callback(c.callback, c.state)
+
+    for action in ("master_open", "master_pick0", "master_settings", "master_setting_order"):
+        await act(action)
+    message = NS(from_user=c.callback.from_user, chat=c.callback.message.chat, text="-3",
+                 answer=AsyncMock(return_value=NS(message_id=11)))
+    await handler.catalog_text_message(message, c.state)
+    assert c.data[handler.VIEW]["phase"] == "master_setting_review"
+    transport.assert_not_awaited()
+    await act("master_setting_save")
+    assert transport.await_args.args == ("PATCH", f"construction/settings/master-work-types/{work}/settings")
+    assert transport.await_args.kwargs["json_body"] == {"expected_row_version": None, "display_order": -3}
+    assert c.data[handler.VIEW]["master_selected"]["settings"] == updated
+
+    await act("master_setting_preferred")
+    await act("master_setting_yes")
+    assert transport.await_count == 1
+    await act("master_setting_save")
+    assert transport.await_args.kwargs["json_body"] == {"expected_row_version": 1, "preferred": True}
+    assert c.data[handler.VIEW]["phase"] == "master_settings_error"
+    assert "Відкрийте тип роботи зі списку знову" in c.sent.await_args.kwargs["text"]
+
+# CON_039F_TELEGRAM_MASTER_PREFERENCES_V1

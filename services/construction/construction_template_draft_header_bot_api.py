@@ -102,6 +102,15 @@ class TemplateDraftHeaderBotApi(TemplateDraftBotApi):
     ):
         if kind is not None:
             from services.construction.construction_template_draft_label_bot_api import TemplateDraftLabelBotApi
+            if kind == "QUESTION":
+                from services.construction.construction_template_draft_label_bot_api import NUMERIC_BOUND_FIELDS
+                if field in NUMERIC_BOUND_FIELDS:
+                    return await TemplateDraftLabelBotApi.prepare_bound(
+                        self, template_id=template_id, version_id=version_id,
+                        expected_row_version=expected_row_version,
+                        expected_definition_hash=expected_definition_hash,
+                        item_id=item_id, field=field, value=value, **binding,
+                    )
             if field == "sort_order":
                 return await TemplateDraftLabelBotApi.prepare_order(
                     self, template_id=template_id, version_id=version_id,
@@ -154,6 +163,12 @@ class TemplateDraftHeaderBotApi(TemplateDraftBotApi):
         }
 
     async def write_header(self, *, request, **binding):
+        if isinstance(request, dict) and request.get("operation") == "append_question":
+            from services.construction.construction_template_draft_section_bot_api import TemplateDraftSectionBotApi
+            return await TemplateDraftSectionBotApi(self.entry).append_question(request=request, **binding)
+        if isinstance(request, dict) and request.get("operation") == "append_section":
+            from services.construction.construction_template_draft_section_bot_api import TemplateDraftSectionBotApi
+            return await TemplateDraftSectionBotApi(self.entry).append_section(request=request, **binding)
         if isinstance(request, dict) and "kind" in request:
             from services.construction.construction_template_draft_label_bot_api import TemplateDraftLabelBotApi
             return await TemplateDraftLabelBotApi.write_label(self, request=request, **binding)
@@ -218,3 +233,9 @@ class TemplateDraftHeaderBotApi(TemplateDraftBotApi):
         except (ValueError, TypeError, AttributeError):
             raise problem() from None
         return {**context, "item": item.model_dump(mode="json")}
+
+# CON_032_TELEGRAM_ADD_BASE_SECTION_V1
+
+# CON_033_TELEGRAM_ADD_SIMPLE_QUESTION_V1
+
+# CON_038_TELEGRAM_NUMERIC_BOUNDS_V1

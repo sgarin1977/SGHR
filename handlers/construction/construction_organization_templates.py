@@ -24,14 +24,23 @@ PENDING = "construction_template_draft_pending_creates"
 DRAFTS = "construction_template_draft_known_selectors"
 HEADER_PENDING = "construction_template_draft_header_pending"
 PUBLISH_PENDING = "construction_template_publication_pending"
+INITIAL_PENDING = "construction_initial_template_pending"
+INITIAL_ACTIONS = ("ownnew", "ownlang", "ownsave", "ownretry")
 PUBLISH_ACTIONS = ("pubreview", "pubconfirm", "pubretry", "pubcancel", "pubopen")
-KEYS = (VIEW, PENDING, DRAFTS, HEADER_PENDING, PUBLISH_PENDING, CONTEXT, shell.VIEW, "last_menu_message_id")
+KEYS = (VIEW, PENDING, DRAFTS, HEADER_PENDING, PUBLISH_PENDING, INITIAL_PENDING, CONTEXT, shell.VIEW, "last_menu_message_id")
 HEADER_ACTIONS = ("hdr_title", "hdr_description", "hdr_clear", "hdr_save", "hdr_retry", "hdr_back")
 DRAFT_ACTIONS = ("draftnew", "draftcreate", "draftretry", "draftopen", "draftrefresh", "draftcheck")
 STRUCTURE_ACTIONS = (
     "str_sections", "str_sp", "str_section", "str_qp",
     "str_question", "str_refresh", "str_draft", "str_label",
     "str_active", "str_required", "str_order",
+    "sec_add", "sec_page", "sec_phase", "sec_custom", "sec_move",
+    "q_add", "q_type", "q_required", "q_optional",
+    "q_options_done", "q_review_page", "q_detail", "q_units", "q_unit_page", "q_unit",
+    "cond_open", "cond_src", "cond_sp", "cond_value", "cond_vp", "cond_clear", "cond_back",
+    "str_bounds", "str_bound",
+    "rule_open", "rule_field", "rule_reset", "rule_check", "rule_clear", "rule_page", "rule_back",
+    "wb_open", "wb_master", "wb_org", "wb_next", "wb_pick", "wb_current", "wb_pin", "wb_clear", "wb_back",
 )
 
 
@@ -122,12 +131,38 @@ async def listing(callback, state, saved, view, api, cursor=None):
     ]
     if result["next_cursor"] is not None:
         rows.append([button(view, "next", "next")])
+    rows.append([button(view, "drafts", "drafts")])
     from handlers.construction.construction_template_drafts import recovery_rows
     rows.extend(recovery_rows(view, await state.get_data()))
     from handlers.construction.construction_template_draft_header import recovery_rows as header_recovery
     rows.extend(header_recovery(view, await state.get_data()))
     from handlers.construction.construction_template_publish import recovery_rows as publication_recovery
     rows.extend(publication_recovery(view, await state.get_data()))
+    await show(callback, state, saved, view, text, rows + back_rows(view))
+
+
+async def draft_listing(callback, state, saved, view, api, *, after_version_id=None):
+    result = await api.list_drafts(after_version_id=after_version_id, **binding(view))
+    view = fresh(view, result, "drafts")
+    view["choices"] = [
+        {name: item[name] for name in ("template_id", "version_id")}
+        for item in result["items"]
+    ]
+    view["next_after_version_id"] = result["next_after_version_id"]
+    text = tr("drafts", view["language"])
+    if not result["items"]:
+        text += "\n\n" + tr("drafts_empty", view["language"])
+    rows = [
+        [InlineKeyboardButton(
+            text=f'{item["title"][:74]} · v{item["version"]}',
+            callback_data=cb(view, "draftpick", index),
+        )]
+        for index, item in enumerate(result["items"])
+    ]
+    if view["next_after_version_id"] is not None:
+        rows.append([button(view, "next", "draftnext")])
+    from handlers.construction.construction_template_create import creation_rows
+    rows.extend(creation_rows(view, await state.get_data()))
     await show(callback, state, saved, view, text, rows + back_rows(view))
 
 
@@ -193,11 +228,23 @@ async def templates_callback(callback, state, bot=None, event_update=None):
         ):
             return
         action, index = parts[1], None
-        if action in ("open", "str_section", "str_question"):
+        if action in ("open", "draftpick", "str_section", "str_question", "rule_field", "wb_pick"):
             if len(parts) != 4 or parts[3] not in {str(n) for n in range(6)}:
                 return
             index = int(parts[3])
-        elif action in ("str_sp", "str_qp"):
+        elif action == "rule_page":
+            if (
+                len(parts) != 4 or not parts[3].isascii() or not parts[3].isdecimal()
+                or len(parts[3]) > 6 or str(int(parts[3])) != parts[3]
+            ):
+                return
+            index = int(parts[3])
+        elif action == "ownlang":
+            if len(parts) != 4 or parts[3] not in {str(n) for n in range(len(SOURCE_LANGUAGES))}:
+                return
+            index = int(parts[3])
+        elif action in ("str_sp", "str_qp", "sec_page", "sec_phase", "q_type", "q_review_page", "q_detail",
+                        "q_unit_page", "q_unit", "cond_src", "cond_sp", "cond_value", "cond_vp", "str_bound"):
             if (
                 len(parts) != 4 or not parts[3].isascii()
                 or not parts[3].isdecimal() or len(parts[3]) > 3
@@ -205,14 +252,21 @@ async def templates_callback(callback, state, bot=None, event_update=None):
             ):
                 return
             index = int(parts[3])
-        elif len(parts) != 3 or action not in ("list", "next", "refresh") + DRAFT_ACTIONS + HEADER_ACTIONS + STRUCTURE_ACTIONS + PUBLISH_ACTIONS:
+        elif len(parts) != 3 or action not in ("list", "next", "refresh", "drafts", "draftnext") + DRAFT_ACTIONS + HEADER_ACTIONS + STRUCTURE_ACTIONS + PUBLISH_ACTIONS + INITIAL_ACTIONS:
             return
         if action in ("open", "next") and view.get("phase") != "list":
+            return
+        if action in ("draftpick", "draftnext") and view.get("phase") != "drafts":
             return
         if action == "refresh" and view.get("phase") != "card":
             return
         saved = snapshot(data)
         try:
+            if action in INITIAL_ACTIONS:
+                await handle_initial_action(
+                    callback, state, saved, view, action, index, bot=bot, event_update=event_update,
+                )
+                return
             if action in PUBLISH_ACTIONS:
                 from handlers.construction.construction_template_publish import handle_publication_action
                 await handle_publication_action(
@@ -243,7 +297,27 @@ async def templates_callback(callback, state, bot=None, event_update=None):
                 return
             async with construction_bot_api_entry(bot=bot, event_update=event_update) as service:
                 api = OrganizationTemplatesBotApi(service)
-                if action == "open":
+                if action == "drafts":
+                    await draft_listing(callback, state, saved, view, api)
+                elif action == "draftnext":
+                    position = view.get("next_after_version_id")
+                    if position is not None:
+                        await draft_listing(
+                            callback, state, saved, view, api, after_version_id=UUID(position),
+                        )
+                elif action == "draftpick":
+                    choices = view.get("choices", [])
+                    if index >= len(choices):
+                        return
+                    from handlers.construction.construction_template_drafts import (
+                        TemplateDraftBotApi, open_draft,
+                    )
+                    selected = {**view, "known_draft": deepcopy(choices[index])}
+                    await open_draft(
+                        callback, state, saved, selected, TemplateDraftBotApi(service),
+                        refresh=False,
+                    )
+                elif action == "open":
                     choices = view.get("choices", [])
                     if index >= len(choices):
                         return
@@ -276,3 +350,74 @@ async def templates_callback(callback, state, bot=None, event_update=None):
 # CON_STAGE2_DRAFT_HEADER_INPUT_V1
 from handlers.construction.construction_template_draft_header import HeaderInput, header_message
 router.message.register(header_message, HeaderInput())
+from handlers.construction.construction_template_create import (
+    InitialTemplateTitle, SOURCE_LANGUAGES, handle_initial_action, initial_title_message,
+)
+router.message.register(initial_title_message, InitialTemplateTitle())
+
+
+async def draft_section_name_filter(message, state):
+    from handlers.construction.construction_template_draft_section import section_name_input
+    return await section_name_input(message, state)
+
+
+async def draft_section_name_message(message, state, bot=None, event_update=None):
+    from handlers.construction.construction_template_draft_section import section_name_message
+    await section_name_message(message, state, bot=bot, event_update=event_update)
+
+
+router.message.register(draft_section_name_message, draft_section_name_filter)
+
+
+async def draft_question_filter(message, state):
+    from handlers.construction.construction_template_draft_question import question_input
+    return await question_input(message, state)
+
+
+async def draft_question_message(message, state, bot=None, event_update=None):
+    from handlers.construction.construction_template_draft_question import question_message
+    await question_message(message, state, bot=bot, event_update=event_update)
+
+
+router.message.register(draft_question_message, draft_question_filter)
+
+
+async def draft_rule_filter(message, state):
+    from handlers.construction.construction_template_draft_rules import rule_input
+    return await rule_input(message, state)
+
+
+async def draft_rule_message(message, state, bot=None):
+    from handlers.construction.construction_template_draft_rules import rule_message
+    await rule_message(message, state, bot=bot)
+
+
+router.message.register(draft_rule_message, draft_rule_filter)
+
+
+
+
+
+# CON_031_TELEGRAM_SERVER_DRAFT_LIST_V1
+
+# CON_031_TELEGRAM_CREATE_TEMPLATE_V1
+
+# CON_032_TELEGRAM_ADD_BASE_SECTION_V1
+
+# CON_033_TELEGRAM_ADD_SIMPLE_QUESTION_V1
+
+# CON_033_TELEGRAM_CHOICE_QUESTIONS_V1
+
+# CON_033_TELEGRAM_EXTENDED_QUESTION_TYPES_V1
+
+# CON_037_TELEGRAM_QUESTION_UNIT_V1
+
+# CON_038_TELEGRAM_DISPLAY_CONDITION_V1
+
+# CON_038_TELEGRAM_NUMERIC_BOUNDS_V1
+
+# CON_038_TELEGRAM_ADVANCED_RULES_V1
+
+# CON_039_TELEGRAM_QUESTION_BINDING_V1
+
+# CON_039A_TELEGRAM_CUSTOM_PHASES_V1

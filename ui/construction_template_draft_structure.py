@@ -59,8 +59,257 @@ label("CALCULATED", "Розрахункове значення", "Расчётн
       "Valor calculado", "Wartość obliczana", "Berechneter Wert", "Berekende waarde")
 
 
+label("add_question", "Додати питання", "Добавить вопрос", "Add question",
+      "Adicionar pergunta", "Dodaj pytanie", "Frage hinzufügen", "Vraag toevoegen")
+label("pick_question_type", "Виберіть тип відповіді.", "Выберите тип ответа.", "Choose the answer type.",
+      "Escolha o tipo de resposta.", "Wybierz typ odpowiedzi.", "Wählen Sie den Antworttyp.",
+      "Kies het antwoordtype.")
+label("ask_question_required", "Зробити питання обов’язковим?", "Сделать вопрос обязательным?",
+      "Make the question required?", "Tornar a pergunta obrigatória?", "Uczynić pytanie obowiązkowym?",
+      "Soll die Frage verpflichtend sein?", "De vraag verplicht maken?")
+label("enter_question", "Введіть текст питання одним рядком (1–120 символів).",
+      "Введите текст вопроса одной строкой (1–120 символов).",
+      "Enter the question on one line (1–120 characters).",
+      "Introduza a pergunta numa linha (1–120 caracteres).",
+      "Wpisz pytanie w jednym wierszu (1–120 znaków).",
+      "Geben Sie die Frage in einer Zeile ein (1–120 Zeichen).",
+      "Voer de vraag in op één regel (1–120 tekens).")
+label("question_added", "Питання додано.", "Вопрос добавлен.", "Question added.",
+      "Pergunta adicionada.", "Dodano pytanie.", "Frage hinzugefügt.", "Vraag toegevoegd.")
+label("open_question", "Відкрити питання", "Открыть вопрос", "Open question",
+      "Abrir pergunta", "Otwórz pytanie", "Frage öffnen", "Vraag openen")
+
+
+label("enter_options",
+      "Надішліть варіанти, по одному на рядок. Можна кількома повідомленнями, до {limit} варіантів.",
+      "Отправьте варианты по одному на строку. Можно несколькими сообщениями, до {limit} вариантов.",
+      "Send one option per line. You can use several messages, up to {limit} options.",
+      "Envie uma opção por linha. Pode usar várias mensagens, até {limit} opções.",
+      "Wyślij każdy wariant w osobnym wierszu. Możesz użyć kilku wiadomości, do {limit} opcji.",
+      "Senden Sie eine Option pro Zeile. Mehrere Nachrichten sind möglich, bis zu {limit} Optionen.",
+      "Stuur één optie per regel. Meerdere berichten zijn mogelijk, tot {limit} opties.")
+label("invalid_options",
+      "Кожен варіант має містити 1–120 символів. Загалом можна додати до {limit} варіантів.",
+      "Каждый вариант должен содержать 1–120 символов. Всего можно добавить до {limit} вариантов.",
+      "Each option must contain 1–120 characters. You can add up to {limit} options in total.",
+      "Cada opção deve ter 1–120 caracteres. Pode adicionar até {limit} opções no total.",
+      "Każda opcja musi mieć 1–120 znaków. Łącznie możesz dodać do {limit} opcji.",
+      "Jede Option muss 1–120 Zeichen enthalten. Insgesamt sind bis zu {limit} Optionen möglich.",
+      "Elke optie moet 1–120 tekens bevatten. In totaal kun je maximaal {limit} opties toevoegen.")
+label("review_options", "Переглянути питання", "Просмотреть вопрос", "Review question",
+      "Rever pergunta", "Sprawdź pytanie", "Frage prüfen", "Vraag bekijken")
+
+
+label("pick_photo_policy", "Виберіть вимогу до фото.", "Выберите требование к фото.",
+      "Choose the photo requirement.", "Escolha o requisito de fotografia.",
+      "Wybierz wymaganie dotyczące zdjęcia.", "Wählen Sie die Fotoanforderung.",
+      "Kies de fotovereiste.")
+label("pick_formula_type", "Виберіть формулу розрахунку.", "Выберите формулу расчёта.",
+      "Choose the calculation formula.", "Escolha a fórmula de cálculo.",
+      "Wybierz formułę obliczeń.", "Wählen Sie die Berechnungsformel.", "Kies de rekenformule.")
+label("photo_policy", "Фото", "Фото", "Photo", "Fotografia", "Zdjęcie", "Foto", "Foto")
+label("formula_type", "Формула", "Формула", "Formula", "Fórmula", "Formuła", "Formel", "Formule")
+label("photo_policy_OPTIONAL", "Необов’язкове", "Необязательно", "Optional",
+      "Opcional", "Opcjonalne", "Optional", "Optioneel")
+label("photo_policy_REQUIRED", "Обов’язкове", "Обязательно", "Required",
+      "Obrigatória", "Wymagane", "Erforderlich", "Verplicht")
+
+for formula, translations in (
+    ("DIRECT", "Пряме значення|Прямое значение|Direct value|Valor direto|Wartość bezpośrednia|Direkter Wert|Directe waarde"),
+    ("RECTANGLE", "Площа прямокутника|Площадь прямоугольника|Rectangle area|Área do retângulo|Pole prostokąta|Rechteckfläche|Oppervlakte rechthoek"),
+    ("WALL_AREA", "Площа стіни|Площадь стены|Wall area|Área da parede|Powierzchnia ściany|Wandfläche|Wandoppervlakte"),
+    ("WALL_NET_AREA", "Площа стіни без отворів|Площадь стены без проёмов|Net wall area|Área líquida da parede|Powierzchnia ściany bez otworów|Nettowandfläche|Netto wandoppervlakte"),
+    ("PERCENT_OF_BASE", "Відсоток від бази|Процент от базы|Percentage of base|Percentagem da base|Procent wartości bazowej|Prozentsatz vom Basiswert|Percentage van basiswaarde"),
+    ("PERIMETER", "Периметр|Периметр|Perimeter|Perímetro|Obwód|Umfang|Omtrek"),
+    ("REVEAL_THREE_SIDES", "Укіс із трьох боків|Откос с трёх сторон|Three-sided reveal|Vão em três lados|Ościeże z trzech stron|Dreiseitige Laibung|Driezijdige dagkant"),
+    ("LINEAR_LENGTH", "Лінійна довжина|Линейная длина|Linear length|Comprimento linear|Długość liniowa|Lineare Länge|Lineaire lengte"),
+    ("COUNT", "Кількість|Количество|Count|Quantidade|Liczba|Anzahl|Aantal"),
+    ("VOLUME", "Об’єм|Объём|Volume|Volume|Objętość|Volumen|Volume"),
+):
+    label("formula_type_" + formula, *translations.split("|"))
+
+
+def question_detail_text(question, language):
+    lines = []
+    for field in ("photo_policy", "formula_type"):
+        value = question.get(field)
+        if value not in (None, "NONE"):
+            lines.append(tr(field, language) + " · " + tr(field + "_" + value, language))
+    return "".join("\n" + line for line in lines)
+
+
+label("pick_unit", "Виберіть одиницю вимірювання.", "Выберите единицу измерения.",
+      "Choose a unit of measurement.", "Escolha uma unidade de medida.",
+      "Wybierz jednostkę miary.", "Wählen Sie eine Maßeinheit.", "Kies een maateenheid.")
+label("no_unit", "Без одиниці", "Без единицы", "No unit", "Sem unidade",
+      "Bez jednostki", "Ohne Einheit", "Zonder eenheid")
+
+
+label("edit_condition", "Умова показу", "Условие показа", "Display condition",
+      "Condição de apresentação", "Warunek wyświetlania", "Anzeigebedingung", "Weergavevoorwaarde")
+label("condition_pick_source",
+      "Виберіть попереднє питання, від відповіді на яке залежить показ.",
+      "Выберите предыдущий вопрос, от ответа на который зависит показ.",
+      "Choose the earlier question whose answer controls visibility.",
+      "Escolha a pergunta anterior cuja resposta controla a apresentação.",
+      "Wybierz wcześniejsze pytanie, którego odpowiedź steruje wyświetlaniem.",
+      "Wählen Sie die frühere Frage, deren Antwort die Anzeige steuert.",
+      "Kies de eerdere vraag waarvan het antwoord de weergave bepaalt.")
+label("condition_no_sources",
+      "Поки немає попередніх питань типу «Так / ні» або «Один варіант».",
+      "Пока нет предыдущих вопросов типа «Да / нет» или «Один вариант».",
+      "There are no earlier yes/no or single-choice questions.",
+      "Ainda não há perguntas anteriores de sim/não ou escolha única.",
+      "Brak wcześniejszych pytań typu tak/nie lub jednokrotnego wyboru.",
+      "Es gibt keine früheren Ja/Nein- oder Einfachauswahlfragen.",
+      "Er zijn geen eerdere ja/nee-vragen of vragen met één antwoord.")
+label("condition_pick_answer", "Виберіть відповідь, за якої питання буде видно.",
+      "Выберите ответ, при котором вопрос будет виден.", "Choose the answer that shows this question.",
+      "Escolha a resposta que apresenta esta pergunta.", "Wybierz odpowiedź, która wyświetli to pytanie.",
+      "Wählen Sie die Antwort, bei der diese Frage angezeigt wird.",
+      "Kies het antwoord waarbij deze vraag wordt getoond.")
+label("condition_when", "Показувати питання за такої відповіді",
+      "Показывать вопрос при таком ответе", "Show the question for this answer",
+      "Mostrar a pergunta com esta resposta", "Wyświetl pytanie przy tej odpowiedzi",
+      "Frage bei dieser Antwort anzeigen", "Toon de vraag bij dit antwoord")
+label("condition_clear", "Прибрати умову", "Убрать условие", "Remove condition",
+      "Remover condição", "Usuń warunek", "Bedingung entfernen", "Voorwaarde verwijderen")
+label("condition_clear_review", "Прибрати додаткову умову показу цього питання?",
+      "Убрать дополнительное условие показа этого вопроса?",
+      "Remove this question’s additional display condition?",
+      "Remover a condição adicional de apresentação desta pergunta?",
+      "Usunąć dodatkowy warunek wyświetlania tego pytania?",
+      "Die zusätzliche Anzeigebedingung für diese Frage entfernen?",
+      "De extra weergavevoorwaarde van deze vraag verwijderen?")
+label("to_question", "До питання", "К вопросу", "Back to question",
+      "Voltar à pergunta", "Wróć do pytania", "Zurück zur Frage", "Terug naar de vraag")
+
+
+label("advanced_rules", "Розширені правила", "Расширенные правила", "Advanced rules",
+      "Regras avançadas", "Reguły zaawansowane", "Erweiterte Regeln", "Geavanceerde regels")
+label("rule_show_if", "Умова показу · JSON", "Условие показа · JSON", "Display condition · JSON",
+      "Condição de apresentação · JSON", "Warunek wyświetlenia · JSON", "Anzeigebedingung · JSON", "Weergavevoorwaarde · JSON")
+label("rule_input_schema", "Схема введення · JSON", "Схема ввода · JSON", "Input schema · JSON",
+      "Esquema de entrada · JSON", "Schemat danych wejściowych · JSON", "Eingabeschema · JSON", "Invoerschema · JSON")
+label("rule_validation_schema", "Схема перевірки · JSON", "Схема проверки · JSON", "Validation schema · JSON",
+      "Esquema de validação · JSON", "Schemat walidacji · JSON", "Validierungsschema · JSON", "Validatieschema · JSON")
+label("rule_input", "Надішліть повний JSON вибраного правила. Можна кількома повідомленнями.",
+      "Отправьте полный JSON выбранного правила. Можно несколькими сообщениями.",
+      "Send the complete JSON for this rule. You can use multiple messages.",
+      "Envie o JSON completo desta regra. Pode usar várias mensagens.",
+      "Wyślij pełny JSON tej reguły. Możesz użyć kilku wiadomości.",
+      "Senden Sie den vollständigen JSON-Code dieser Regel, bei Bedarf in mehreren Nachrichten.",
+      "Stuur de volledige JSON voor deze regel. Meerdere berichten zijn mogelijk.")
+label("rule_condition_hint", "Для груп умов використовуйте all або any. Коди попередніх питань показані вище.",
+      "Для групп условий используйте all или any. Коды предыдущих вопросов показаны выше.",
+      "Use all or any to group conditions. See the earlier question codes above.",
+      "Use all ou any para agrupar condições. Os códigos das perguntas anteriores estão acima.",
+      "Użyj all lub any do grupowania warunków. Kody wcześniejszych pytań są powyżej.",
+      "Verwenden Sie all oder any für Gruppen. Die Codes früherer Fragen stehen oben.",
+      "Gebruik all of any voor groepen. De codes van eerdere vragen staan hierboven.")
+label("rule_reference_codes", "Коди попередніх питань", "Коды предыдущих вопросов", "Earlier question codes",
+      "Códigos das perguntas anteriores", "Kody wcześniejszych pytań", "Codes früherer Fragen", "Codes van eerdere vragen")
+label("rule_received", "Символів введено: {count}", "Введено символов: {count}", "Characters entered: {count}",
+      "Caracteres introduzidos: {count}", "Wpisane znaki: {count}", "Eingegebene Zeichen: {count}", "Ingevoerde tekens: {count}")
+label("rule_preview", "Перевірити й переглянути", "Проверить и просмотреть", "Validate and preview",
+      "Validar e pré-visualizar", "Sprawdź i wyświetl", "Prüfen und ansehen", "Valideren en bekijken")
+label("rule_reset", "Очистити введене", "Очистить введённое", "Clear entered text",
+      "Limpar texto introduzido", "Wyczyść wpisany tekst", "Eingegebenen Text löschen", "Ingevoerde tekst wissen")
+label("rule_clear", "Прибрати збережене правило", "Убрать сохранённое правило", "Remove saved rule",
+      "Remover regra guardada", "Usuń zapisaną regułę", "Gespeicherte Regel entfernen", "Opgeslagen regel verwijderen")
+label("rule_invalid", "JSON або правило недійсні. Перевірте структуру, коди питань і межі.",
+      "JSON или правило недействительны. Проверьте структуру, коды вопросов и границы.",
+      "The JSON or rule is invalid. Check the structure, question codes and bounds.",
+      "O JSON ou a regra são inválidos. Verifique a estrutura, os códigos e os limites.",
+      "JSON lub reguła są nieprawidłowe. Sprawdź strukturę, kody pytań i granice.",
+      "JSON oder Regel sind ungültig. Prüfen Sie Struktur, Fragecodes und Grenzen.",
+      "De JSON of regel is ongeldig. Controleer de structuur, vraagcodes en grenzen.")
+label("rule_too_large", "Правило перевищує ліміт розміру шаблону.",
+      "Правило превышает лимит размера шаблона.", "The rule exceeds the template size limit.",
+      "A regra excede o limite de tamanho do modelo.", "Reguła przekracza limit rozmiaru szablonu.",
+      "Die Regel überschreitet die Größengrenze der Vorlage.", "De regel overschrijdt de maximale sjabloongrootte.")
+
+
+label("bind_work_type", "Прив’язати вид роботи", "Привязать вид работы", "Link work type",
+      "Associar tipo de trabalho", "Powiąż rodzaj pracy", "Arbeitsart verknüpfen", "Werktype koppelen")
+label("binding_MASTER", "Системний довідник", "Системный справочник", "System catalog",
+      "Catálogo do sistema", "Katalog systemowy", "Systemkatalog", "Systeemcatalogus")
+label("binding_ORGANIZATION", "Види робіт організації", "Виды работ организации", "Organization work types",
+      "Tipos de trabalho da organização", "Rodzaje prac organizacji", "Arbeitsarten der Organisation", "Werktypen van de organisatie")
+label("binding_sources", "До вибору довідника", "К выбору справочника", "Choose another catalog",
+      "Escolher outro catálogo", "Wybierz inny katalog", "Anderen Katalog wählen", "Andere catalogus kiezen")
+label("pick_binding_work", "Виберіть опублікований вид роботи.", "Выберите опубликованный вид работы.",
+      "Choose a published work type.", "Escolha um tipo de trabalho publicado.",
+      "Wybierz opublikowany rodzaj pracy.", "Wählen Sie eine veröffentlichte Arbeitsart.",
+      "Kies een gepubliceerd werktype.")
+label("binding_no_work", "На цій сторінці немає доступних опублікованих видів робіт.",
+      "На этой странице нет доступных опубликованных видов работ.",
+      "There are no available published work types on this page.",
+      "Não há tipos de trabalho publicados disponíveis nesta página.",
+      "Na tej stronie nie ma dostępnych opublikowanych rodzajów prac.",
+      "Auf dieser Seite sind keine verfügbaren veröffentlichten Arbeitsarten vorhanden.",
+      "Op deze pagina staan geen beschikbare gepubliceerde werktypen.")
+label("binding_policy", "Виберіть, яку версію використовувати в нових замірах.",
+      "Выберите, какую версию использовать в новых замерах.",
+      "Choose the version policy for new surveys.", "Escolha a política de versão para novos levantamentos.",
+      "Wybierz zasady wersjonowania dla nowych pomiarów.", "Wählen Sie die Version für neue Aufmaße.",
+      "Kies het versiebeleid voor nieuwe opmetingen.")
+label("binding_current", "Поточна опублікована версія", "Текущая опубликованная версия",
+      "Current published version", "Versão publicada atual", "Bieżąca opublikowana wersja",
+      "Aktuell veröffentlichte Version", "Huidige gepubliceerde versie")
+label("binding_pin", "Зафіксувати вибрану версію", "Закрепить выбранную версию",
+      "Pin selected version", "Fixar versão selecionada", "Przypnij wybraną wersję",
+      "Ausgewählte Version fixieren", "Geselecteerde versie vastzetten")
+label("binding_PINNED", "Зафіксована версія", "Закреплённая версия", "Pinned version",
+      "Versão fixada", "Przypięta wersja", "Fixierte Version", "Vastgezette versie")
+label("binding_clear", "Прибрати прив’язку", "Убрать привязку", "Remove link",
+      "Remover associação", "Usuń powiązanie", "Verknüpfung entfernen", "Koppeling verwijderen")
+label("binding_none", "Вид роботи не прив’язано", "Вид работы не привязан", "No work type linked",
+      "Nenhum tipo de trabalho associado", "Nie powiązano rodzaju pracy",
+      "Keine Arbeitsart verknüpft", "Geen werktype gekoppeld")
+
+
+def binding_text(question, language):
+    source = question.get("work_type_source")
+    if source is None:
+        return "\n" + tr("binding_none", language)
+    policy = "binding_PINNED" if question["work_type_version_policy"] == "PINNED" else "binding_current"
+    return "\n" + tr("binding_" + source, language) + " · " + tr(policy, language)
+
+
+label("add_custom_phase", "Додати власний етап", "Добавить свой этап", "Add custom phase",
+      "Adicionar fase própria", "Dodaj własny etap", "Eigene Phase hinzufügen", "Eigen werkfase toevoegen")
+label("pick_phase_anchor", "Виберіть, після якого базового етапу буде власний.",
+      "Выберите, после какого базового этапа будет свой этап.",
+      "Choose the base phase after which the custom phase will appear.",
+      "Escolha a fase de base após a qual aparece a fase própria.",
+      "Wybierz etap bazowy, po którym pojawi się własny etap.",
+      "Wählen Sie die Basisphase, nach der die eigene Phase angezeigt wird.",
+      "Kies de basisfase waarna de eigen fase verschijnt.")
+label("after_base_phase", "Після базового етапу", "После базового этапа", "After base phase",
+      "Após a fase de base", "Po etapie bazowym", "Nach Basisphase", "Na basisfase")
+label("move_custom_phase", "Змінити місце етапу", "Изменить позицию этапа", "Move custom phase",
+      "Mover fase própria", "Przenieś własny etap", "Eigene Phase verschieben", "Eigen werkfase verplaatsen")
+
+
 def tr(key, language):
     if key not in LABELS:
         return common_tr(key, language)
     code = (language or "ru").lower().split("-", 1)[0]
     return LABELS[key].get(code, LABELS[key]["ru"])
+
+# CON_033_TELEGRAM_ADD_SIMPLE_QUESTION_V1
+
+# CON_033_TELEGRAM_CHOICE_QUESTIONS_V1
+
+# CON_033_TELEGRAM_EXTENDED_QUESTION_TYPES_V1
+
+# CON_037_TELEGRAM_QUESTION_UNIT_V1
+
+# CON_038_TELEGRAM_DISPLAY_CONDITION_V1
+
+# CON_038_TELEGRAM_ADVANCED_RULES_V1
+
+# CON_039_TELEGRAM_QUESTION_BINDING_V1
+
+# CON_039A_TELEGRAM_CUSTOM_PHASES_V1

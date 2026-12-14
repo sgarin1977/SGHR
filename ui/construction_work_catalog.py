@@ -293,6 +293,112 @@ WORDS = {
 }
 
 
+WORDS.update({
+    "map_title": ("Комерційні зіставлення", "Коммерческие сопоставления", "Commercial mappings",
+                  "Correspondências comerciais", "Mapowania komercyjne", "Kommerzielle Zuordnungen", "Commerciële koppelingen"),
+    "map_to_type": ("До виду роботи", "К виду работы", "Back to work type",
+                    "Voltar ao tipo de trabalho", "Wróć do rodzaju pracy", "Zurück zur Arbeitsart", "Terug naar werktype"),
+    "map_create": ("Додати зіставлення", "Добавить сопоставление", "Add mapping",
+                   "Adicionar correspondência", "Dodaj mapowanie", "Zuordnung hinzufügen", "Koppeling toevoegen"),
+    "map_empty": ("Для цієї версії зіставлень ще немає.", "Для этой версии сопоставлений пока нет.",
+                  "This version has no mappings yet.", "Ainda não há correspondências para esta versão.",
+                  "Brak mapowań dla tej wersji.", "Für diese Version gibt es noch keine Zuordnungen.",
+                  "Deze versie heeft nog geen koppelingen."),
+    "map_choose_target": ("Виберіть комерційну роботу організації.", "Выберите коммерческую работу организации.",
+                          "Choose the organization’s commercial work item.", "Escolha o trabalho comercial da organização.",
+                          "Wybierz pozycję komercyjną organizacji.", "Wählen Sie die kommerzielle Leistung der Organisation.",
+                          "Kies de commerciële werkpost van de organisatie."),
+    "map_target_missing": ("Комерційна робота недоступна", "Коммерческая работа недоступна",
+                           "Commercial work item unavailable", "Trabalho comercial indisponível",
+                           "Pozycja komercyjna niedostępna", "Kommerzielle Leistung nicht verfügbar",
+                           "Commerciële werkpost niet beschikbaar"),
+    "map_target_inactive": ("Робота неактивна. Виберіть активну роботу.", "Работа неактивна. Выберите активную работу.",
+                            "This work item is inactive. Choose an active item.",
+                            "O trabalho está inativo. Escolha um trabalho ativo.",
+                            "Pozycja jest nieaktywna. Wybierz aktywną pozycję.",
+                            "Die Leistung ist inaktiv. Wählen Sie eine aktive Leistung.",
+                            "De werkpost is inactief. Kies een actieve werkpost."),
+    "map_retry": ("Отримати результат запису", "Получить результат записи", "Retrieve save result",
+                  "Obter o resultado da gravação", "Pobierz wynik zapisu",
+                  "Speicherergebnis abrufen", "Opslagresultaat ophalen"),
+    "map_overlap": ("Період перетинається з іншим активним зіставленням цієї версії.",
+                    "Период пересекается с другим активным сопоставлением этой версии.",
+                    "The period overlaps another active mapping for this version.",
+                    "O período sobrepõe-se a outra correspondência ativa desta versão.",
+                    "Okres nakłada się na inne aktywne mapowanie tej wersji.",
+                    "Der Zeitraum überschneidet sich mit einer anderen aktiven Zuordnung dieser Version.",
+                    "De periode overlapt een andere actieve koppeling voor deze versie."),
+    "map_saved": ("Зіставлення збережено.", "Сопоставление сохранено.", "Mapping saved.",
+                  "Correspondência guardada.", "Zapisano mapowanie.", "Zuordnung gespeichert.", "Koppeling opgeslagen."),
+    "map_valid_from": ("Початок", "Начало", "Starts", "Início", "Początek", "Beginn", "Begin"),
+    "map_valid_until": ("Закінчення", "Окончание", "Ends", "Fim", "Koniec", "Ende", "Einde"),
+    "map_without_limit": ("Без обмеження", "Без ограничения", "Unlimited",
+                          "Sem limite", "Bez ograniczeń", "Ohne Begrenzung", "Zonder limiet"),
+    "map_published_types": ("Опубліковані види робіт організації", "Опубликованные виды работ организации",
+                            "Published organization work types", "Tipos de trabalho publicados da organização",
+                            "Opublikowane rodzaje prac organizacji", "Veröffentlichte Arbeitsarten der Organisation",
+                            "Gepubliceerde werktypen van de organisatie"),
+})
+
+
+WORDS.update({
+    "map_edit_target": ("Змінити комерційну роботу", "Изменить коммерческую работу", "Change commercial work",
+                        "Alterar trabalho comercial", "Zmień pozycję komercyjną", "Kommerzielle Leistung ändern",
+                        "Commerciële werkpost wijzigen"),
+    "map_enable": ("Активувати", "Активировать", "Activate", "Ativar", "Aktywuj", "Aktivieren", "Activeren"),
+    "map_disable": ("Деактивувати", "Деактивировать", "Deactivate", "Desativar", "Dezaktywuj", "Deaktivieren", "Deactiveren"),
+    "map_edit_valid_from": ("Змінити початок дії", "Изменить начало действия", "Change start date",
+                            "Alterar início", "Zmień początek", "Beginn ändern", "Begindatum wijzigen"),
+    "map_edit_valid_until": ("Змінити закінчення дії", "Изменить окончание действия", "Change end date",
+                             "Alterar fim", "Zmień koniec", "Ende ändern", "Einddatum wijzigen"),
+    "map_date_prompt": ("Введіть дату й час із часовим поясом, наприклад 2026-12-15T09:00:00+01:00.",
+                        "Введите дату и время с часовым поясом, например 2026-12-15T09:00:00+01:00.",
+                        "Enter date and time with a UTC offset, for example 2026-12-15T09:00:00+01:00.",
+                        "Introduza data, hora e fuso horário, por exemplo 2026-12-15T09:00:00+01:00.",
+                        "Wpisz datę, godzinę i strefę czasową, np. 2026-12-15T09:00:00+01:00.",
+                        "Geben Sie Datum, Uhrzeit und UTC-Versatz ein, z. B. 2026-12-15T09:00:00+01:00.",
+                        "Voer datum, tijd en UTC-offset in, bijvoorbeeld 2026-12-15T09:00:00+01:00."),
+    "map_clear_date": ("Прибрати обмеження", "Убрать ограничение", "Remove date limit",
+                        "Remover limite de data", "Usuń ograniczenie daty", "Datumsgrenze entfernen", "Datumgrens verwijderen"),
+    "map_invalid_period": ("Перевірте формат і часовий пояс. Закінчення має бути пізніше за початок.",
+                            "Проверьте формат и часовой пояс. Окончание должно быть позже начала.",
+                            "Check the format and timezone. The end must be later than the start.",
+                            "Verifique o formato e o fuso horário. O fim deve ser posterior ao início.",
+                            "Sprawdź format i strefę czasową. Koniec musi być późniejszy niż początek.",
+                            "Prüfen Sie Format und Zeitzone. Das Ende muss nach dem Beginn liegen.",
+                            "Controleer het formaat en de tijdzone. Het einde moet na het begin liggen."),
+    "map_to_mapping": ("До зіставлення", "К сопоставлению", "Back to mapping",
+                        "Voltar à correspondência", "Wróć do mapowania", "Zurück zur Zuordnung", "Terug naar koppeling"),
+    "map_unchanged": ("Значення вже збережені.", "Значения уже сохранены.", "These values are already saved.",
+                      "Os valores já estão guardados.", "Wartości są już zapisane.",
+                      "Die Werte sind bereits gespeichert.", "Deze waarden zijn al opgeslagen."),
+    "map_stale": ("Зіставлення змінилося. Оновіть картку й повторіть редагування.",
+                   "Сопоставление изменилось. Обновите карточку и повторите редактирование.",
+                   "The mapping changed. Refresh it before editing again.",
+                   "A correspondência mudou. Atualize-a antes de editar novamente.",
+                   "Mapowanie zmieniło się. Odśwież je przed ponowną edycją.",
+                   "Die Zuordnung wurde geändert. Aktualisieren Sie sie vor der Bearbeitung.",
+                   "De koppeling is gewijzigd. Vernieuw deze voordat je opnieuw bewerkt."),
+})
+
+
+WORDS.update({
+    'master_settings_title': ('Налаштування виду роботи для організації', 'Настройки вида работы организации', 'Organization settings for this work type', 'Definições da organização para este tipo de trabalho', 'Ustawienia organizacji dla typu pracy', 'Organisationseinstellungen für diesen Arbeitstyp', 'Organisatie-instellingen voor dit werktype'),
+    'master_enable': ('Увімкнути', 'Включить', 'Enable', 'Ativar', 'Włącz', 'Aktivieren', 'Inschakelen'),
+    'master_disable': ('Вимкнути', 'Отключить', 'Disable', 'Desativar', 'Wyłącz', 'Deaktivieren', 'Uitschakelen'),
+    'master_order': ('Порядок показу', 'Порядок показа', 'Display order', 'Ordem de apresentação', 'Kolejność wyświetlania', 'Anzeigereihenfolge', 'Weergavevolgorde'),
+    'master_preferred': ('Пріоритетний вид роботи', 'Предпочтительный вид работы', 'Preferred work type', 'Tipo de trabalho preferencial', 'Preferowany typ pracy', 'Bevorzugter Arbeitstyp', 'Voorkeurswerktype'),
+    'master_default': ('За замовчуванням', 'По умолчанию', 'Default', 'Predefinição', 'Domyślnie', 'Standard', 'Standaard'),
+    'master_yes': ('Так', 'Да', 'Yes', 'Sim', 'Tak', 'Ja', 'Ja'),
+    'master_no': ('Ні', 'Нет', 'No', 'Não', 'Nie', 'Nein', 'Nee'),
+    'master_order_prompt': ('Введіть цілий номер порядку від −2147483648 до 2147483647.', 'Введите целое число от −2147483648 до 2147483647.', 'Enter an integer between −2147483648 and 2147483647.', 'Introduza um inteiro entre −2147483648 e 2147483647.', 'Wpisz liczbę całkowitą od −2147483648 do 2147483647.', 'Geben Sie eine ganze Zahl von −2147483648 bis 2147483647 ein.', 'Voer een geheel getal in van −2147483648 tot 2147483647.'),
+    'master_alias_prompt': ('Введіть назву для своєї організації.', 'Введите название для своей организации.', 'Enter the display name for your organization.', 'Introduza o nome a mostrar na sua organização.', 'Wpisz nazwę wyświetlaną w swojej organizacji.', 'Geben Sie den Anzeigenamen für Ihre Organisation ein.', 'Voer de weergavenaam voor uw organisatie in.'),
+    'master_review': ('Перевірте зміни перед збереженням.', 'Проверьте изменения перед сохранением.', 'Review the changes before saving.', 'Verifique as alterações antes de guardar.', 'Sprawdź zmiany przed zapisaniem.', 'Prüfen Sie die Änderungen vor dem Speichern.', 'Controleer de wijzigingen voordat u ze opslaat.'),
+    'master_same': ('Це значення вже встановлено.', 'Это значение уже установлено.', 'This value is already set.', 'Este valor já está definido.', 'Ta wartość jest już ustawiona.', 'Dieser Wert ist bereits eingestellt.', 'Deze waarde is al ingesteld.'),
+    'master_refresh_write': ('Оновіть список і перевірте, чи збереглася зміна.', 'Обновите список и проверьте, сохранилось ли изменение.', 'Refresh the list to check whether your change was saved.', 'Atualize a lista para confirmar se a alteração foi guardada.', 'Odśwież listę, aby sprawdzić, czy zmiana została zapisana.', 'Aktualisieren Sie die Liste, um zu prüfen, ob die Änderung gespeichert wurde.', 'Vernieuw de lijst om te controleren of de wijziging is opgeslagen.'),
+})
+
+
 def tr(key, language):
     if key in ("pending", "retry"):
         return pricing_tr(key, language)
@@ -377,3 +483,9 @@ def import_preview_text(preview, *, offset, limit, language):
                 detail += " · " + escape(row.unit_code[:24])
         lines.append(detail)
     return "\n".join(lines)
+
+# CON_039H_TELEGRAM_BASE_MAPPINGS_V1
+
+# CON_039H_TELEGRAM_BASE_MAPPING_EDITS_V1
+
+# CON_039F_TELEGRAM_MASTER_PREFERENCES_V1

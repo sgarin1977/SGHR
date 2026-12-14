@@ -545,9 +545,9 @@ class ConstructionOrganizationWorkTypeService:
                 actor=actor, work_type_id=work_type_id, version_id=version_id, transaction=transaction,
             )
 
-    async def list_work_types(self, *, actor, limit=20, after_work_type_id=None):
+    async def list_work_types(self, *, actor, limit=20, after_work_type_id=None, published_only=False):
         if (
-            type(limit) is not int or not 1 <= limit <= 100
+            type(published_only) is not bool or type(limit) is not int or not 1 <= limit <= 100
             or (after_work_type_id is not None and not isinstance(after_work_type_id, UUID))
         ):
             raise ConstructionOnboardingValidationError("Invalid organization work-type catalog position.")
@@ -556,12 +556,18 @@ class ConstructionOrganizationWorkTypeService:
             rows = await self.repository.list_work_types(
                 tenant_id=actor.tenant_id, as_of=as_of, limit=limit + 1,
                 after_work_type_id=after_work_type_id,
+                **({"published_only": True} if published_only else {}),
             )
             await self._recheck(actor, transaction)
             if not isinstance(rows, (list, tuple)) or len(rows) > limit + 1:
                 raise ConstructionOnboardingOperationError("Organization work-type catalog page differs.")
 
             items = tuple(self._catalog_item(row, tenant_id=actor.tenant_id, as_of=as_of) for row in rows)
+            if published_only and any(
+                not item.work_type.active or item.latest_version is None
+                or item.latest_version.status != "PUBLISHED" for item in items
+            ):
+                raise ConstructionOnboardingOperationError("Published catalog scope differs.")
             ids = [item.work_type.id for item in items]
             if ids != sorted(set(ids)) or (ids and after_work_type_id is not None and ids[0] <= after_work_type_id):
                 raise ConstructionOnboardingOperationError("Organization work-type catalog order differs.")
@@ -811,3 +817,5 @@ def build_construction_organization_work_type_service(*, session, now_provider=N
 # CON_039C_VALIDATE_PARAMETER_CONDITIONS_AT_PUBLICATION_V1
 
 # CON_039C_VALIDATE_PARAMETER_SCHEMAS_AT_PUBLICATION_V1
+
+# CON_039_TELEGRAM_QUESTION_BINDING_V1

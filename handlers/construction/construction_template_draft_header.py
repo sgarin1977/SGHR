@@ -13,6 +13,9 @@ from services.construction.construction_bot_api_entry import construction_bot_ap
 from services.construction.construction_template_draft_header_bot_api import (
     TemplateDraftHeaderBotApi, text_value,
 )
+from services.construction.construction_template_draft_label_bot_api import (
+    NUMERIC_BOUND_FIELDS, decimal_text, numeric_bound_target,
+)
 from services.construction.construction_language_bot_api import problem
 from ui.construction_template_draft_header import tr
 
@@ -78,7 +81,10 @@ async def input_form(callback, state, saved, view, api, field, *, kind=None, ite
     ):
         raise problem(409, "ROW_VERSION_CONFLICT")
     preview = None
-    if kind is None:
+    is_bound = kind == "QUESTION" and field in NUMERIC_BOUND_FIELDS
+    if is_bound:
+        original = numeric_bound_target(item, item_id)["validation_schema"].get(field)
+    elif kind is None:
         original = item[field]
     else:
         if field not in ("label", "sort_order"):
@@ -112,15 +118,18 @@ async def input_form(callback, state, saved, view, api, field, *, kind=None, ite
         },
     }
     language = view["language"]
+    current_key = "bound_current" if is_bound else "order_current" if field == "sort_order" else "current"
+    entry_key = "bound_enter" if is_bound else "order_enter" if field == "sort_order" else "enter"
     text = (
         tr(field, language)
         + "\n\n" + tr("original_language", language) + ": " + item["source_language"]
-        + "\n\n" + tr("order_current" if field == "sort_order" else "current", language) + ":\n"
+        + "\n\n" + tr(current_key, language) + ":\n"
         + (tr("empty", language) if original is None else escape(str(original)))
-        + "\n\n" + tr("order_enter" if field == "sort_order" else "enter", language)
+        + "\n\n" + tr(entry_key, language)
         + ("" if preview is None else "\n\n" + tr("order_neighbours", language) + ":\n" + escape(preview))
     )
-    rows = [[button(view, "clear", "hdr_clear")]] if field == "description" else []
+    can_clear = field == "description" or (is_bound and original is not None)
+    rows = [[button(view, "clear_bound" if is_bound else "clear", "hdr_clear")]] if can_clear else []
     rows.append([button(view, "cancel", "hdr_back")])
     await show(callback, state, saved, view, text, rows)
 
@@ -143,11 +152,14 @@ async def prepare(event, state, saved, view, api, value):
     old = tr("empty", language) if result["original"] is None else escape(str(result["original"]))
     new = tr("empty", language) if result["value"] is None else escape(str(result["value"]))
     is_order = edit["field"] == "sort_order"
+    is_bound = edit["field"] in NUMERIC_BOUND_FIELDS
+    title_key = "bound_review" if is_bound else "order_review" if is_order else "review"
+    note = "" if is_bound else "\n\n" + tr("order_note" if is_order else "translation_note", language)
     text = (
-        tr("order_review" if is_order else "review", language)
+        tr(title_key, language)
         + "\n\n" + tr("original_language", language) + ": " + result["request"]["source_language"]
         + "\n\n" + tr(edit["field"], language) + ":\n" + old + "\n→\n" + new
-        + "\n\n" + tr("order_note" if is_order else "translation_note", language)
+        + note
     )
     await show(event, state, saved, next_view, text, [
         [button(next_view, "save", "hdr_save")],
@@ -218,6 +230,37 @@ async def execute(callback, state, saved, view, api, *, retry):
     operations.pop(key, None)
     await state.update_data(**{cards.HEADER_PENDING: operations})
     saved = {**saved, cards.HEADER_PENDING: deepcopy(operations)}
+    if operation.get("operation") == "append_question":
+        from handlers.construction import construction_template_draft_structure as structure
+
+        item = result["item"]
+        view = {
+            **cards.fresh(view, result, "structure_questions"),
+            "draft": structure.selector(item), "source_language": item["source_language"],
+            "structure": {"kind": "questions", "section_id": result["section_id"], "page": 0},
+            "choice_ids": [result["question_id"]],
+        }
+        language = view["language"]
+        await show(callback, state, saved, view, structure.tr("question_added", language), [
+            [structure.button(view, "open_question", "str_question", 0)],
+            [structure.button(view, "back_questions", "str_qp", 0)],
+        ])
+        return
+    if operation.get("operation") == "append_section":
+        from handlers.construction import construction_template_draft_section as section_form
+        from handlers.construction.construction_template_draft_structure import selector
+
+        item = result["item"]
+        view = {
+            **cards.fresh(view, result, "structure_sections"),
+            "draft": selector(item), "source_language": item["source_language"],
+            "structure": {"kind": "sections", "page": 0},
+            "choice_ids": [result["section_id"]],
+        }
+        await show(callback, state, saved, view, section_form.tr("section_added", view["language"]), [
+            [section_form.button(view, "open_section", "str_section", 0)], section_form.back(view),
+        ])
+        return
     view = {
         **cards.fresh(view, result, "header_saved"),
         "draft": {
@@ -255,7 +298,7 @@ async def handle_header_action(
     if action in ("hdr_title", "hdr_description") and phase != "draft":
         return
     if action == "hdr_clear" and (
-        phase != "header_input" or view["header_edit"]["field"] != "description"
+        phase != "header_input" or view["header_edit"]["field"] not in ("description", *NUMERIC_BOUND_FIELDS)
     ):
         return
     if action == "hdr_save" and phase != "header_review":
@@ -308,10 +351,13 @@ async def header_message(message, state, bot=None, event_update=None):
             if field == "sort_order":
                 from services.construction.construction_template_draft_label_bot_api import order_value
                 value = order_value(message.text)
+            elif field in NUMERIC_BOUND_FIELDS:
+                value = decimal_text(message.text)
             else:
                 value = text_value("title" if field == "label" else field, message.text)
         except ValueError:
-            await message.answer(tr("order_enter" if field == "sort_order" else "enter", view["language"]))
+            key = "bound_enter" if field in NUMERIC_BOUND_FIELDS else "order_enter" if field == "sort_order" else "enter"
+            await message.answer(tr(key, view["language"]))
             return
         try:
             async with construction_bot_api_entry(bot=bot, event_update=event_update) as service:
@@ -319,4 +365,13 @@ async def header_message(message, state, bot=None, event_update=None):
                     message, state, saved, view, TemplateDraftHeaderBotApi(service), value,
                 )
         except Exception as error:
+            if getattr(error, "code", None) == "TEMPLATE_BOUNDS_CONFLICT" and cards.same(await state.get_data(), saved):
+                await message.answer(tr("bounds_conflict", view["language"]))
+                return
             await failure(message, state, saved, view, error)
+
+# CON_032_TELEGRAM_ADD_BASE_SECTION_V1
+
+# CON_033_TELEGRAM_ADD_SIMPLE_QUESTION_V1
+
+# CON_038_TELEGRAM_NUMERIC_BOUNDS_V1

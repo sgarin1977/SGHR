@@ -12,6 +12,10 @@ from services.construction.construction_organization_templates_bot_api import (
 )
 from services.construction.construction_language_bot_api import problem
 
+from services.construction.construction_template_create_workflow import (
+    InitialTemplateCreated, InitialTemplateRequest,
+)
+
 PATH = "construction/settings/measurement-templates"
 REQUEST_FIELDS = {
     "template_id", "base_version_id", "expected_template_row_version",
@@ -21,6 +25,32 @@ REQUEST_FIELDS = {
 
 
 class TemplateDraftBotApi(OrganizationTemplatesBotApi):
+    async def create_initial_template(self, *, request, **binding):
+        fields = set(InitialTemplateRequest.model_fields)
+        if not isinstance(request, dict) or set(request) != fields | {"key"}:
+            raise ValueError("Invalid initial template request.")
+        key = request["key"]
+        if not isinstance(key, str) or re.fullmatch(r"[0-9a-f]{32}", key) is None:
+            raise ValueError("Invalid initial template key.")
+        body = InitialTemplateRequest.model_validate({name: request[name] for name in fields})
+        payload = body.model_dump(mode="json")
+        session, context = await self.context(**binding)
+        result = await self.entry.api.construction._request(
+            "POST", PATH, session=session, json_body=payload, idempotency_key=key,
+        )
+        try:
+            item = InitialTemplateCreated.model_validate_json(json.dumps(result.data, allow_nan=False))
+            if (
+                result.meta != {} or item.tenant_id != session.tenant_id
+                or item.created_by != session.user_id
+                or item.template_id == item.version_id
+                or item.model_dump(mode="json", include=fields) != payload
+            ):
+                raise ValueError("Initial template receipt differs.")
+        except (ValueError, TypeError, AttributeError):
+            raise problem() from None
+        return {**context, "item": item.model_dump(mode="json")}
+
     async def create_draft(self, *, request, **binding):
         if not isinstance(request, dict) or set(request) != REQUEST_FIELDS:
             raise ValueError("Invalid draft request.")
@@ -145,3 +175,5 @@ class TemplateDraftBotApi(OrganizationTemplatesBotApi):
                 section_references=[ref.model_dump(mode="json") for ref in item.section_references],
             )
         return {**context, "item": projected}
+
+# CON_031_TELEGRAM_CREATE_TEMPLATE_V1

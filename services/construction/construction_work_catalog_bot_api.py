@@ -14,6 +14,7 @@ from api.routes.construction_organization_work_items import (
 )
 from api.routes.construction_master_work_types import (
     MasterWorkTypeListEnvelope, MasterWorkTypeUkrainianFields, MasterWorkTypeVersionEnvelope,
+    MasterWorkTypeSettingsPatch, MasterWorkTypeSettingsWriteData,
     decode_cursor as decode_master_cursor, encode_cursor as encode_master_cursor,
 )
 from api.routes.construction_price_books import (
@@ -40,7 +41,7 @@ from services.construction.construction_currency_bot_api import ConstructionCurr
 from services.construction.construction_language_bot_api import ConstructionLanguageBotApi, problem
 from services.construction.construction_master_work_types import (
     ConstructionMasterWorkTypeValidationError, MasterWorkTypeCursor,
-    WorkTypeVersionDefinition,
+    MasterWorkTypePreference, WorkTypeVersionDefinition,
 )
 from services.construction.construction_onboarding import ConstructionOnboardingValidationError
 from services.construction.construction_organization_work_items import WorkItemDefinition
@@ -56,6 +57,7 @@ from ui.construction_unit_catalog import unit_text
 PATH = "construction/settings/work-items"
 PRICE_BOOK_PATH = "construction/settings/price-books"
 MASTER_TYPES_PATH = "construction/settings/master-work-types"
+MASTER_PREFERENCE_FIELDS = {"enabled", "preferred", "display_order", "label_override"}
 ORG_TYPES_PATH = "construction/settings/organization-work-types"
 PAGE_SIZE = 6
 
@@ -140,6 +142,38 @@ class WorkCatalogBotApi(ConstructionLanguageBotApi):
             ],
         }
 
+    async def update_master_settings(self, *, work_type_id, current, fields, **binding):
+        try:
+            if not isinstance(work_type_id, UUID) or not work_type_id.int:
+                raise ValueError("Invalid master work type.")
+            if not fields or not fields.keys() <= MASTER_PREFERENCE_FIELDS:
+                raise ValueError("Invalid preference fields.")
+            before = MasterWorkTypePreference.model_validate(current)
+            desired = MasterWorkTypePreference.model_validate(before.model_dump() | fields)
+            changed = before != desired
+            version = (before.row_version or 0) + 1 if changed else before.row_version
+            body = MasterWorkTypeSettingsPatch(expected_row_version=before.row_version, **fields)
+        except (TypeError, ValueError, AttributeError):
+            raise problem(422, "validation_error") from None
+        session, context = await self.context(**binding)
+        if context["can_edit"] is not True:
+            raise problem(403, "forbidden")
+        result = await self.entry.api.construction._request(
+            "PATCH", f"{MASTER_TYPES_PATH}/{work_type_id}/settings", session=session,
+            json_body=body.model_dump(mode="json", exclude_unset=True),
+        )
+        try:
+            receipt = MasterWorkTypeSettingsWriteData.model_validate_json(json.dumps(result.data, allow_nan=False))
+            if (
+                result.meta != {} or receipt.work_type_id != work_type_id
+                or type(result.data["changed"]) is not bool or receipt.changed is not changed
+                or receipt.settings.model_dump() != (desired.model_dump() | {"row_version": version})
+            ):
+                raise ValueError("Master preference receipt differs.")
+        except (TypeError, ValueError, AttributeError, KeyError):
+            raise problem() from None
+        return {**context, "settings": receipt.settings.model_dump(mode="json")}
+
     async def get_master_type(self, *, work_type_id, version_id, **binding):
         if any(not isinstance(value, UUID) or not value.int for value in (work_type_id, version_id)):
             raise problem(422, "validation_error")
@@ -174,7 +208,9 @@ class WorkCatalogBotApi(ConstructionLanguageBotApi):
             raise problem() from None
         return {**context, **detail.model_dump(mode="json"), **localized}
 
-    async def list_org_types(self, *, cursor=None, **binding):
+    async def list_org_types(self, *, cursor=None, published_only=False, **binding):
+        if type(published_only) is not bool:
+            raise problem(422, "validation_error")
         session, context = await self.context(**binding)
         try:
             after = decode_org_type_cursor(cursor, actor=session)
@@ -183,6 +219,8 @@ class WorkCatalogBotApi(ConstructionLanguageBotApi):
         params = {"limit": PAGE_SIZE}
         if cursor is not None:
             params["cursor"] = cursor
+        if published_only:
+            params["published_only"] = "true"
         result = await self.entry.api.construction._request(
             "GET", ORG_TYPES_PATH, session=session, params=params,
         )
@@ -190,6 +228,11 @@ class WorkCatalogBotApi(ConstructionLanguageBotApi):
             page = OrganizationWorkTypeCatalogEnvelope.model_validate_json(json.dumps({
                 "data": result.data, "meta": result.meta, "request_id": result.request_id,
             }, allow_nan=False))
+            if published_only and any(
+                not item.work_type.active or item.latest_version is None
+                or item.latest_version.status != "PUBLISHED" for item in page.data
+            ):
+                raise ValueError("Published organization work-type scope differs.")
             ids = [item.work_type.id for item in page.data]
             following = page.meta.pagination.next_cursor
             if (
@@ -838,3 +881,7 @@ class WorkCatalogBotApi(ConstructionLanguageBotApi):
         except (ValueError, TypeError, AttributeError):
             raise problem() from None
         return {**context, "changed": True}
+
+# CON_039_TELEGRAM_QUESTION_BINDING_V1
+
+# CON_039F_TELEGRAM_MASTER_PREFERENCES_V1

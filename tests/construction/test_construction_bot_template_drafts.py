@@ -307,3 +307,147 @@ def test_labels_and_callback_size():
     assert all(len(values) == 7 for values in LABELS.values())
     for action in ("draftnew", "draftcreate", "draftretry", "draftopen", "draftrefresh"):
         assert len(cards.cb({"nonce": "a" * 32}, action).encode("utf-8")) <= 64
+
+
+@pytest.mark.asyncio
+async def test_saved_drafts_open_without_local_draft_selectors_and_keep_exact_version(draft_screen):
+    c = draft_screen
+    older = {
+        "template_id": str(UUID(int=700)), "version_id": str(UUID(int=701)),
+        "version": 1, "title": "Перша чернетка",
+    }
+    selected = {
+        "template_id": c.current["template_id"], "version_id": str(c.draft_id),
+        "version": c.current["version"], "title": "Збережена чернетка",
+    }
+    c.templates_api.list_drafts = AsyncMock(side_effect=[
+        {**c.common, "items": [older], "next_after_version_id": older["version_id"]},
+        {**c.common, "items": [selected], "next_after_version_id": None},
+        {**c.common, "items": [], "next_after_version_id": None},
+    ])
+    assert not c.data.get(cards.DRAFTS)
+    await open_templates(c)
+    buttons = c.sent.await_args.kwargs["reply_markup"].inline_keyboard
+    assert any(button.text == "Чернетки" for row in buttons for button in row)
+
+    await click(c, "drafts")
+    old_callback = cards.cb(c.data[cards.VIEW], "draftpick", 0)
+    await click(c, "draftnext")
+    assert c.templates_api.list_drafts.await_args.kwargs["after_version_id"] == UUID(older["version_id"])
+    assert "Збережена чернетка" not in repr(c.data[cards.VIEW])
+
+    c.callback.data = old_callback
+    await cards.templates_callback(c.callback, c.state)
+    c.draft_api.read_draft.assert_not_awaited()
+
+    await click(c, "draftpick", 0)
+    assert c.draft_api.read_draft.await_args.kwargs["version_id"] == c.draft_id
+    assert c.draft_api.read_draft.await_args.kwargs["template_id"] == UUID(selected["template_id"])
+    assert c.data[cards.VIEW]["phase"] == "draft"
+    buttons = c.sent.await_args.kwargs["reply_markup"].inline_keyboard
+    assert any(button.callback_data == cards.cb(c.data[cards.VIEW], "drafts")
+               for row in buttons for button in row)
+
+    await click(c, "drafts")
+    assert c.data[cards.VIEW]["phase"] == "drafts"
+    assert c.data[cards.VIEW]["choices"] == []
+    assert "Збережених чернеток поки немає." in c.sent.await_args.kwargs["text"]
+    c.draft_api.create_draft.assert_not_awaited()
+
+# CON_031_TELEGRAM_SERVER_DRAFT_LIST_V1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("receipt", ["valid", "foreign", "different_title"])
+async def test_initial_template_client_validates_keyed_receipt(receipt):
+    tenant, user = uuid4(), uuid4()
+    body = {"title": "Власний шаблон", "source_language": "uk", "code": "OWN", "description": None}
+    key = uuid4().hex
+
+    def transport(request):
+        assert request.method == "POST"
+        assert request.url.path == "/api/v1/construction/settings/measurement-templates"
+        assert request.headers["Idempotency-Key"] == key
+        assert json.loads(request.content) == body
+        result = {
+            **body, "tenant_id": str(tenant if receipt != "foreign" else uuid4()),
+            "template_id": str(uuid4()), "version_id": str(uuid4()),
+            "status": "DRAFT", "version": 1, "version_row_version": 1, "template_row_version": 1,
+            "created_by": str(user), "created_at": "2026-12-11T12:00:00Z",
+        }
+        if receipt == "different_title":
+            result["title"] = "Other"
+        return httpx.Response(201, json={"data": result, "meta": {}, "request_id": "local"})
+
+    async with httpx.AsyncClient(base_url="http://127.0.0.1", transport=httpx.MockTransport(transport)) as http:
+        client = ConstructionApiClient(http=http)
+        client.company_profile_capabilities = AsyncMock(return_value=NS(data={
+            "tenant_id": str(tenant), "can_manage_settings": True,
+        }))
+        entry = NS(
+            _presentation=AsyncMock(return_value=(
+                PlatformApiClientSession(user, tenant, SecretStr("local-only")),
+                {"name": "Org", "language": "uk"},
+            )),
+            api=NS(construction=client),
+        )
+        call = TemplateDraftBotApi(entry).create_initial_template(
+            request={**body, "key": key}, telegram_user_id=123, tenant_id=tenant, expected_user_id=user,
+        )
+        if receipt == "valid":
+            assert (await call)["item"]["status"] == "DRAFT"
+        else:
+            with pytest.raises(ConstructionApiClientError) as error:
+                await call
+            assert error.value.status_code == 502
+
+
+@pytest.mark.asyncio
+async def test_create_own_template_confirms_then_retries_same_request(draft_screen, monkeypatch):
+    from handlers.construction import construction_template_create as form
+
+    c = draft_screen
+    c.templates_api.list_drafts = AsyncMock(return_value={
+        **c.common, "items": [], "next_after_version_id": None,
+    })
+    c.draft_api.create_initial_template = AsyncMock(
+        side_effect=ConstructionApiClientError(status_code=504, code="api_timeout"),
+    )
+    monkeypatch.setattr(form, "TemplateDraftBotApi", lambda service: c.draft_api)
+    monkeypatch.setattr(form, "construction_bot_api_entry", handler.construction_bot_api_entry)
+
+    await open_templates(c)
+    await click(c, "drafts")
+    await click(c, "ownnew")
+    await click(c, "ownlang", form.SOURCE_LANGUAGES.index("uk"))
+    c.message.text = "   "
+    await form.initial_title_message(c.message, c.state)
+    assert c.data[cards.VIEW]["phase"] == "own_title"
+    c.message.text = "Власний шаблон"
+    await form.initial_title_message(c.message, c.state)
+    assert c.data[cards.VIEW]["phase"] == "own_review"
+    c.draft_api.create_initial_template.assert_not_awaited()
+
+    await click(c, "ownsave")
+    original = deepcopy(c.draft_api.create_initial_template.await_args.kwargs["request"])
+    assert original["code"] == "TEMPLATE_" + original["key"].upper()
+    assert original["title"] == "Власний шаблон" and original["source_language"] == "uk"
+    assert c.data[cards.VIEW]["phase"] == "own_pending"
+    await click(c, "drafts")
+    buttons = c.sent.await_args.kwargs["reply_markup"].inline_keyboard
+    assert any(button.callback_data == cards.cb(c.data[cards.VIEW], "ownretry")
+               for row in buttons for button in row)
+
+    c.draft_api.create_initial_template.side_effect = None
+    c.draft_api.create_initial_template.return_value = {
+        **c.common, "item": {"template_id": c.current["template_id"], "version_id": str(c.draft_id)},
+    }
+    await click(c, "ownretry")
+    assert c.draft_api.create_initial_template.await_args.kwargs["request"] == original
+    assert c.draft_api.create_initial_template.await_count == 2
+    assert c.data[cards.INITIAL_PENDING] == {}
+    assert c.data[cards.VIEW]["phase"] == "draft_created"
+    await click(c, "draftopen")
+    assert c.draft_api.read_draft.await_args.kwargs["version_id"] == c.draft_id
+
+# CON_031_TELEGRAM_CREATE_TEMPLATE_V1

@@ -259,3 +259,68 @@ async def test_group_and_stale_menu_cannot_read_versions(templates_screen):
 def test_labels_and_callback_size():
     assert all(len(values) == 7 for values in LABELS.values())
     assert len(handler.cb({"nonce": "a" * 32}, "open", 5).encode("utf-8")) <= 64
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["page", "empty", "foreign", "duplicate", "cursor", "behind", "denied"])
+async def test_draft_list_reads_bounded_actor_context_and_validates_position(case):
+    tenant, user, after = uuid4(), uuid4(), UUID(int=399)
+    rows = [{
+        "tenant_id": str(tenant), "template_id": str(UUID(int=301)),
+        "version_id": str(UUID(int=400 + index)), "code": "ORG_TEMPLATE",
+        "version": index + 1, "status": "DRAFT",
+        "source_language": "uk", "title": "Збережена чернетка",
+    } for index in range(6)]
+    cursor = rows[-1]["version_id"]
+    if case == "empty":
+        rows, cursor = [], None
+    elif case == "foreign":
+        rows[0]["tenant_id"] = str(uuid4())
+    elif case == "duplicate":
+        rows[1]["version_id"] = rows[0]["version_id"]
+    elif case == "cursor":
+        cursor = rows[0]["version_id"]
+    elif case == "behind":
+        rows[0]["version_id"] = str(after)
+
+    calls = []
+
+    def transport(request):
+        calls.append(request)
+        assert request.method == "GET"
+        assert request.url.path == "/api/v1/construction/settings/measurement-templates/drafts"
+        assert dict(request.url.params) == {"limit": "6", "after_version_id": str(after)}
+        return httpx.Response(200, json={
+            "data": rows, "meta": {"next_after_version_id": cursor}, "request_id": "local",
+        })
+
+    async with httpx.AsyncClient(
+        base_url="http://127.0.0.1", transport=httpx.MockTransport(transport),
+    ) as http:
+        client = ConstructionApiClient(http=http)
+        client.company_profile_capabilities = AsyncMock(return_value=NS(data={
+            "tenant_id": str(tenant), "can_manage_settings": case != "denied",
+            "can_manage_profile": False,
+        }))
+        entry = NS(
+            _presentation=AsyncMock(return_value=(
+                PlatformApiClientSession(user, tenant, SecretStr("local-only")),
+                {"name": "Org", "language": "uk"},
+            )),
+            api=NS(construction=client),
+        )
+        call = OrganizationTemplatesBotApi(entry).list_drafts(
+            telegram_user_id=123, tenant_id=tenant, expected_user_id=user,
+            after_version_id=after,
+        )
+        if case in ("page", "empty"):
+            page = await call
+            assert page["items"] == rows and page["next_after_version_id"] == cursor
+            assert page["actor_user_id"] == str(user)
+        else:
+            with pytest.raises(ConstructionApiClientError) as caught:
+                await call
+            assert caught.value.status_code == (403 if case == "denied" else 502)
+    assert len(calls) == (0 if case == "denied" else 1)
+
+# CON_031_TELEGRAM_SERVER_DRAFT_LIST_V1

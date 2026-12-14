@@ -15,6 +15,7 @@ from handlers.construction.construction_company_logo import LimitedBuffer
 from handlers.construction.construction_lead_create import lock_for, private
 from services.construction.construction_bot_api_entry import construction_bot_api_entry
 from services.construction.construction_work_catalog_bot_api import PAGE_SIZE, WorkCatalogBotApi, cost_plus_sale
+from services.construction.construction_work_type_commercial_mapping_bot_api import CommercialMappingBotApi
 from services.construction.construction_starter_template_definitions import PHASES
 from services.construction.construction_work_price_import_bot_api import (
     DOCUMENT_MAX_SIZE_BYTES, WorkPriceImportBotApi,
@@ -27,7 +28,8 @@ router = Router(name="construction_work_catalog")
 PREFIX = "CW3:"
 VIEW = "construction_work_catalog_view"
 PENDING = "construction_work_catalog_pending"
-KEYS = (*shell.KEYS, VIEW, PENDING)
+MAPPING_PENDING = "construction_work_commercial_mapping_pending"
+KEYS = (*shell.KEYS, VIEW, PENDING, MAPPING_PENDING)
 
 
 def snapshot(data):
@@ -219,6 +221,8 @@ async def master_card(event, state, saved, view, api, item, *, offset=0):
     view = {
         **view, "language": language, "phase": "master_card", "nonce": uuid4().hex,
         "master_selected": item, "master_offset": offset, "master_more": offset + PAGE_SIZE < len(params),
+        "master_can_edit": result.get("can_edit") is True,
+        "mapping_origin": None,
     }
     lines = [
         tr("master_types", language), "", escape((result.get("localized_name") or version["name"])[:300]),
@@ -240,6 +244,13 @@ async def master_card(event, state, saved, view, api, item, *, offset=0):
         rows.append([shell.button(tr("page_previous", language), cb(view, "master_params_prev"))])
     if view["master_more"]:
         rows.append([shell.button(tr("page_next", language), cb(view, "master_params_next"))])
+    if result.get("can_edit") is True:
+        view["mapping_origin"] = {
+            "source": "MASTER", "version_id": item["version_id"], "version": version["version"],
+            "label": alias or result.get("localized_name") or version["name"],
+        }
+        rows.append([shell.button(tr("master_settings_title", language), cb(view, "master_settings"))])
+        rows.append([shell.button(tr("map_title", language), cb(view, "map_open"))])
     rows.append([shell.button(tr("orgcopy_start", language), cb(view, "orgcopy_start"))])
     rows.append([shell.button(tr("master_types", language), cb(view, "master_return"))])
     await show(event, state, saved, view, "\n".join(lines), rows + navigation_rows(view))
@@ -277,6 +288,7 @@ async def work_types_home(event, state, saved, view):
     rows = [
         [shell.button(tr("master_types", language), cb(view, "master_open"))],
         [shell.button(tr("org_types", language), cb(view, "orgtype_open"))],
+        [shell.button(tr("map_published_types", language), cb(view, "orgtype_published"))],
     ]
     await show(event, state, saved, view, tr("types_home", language), rows + navigation_rows(view))
 
@@ -290,13 +302,16 @@ async def open_work_types(callback, state, saved, parent):
 
 
 async def org_type_list(event, state, saved, view, api, *, cursor=None):
-    result = await api.list_org_types(cursor=cursor, **binding(view))
+    published = view.get("orgtype_published_only") is True
+    result = await api.list_org_types(
+        cursor=cursor, **({"published_only": True} if published else {}), **binding(view),
+    )
     language = result["language"]
     view = {
         **view, "language": language, "phase": "orgtype_list", "nonce": uuid4().hex,
         "orgtype_items": result["items"], "orgtype_cursor": cursor, "orgtype_next": result["next_cursor"],
     }
-    lines, rows = [tr("org_types", language)], []
+    lines, rows = [tr("map_published_types" if published else "org_types", language)], []
     for index, item in enumerate(view["orgtype_items"]):
         version = item["latest_version"]
         if version is None:
@@ -328,6 +343,7 @@ async def org_type_card(event, state, saved, view, api, item, *, offset=0):
         **view, "language": language, "phase": "orgtype_card", "nonce": uuid4().hex,
         "orgtype_selected": item, "orgtype_version": version,
         "orgtype_offset": offset, "orgtype_more": offset + PAGE_SIZE < len(params),
+        "mapping_origin": None,
     }
     lines = [
         tr("org_types", language), "", escape(version["name"][:300]),
@@ -344,13 +360,20 @@ async def org_type_card(event, state, saved, view, api, item, *, offset=0):
         rows.append([shell.button(tr("page_next", language), cb(view, "orgtype_next_params"))])
     if version["status"] == "DRAFT":
         rows.append([shell.button(tr("orgedit_title", language), cb(view, "orgedit_open"))])
+    if version["status"] == "PUBLISHED" and result.get("can_edit") is True:
+        view["mapping_origin"] = {
+            "source": "ORGANIZATION", "version_id": displayed["version_id"],
+            "version": version["version"], "label": version["name"],
+        }
+        rows.append([shell.button(tr("map_title", language), cb(view, "map_open"))])
     rows.append([shell.button(tr("org_types", language), cb(view, "orgtype_return"))])
     await show(event, state, saved, view, "\n".join(lines), rows + navigation_rows(view))
 
 
 async def org_type_action(event, state, saved, view, api, action):
     phase = view["phase"]
-    if phase == "types_home" and action == "orgtype_open":
+    if phase == "types_home" and action in ("orgtype_open", "orgtype_published"):
+        view = {**view, "orgtype_published_only": action == "orgtype_published"}
         await org_type_list(event, state, saved, view, api)
     elif phase == "orgtype_list":
         if action == "orgtype_home":
@@ -1552,6 +1575,8 @@ class CatalogTextInput(BaseFilter):
                 view.get("phase") == "input" and view.get("can_edit") is True
                 or view.get("phase") == "price_input" and can_write_reviewed_price(view)
                 or view.get("phase") in ("orgcopy_code", "orgcopy_name", "orgedit_input")
+                or view.get("phase") == "mapping_date"
+                or view.get("phase") == "master_setting_input" and view.get("master_can_edit") is True
                 or view.get("phase") == "import_sheet" and view.get("book_can_edit") is True
                 or view.get("phase") in ("book_input", "book_currency", "book_create_input", "book_places")
                 and view.get("book_can_edit") is True
@@ -1566,6 +1591,16 @@ async def catalog_text_message(message, state, bot=None, event_update=None):
             return
         data = await state.get_data()
         view = data[VIEW]
+        if view["phase"] == "master_setting_input":
+            from handlers.construction.construction_master_work_type_settings import read_input
+
+            await read_input(message, state, snapshot(data), view)
+            return
+        if view["phase"] == "mapping_date":
+            from handlers.construction.construction_work_commercial_mappings import edit_date_message
+
+            await edit_date_message(message, state, snapshot(data), view)
+            return
         if view["phase"] == "orgedit_input":
             value = message.text.strip()
             if not value or not value.isprintable() or len(value.encode("utf-16-le")) > 2000:
@@ -1703,12 +1738,19 @@ async def catalog_callback(callback, state, bot=None, event_update=None):
         try:
             async with construction_bot_api_entry(bot=bot, event_update=event_update) as service:
                 api = WorkCatalogBotApi(service)
-                if action.startswith("orgedit_"):
+                if action.startswith("map_"):
+                    from handlers.construction import construction_work_commercial_mappings as mapping
+                    await mapping.handle(callback, state, saved, view, CommercialMappingBotApi(service), action)
+                elif action.startswith("orgedit_"):
                     await org_edit_action(callback, state, saved, view, api, action)
                 elif action.startswith("orgcopy_"):
                     await org_copy_action(callback, state, saved, view, api, action)
                 elif action.startswith("orgtype_"):
                     await org_type_action(callback, state, saved, view, api, action)
+                elif action.startswith("master_setting"):
+                    from handlers.construction import construction_master_work_type_settings as preferences
+
+                    await preferences.handle(callback, state, saved, view, api, action)
                 elif action.startswith("master_"):
                     await master_action(callback, state, saved, view, api, action)
                 elif action in ("save", "retry"):
@@ -1875,3 +1917,9 @@ async def catalog_callback(callback, state, bot=None, event_update=None):
             if book_error:
                 rows.append([shell.button(tr("items", language), cb(view, "work_list"))])
             await show(callback, state, saved, view, tr(key, language), rows + navigation_rows(view))
+
+# CON_039H_TELEGRAM_BASE_MAPPINGS_V1
+
+# CON_039H_TELEGRAM_BASE_MAPPING_EDITS_V1
+
+# CON_039F_TELEGRAM_MASTER_PREFERENCES_V1

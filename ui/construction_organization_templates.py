@@ -40,8 +40,37 @@ label("denied", "Перегляд шаблонів недоступний для
       "Uw huidige toegang staat het bekijken van deze sjablonen niet toe.")
 
 
+label("drafts", "Чернетки", "Черновики", "Drafts", "Rascunhos", "Wersje robocze", "Entwürfe", "Concepten")
+label("drafts_empty", "Збережених чернеток поки немає.", "Сохранённых черновиков пока нет.",
+      "No saved drafts yet.", "Ainda não há rascunhos guardados.",
+      "Brak zapisanych wersji roboczych.", "Es gibt noch keine gespeicherten Entwürfe.",
+      "Er zijn nog geen opgeslagen concepten.")
+
+
+label("create_template", "Створити шаблон", "Создать шаблон", "Create template",
+      "Criar modelo", "Utwórz szablon", "Vorlage erstellen", "Sjabloon maken")
+label("enter_template_title", "Введіть назву шаблону одним рядком (1–120 символів).",
+      "Введите название шаблона одной строкой (1–120 символов).",
+      "Enter the template name on one line (1–120 characters).",
+      "Introduza o nome do modelo numa linha (1–120 caracteres).",
+      "Wpisz nazwę szablonu w jednym wierszu (1–120 znaków).",
+      "Geben Sie den Vorlagennamen in einer Zeile ein (1–120 Zeichen).",
+      "Voer de sjabloonnaam in op één regel (1–120 tekens).")
+label("create_template_failed", "Не вдалося створити шаблон. Можна повторити з меню чернеток.",
+      "Не удалось создать шаблон. Можно повторить из меню черновиков.",
+      "Could not create the template. You can try again from Drafts.",
+      "Não foi possível criar o modelo. Pode tentar novamente em Rascunhos.",
+      "Nie udało się utworzyć szablonu. Spróbuj ponownie z menu wersji roboczych.",
+      "Die Vorlage konnte nicht erstellt werden. Versuchen Sie es erneut über Entwürfe.",
+      "De sjabloon kon niet worden gemaakt. Probeer het opnieuw via Concepten.")
+
+
 def tr(key, language):
     if key not in LABELS:
         return common_tr(key, language)
     code = (language or "ru").lower().split("-", 1)[0]
     return LABELS[key].get(code, LABELS[key]["ru"])
+
+# CON_031_TELEGRAM_SERVER_DRAFT_LIST_V1
+
+# CON_031_TELEGRAM_CREATE_TEMPLATE_V1

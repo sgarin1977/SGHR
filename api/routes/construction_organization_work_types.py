@@ -532,15 +532,19 @@ async def list_organization_work_types(
     request: Request, response: Response,
     limit: int = Query(default=20, ge=1, le=100),
     cursor: str | None = Query(default=None, max_length=CATALOG_CURSOR_LENGTH),
+    published_only: Literal["true", "false"] = Query(default="false"),
     actor=Depends(get_current_actor), service=Depends(get_draft_service),
 ):
     try:
-        if set(request.query_params) - {"limit", "cursor"} or any(
+        if set(request.query_params) - {"limit", "cursor", "published_only"} or any(
             len(request.query_params.getlist(name)) != 1 for name in request.query_params
         ):
             raise ConstructionOnboardingValidationError("Invalid organization work-type catalog query.")
         position = decode_catalog_cursor(cursor, actor=actor)
-        result = await service.list_work_types(actor=actor, limit=limit, after_work_type_id=position)
+        result = await service.list_work_types(
+            actor=actor, limit=limit, after_work_type_id=position,
+            **({"published_only": True} if published_only == "true" else {}),
+        )
         if not isinstance(result, OrganizationWorkTypeCatalogPage) or len(result.items) > limit:
             raise ValueError("Organization work-type catalog page differs.")
         if result.next_position is not None and (
@@ -555,3 +559,5 @@ async def list_organization_work_types(
         data=list(result.items), request_id=request.state.request_id,
         meta={"pagination": {"next_cursor": next_cursor}},
     )
+
+# CON_039_TELEGRAM_QUESTION_BINDING_V1

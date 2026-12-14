@@ -211,6 +211,7 @@ async def open_draft(callback, state, saved, view, api, *, refresh):
         *publication_recovery(view, await state.get_data()),
         *header_rows(view, await state.get_data()),
         [button(view, "refresh_draft", "draftrefresh")],
+        [cards.button(view, "drafts", "drafts")],
         *cards.back_rows(view),
     ])
 
@@ -261,3 +262,5 @@ async def handle_draft_action(
         notice = "conflict" if getattr(error, "status_code", None) == 409 else "unavailable"
         await cards.show(callback, state, saved, view,
                          tr(notice, view["language"]), cards.back_rows(view))
+
+# CON_031_TELEGRAM_SERVER_DRAFT_LIST_V1

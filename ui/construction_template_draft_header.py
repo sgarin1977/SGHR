@@ -151,8 +151,47 @@ label("invalid_order",
       "Deze volgorde is ongeldig: controleer dubbele nummers, technologische fasen, openingsvragen en voorwaardelijke afhankelijkheden.")
 
 
+label("numeric_bounds", "Числові межі", "Числовые границы", "Numeric bounds",
+      "Limites numéricos", "Granice liczbowe", "Numerische Grenzen", "Numerieke grenzen")
+label("minimum", "Мінімум включно", "Минимум включительно", "Minimum inclusive",
+      "Mínimo inclusivo", "Minimum włącznie", "Minimum einschließlich", "Minimum inclusief")
+label("maximum", "Максимум включно", "Максимум включительно", "Maximum inclusive",
+      "Máximo inclusivo", "Maksimum włącznie", "Maximum einschließlich", "Maximum inclusief")
+label("exclusiveMinimum", "Строго більше за", "Строго больше", "Strictly greater than",
+      "Estritamente superior a", "Ściśle większe niż", "Strikt größer als", "Strikt groter dan")
+label("exclusiveMaximum", "Строго менше за", "Строго меньше", "Strictly less than",
+      "Estritamente inferior a", "Ściśle mniejsze niż", "Strikt kleiner als", "Strikt kleiner dan")
+label("bound_enter",
+      "Введіть число. Дробову частину можна відокремити комою або крапкою.",
+      "Введите число. Дробную часть можно отделить запятой или точкой.",
+      "Enter a number. You can use a comma or a dot as the decimal separator.",
+      "Introduza um número. Pode usar uma vírgula ou um ponto para os decimais.",
+      "Wpisz liczbę. Możesz użyć przecinka lub kropki jako separatora dziesiętnego.",
+      "Geben Sie eine Zahl ein. Als Dezimaltrennzeichen sind Komma und Punkt möglich.",
+      "Voer een getal in. Je kunt een komma of punt als decimaalteken gebruiken.")
+label("bound_review",
+      "Перевірте зміну межі перед збереженням.", "Проверьте изменение границы перед сохранением.",
+      "Review the bound before saving.", "Reveja o limite antes de guardar.",
+      "Sprawdź granicę przed zapisaniem.", "Prüfen Sie die Grenze vor dem Speichern.",
+      "Controleer de grens voordat je opslaat.")
+label("bounds_conflict",
+      "Ця межа суперечить іншим межам питання. Введіть інше число.",
+      "Эта граница противоречит другим границам вопроса. Введите другое число.",
+      "This bound conflicts with the question’s other bounds. Enter a different number.",
+      "Este limite entra em conflito com os restantes. Introduza outro número.",
+      "Ta granica koliduje z innymi granicami pytania. Wpisz inną liczbę.",
+      "Diese Grenze kollidiert mit anderen Grenzen der Frage. Geben Sie eine andere Zahl ein.",
+      "Deze grens botst met andere grenzen van de vraag. Voer een ander getal in.")
+label("clear_bound", "Прибрати межу", "Убрать границу", "Remove bound",
+      "Remover limite", "Usuń granicę", "Grenze entfernen", "Grens verwijderen")
+label("bound_current", "Поточне значення", "Текущее значение", "Current value",
+      "Valor atual", "Bieżąca wartość", "Aktueller Wert", "Huidige waarde")
+
+
 def tr(key, language):
     if key not in LABELS:
         return common_tr(key, language)
     code = (language or "ru").lower().split("-", 1)[0]
     return LABELS[key].get(code, LABELS[key]["ru"])
+
+# CON_038_TELEGRAM_NUMERIC_BOUNDS_V1

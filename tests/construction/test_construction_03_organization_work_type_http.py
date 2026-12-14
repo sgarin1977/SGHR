@@ -196,7 +196,13 @@ def test_registered_openapi_exact_routes_and_row_versions():
     post = schema["paths"][PATH]["post"]
     catalog = schema["paths"][PATH]["get"]
     assert {"200", "403", "429"} <= set(catalog["responses"])
-    assert {(p["in"], p["name"]) for p in catalog["parameters"]} == {("query", "cursor"), ("query", "limit")}
+    params = {(p["in"], p["name"]): p for p in catalog["parameters"]}
+    assert set(params) == {("query", "cursor"), ("query", "limit"), ("query", "published_only")}
+    published_only = params[("query", "published_only")]
+    assert published_only["required"] is False
+    assert published_only["schema"]["type"] == "string"
+    assert set(published_only["schema"]["enum"]) == {"true", "false"}
+    assert published_only["schema"]["default"] == "false"
     revision = schema["paths"][PATH + "/{work_type_id}/drafts"]["post"]
     assert {"201", "409", "429"} <= set(revision["responses"])
     assert any(p["name"] == "Idempotency-Key" and p["required"] for p in revision["parameters"])
@@ -781,6 +787,11 @@ async def test_catalog_preview_uses_highest_visible_version(publication_http):
         "name": "Wall coating", "status": "DRAFT", "published_at": None,
     }
 
+    published = await call(c, "GET", params={"published_only": "true"})
+    assert published.status_code == 200, published.text
+    assert published.json()["data"][0]["latest_version"]["version_id"] == base["version_id"]
+    assert published.json()["data"][0]["latest_version"]["status"] == "PUBLISHED"
+
 
 @pytest.mark.asyncio
 async def test_catalog_validates_cursor_context_and_current_permission(http_case):
@@ -797,3 +808,5 @@ async def test_catalog_validates_cursor_context_and_current_permission(http_case
     denied = await call(c, "GET")
     assert denied.status_code == 403, denied.text
     assert not any(rows(c)) and not receipts(c)
+
+# CON_039_TELEGRAM_QUESTION_BINDING_V1

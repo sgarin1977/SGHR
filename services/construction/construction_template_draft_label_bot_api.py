@@ -13,6 +13,7 @@ from services.construction.construction_template_draft_header_bot_api import (
     TemplateDraftHeaderBotApi, digest, used_keys, text_value,
 )
 from services.construction.construction_language_bot_api import problem
+from services.construction.construction_starter_template_definitions import PHASES, _decimal
 
 
 def locate(item, kind, item_id):
@@ -66,6 +67,199 @@ def label_fields(item, kind, item_id, value):
     }, candidate, original
 
 
+def condition_context(item, question_id):
+    identity = str(UUID(str(question_id)))
+    payload = item["definition"]
+    labels = payload["labels"][item["source_language"]]
+    sources = {}
+    for section, reference in zip(payload["sections"], item["section_references"], strict=True):
+        pairs = zip(section["questions"], reference["questions"], strict=True)
+        for index, (question, row) in enumerate(pairs):
+            if row["id"] == identity:
+                if index == 0:
+                    raise problem(422, "TEMPLATE_STRUCTURE_INVALID")
+                # The current phase already gates later questions on YES.
+                own_gate = sources[reference["questions"][0]["id"]]
+                own_gate["answers"] = [(value, label) for value, label in own_gate["answers"] if value == "YES"]
+                return question, labels[question["label_key"]], sources
+            kind = question["question_type"]
+            if kind == "BOOLEAN":
+                answers = [(False, None), (True, None)]
+            elif kind == "SINGLE_CHOICE":
+                answers = [(option["value"], labels[option["label_key"]]) for option in question["options"]]
+            else:
+                continue
+            sources[row["id"]] = {
+                "code": question["code"], "label": labels[question["label_key"]],
+                "section": labels[section["label_key"]], "answers": answers,
+            }
+    raise problem(404, "not_found")
+
+
+def question_patch_request(item, question_id, candidate, fields):
+    try:
+        candidate = OrganizationDefinition.model_validate(candidate).model_dump(mode="json")
+    except ValueError:
+        raise problem(422, "TEMPLATE_STRUCTURE_INVALID") from None
+    body = TemplateDraftQuestionPatchRequest.model_validate({
+        "expected_row_version": item["version_row_version"], "fields": fields,
+    })
+    body.normalized_values("QUESTION")
+    request = {
+        "template_id": item["template_id"], "version_id": item["version_id"],
+        "kind": "QUESTION", "item_id": str(question_id),
+        "body": body.model_dump(mode="json", exclude_unset=True),
+        "version": item["version"], "source_language": item["source_language"],
+        "expected_title": item["title"], "expected_description": item["description"],
+        "definition_hash": digest(candidate), "section_count": item["section_count"],
+        "question_count": item["question_count"],
+    }
+    return request
+
+
+NUMERIC_BOUND_FIELDS = ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum")
+
+
+def decimal_text(value):
+    if not isinstance(value, str):
+        raise ValueError("A decimal value is required.")
+    value = value.strip().replace(",", ".")
+    try:
+        _decimal(value)
+    except (ValueError, ArithmeticError):
+        raise ValueError("An exact decimal value is required.") from None
+    return value
+
+
+def numeric_bound_target(item, question_id):
+    target = locate(item, "QUESTION", question_id)
+    if target["question_type"] not in ("NUMBER", "CALCULATED"):
+        raise problem(422, "TEMPLATE_STRUCTURE_INVALID")
+    return target
+
+
+def check_numeric_bounds(*schemas):
+    lower, upper = [], []
+    for schema in schemas:
+        for name, bounds in (("minimum", lower), ("maximum", upper)):
+            if name in schema:
+                bounds.append((_decimal(schema[name]), False))
+            exclusive = "exclusive" + name.capitalize()
+            if exclusive in schema:
+                bounds.append((_decimal(schema[exclusive]), True))
+    if any(a > b or (a == b and (strict_a or strict_b))
+           for a, strict_a in lower for b, strict_b in upper):
+        raise problem(422, "TEMPLATE_BOUNDS_CONFLICT")
+
+
+def numeric_bound_request(item, question_id, *, field, value):
+    if field not in NUMERIC_BOUND_FIELDS:
+        raise ValueError("Unknown numeric bound.")
+    value = None if value is None else decimal_text(value)
+    candidate = deepcopy(item["definition"])
+    target = numeric_bound_target({**item, "definition": candidate}, question_id)
+    schema = target["validation_schema"]
+    original = schema.get(field)
+    if value is None:
+        schema.pop(field, None)
+    elif original is not None and _decimal(original) == _decimal(value):
+        value = original
+    else:
+        schema[field] = value
+        check_numeric_bounds(target["input_schema"], schema)
+    request = question_patch_request(item, question_id, candidate, {"validation_schema": schema})
+    return {"request": request, "field": field, "original": original, "value": value}
+
+
+def condition_request(item, question_id, *, source_id=None, value=None):
+    target, label, sources = condition_context(item, question_id)
+    source = None if source_id is None else sources.get(str(source_id))
+    if source_id is None and value is None:
+        rule = None
+        answer_label = None
+    else:
+        if source is None:
+            raise problem(422, "TEMPLATE_STRUCTURE_INVALID")
+        matching = [(answer, text) for answer, text in source["answers"]
+                    if type(answer) is type(value) and answer == value]
+        if len(matching) != 1:
+            raise problem(422, "TEMPLATE_STRUCTURE_INVALID")
+        rule = {"question_code": source["code"], "operator": "EQ", "value": value}
+        answer_label = matching[0][1]
+    candidate = deepcopy(item["definition"])
+    locate({**item, "definition": candidate}, "QUESTION", question_id)["show_if"] = rule
+    request = question_patch_request(item, question_id, candidate, {"show_if": rule})
+    return {
+        "request": request, "label": label, "original": target["show_if"], "source": source,
+        "answer_label": answer_label, "answer": value,
+    }
+
+
+QUESTION_RULE_FIELDS = ("show_if", "input_schema", "validation_schema")
+
+
+def question_rule_context(item, question_id):
+    preceding = []
+    identity = str(question_id)
+    definition = item["definition"]
+    labels = definition["labels"][item["source_language"]]
+    for section, reference in zip(definition["sections"], item["section_references"], strict=True):
+        for index, (question, row) in enumerate(zip(section["questions"], reference["questions"], strict=True)):
+            if row["id"] == identity:
+                if not index:
+                    raise problem(422, "TEMPLATE_STRUCTURE_INVALID")
+                return question, preceding
+            preceding.append((question["code"], labels[question["label_key"]]))
+    raise problem(404, "not_found")
+
+
+def question_rule_request(item, question_id, field, value):
+    if field not in QUESTION_RULE_FIELDS or not (
+        isinstance(value, dict) or (field == "show_if" and value is None)
+    ):
+        raise problem(422, "TEMPLATE_STRUCTURE_INVALID")
+    candidate = deepcopy(item["definition"])
+    question, _ = question_rule_context({**item, "definition": candidate}, question_id)
+    original = question[field]
+    question[field] = value
+    if (
+        field != "show_if" and original != value
+        and question["question_type"] in ("NUMBER", "CALCULATED")
+    ):
+        try:
+            check_numeric_bounds(question["input_schema"], question["validation_schema"])
+        except (ValueError, ArithmeticError):
+            raise problem(422, "TEMPLATE_STRUCTURE_INVALID") from None
+    return question_patch_request(item, question_id, candidate, {field: value})
+
+
+WORK_TYPE_BINDING_FIELDS = (
+    "work_type_source", "work_type_id", "work_type_version_policy", "pinned_work_type_version_id",
+)
+
+
+def work_type_binding_request(item, question_id, *, choice, policy):
+    fields = dict.fromkeys(WORK_TYPE_BINDING_FIELDS)
+    if choice is None:
+        if policy is not None:
+            raise ValueError("An empty binding has no version policy.")
+    else:
+        source = choice["source"]
+        if source not in ("MASTER", "ORGANIZATION") or policy not in ("CURRENT_PUBLISHED", "PINNED"):
+            raise ValueError("A supported work type and version policy are required.")
+        identity, version = UUID(choice["id"]), UUID(choice["version_id"])
+        if not identity.int or not version.int or identity == version:
+            raise ValueError("Invalid published work-type identity.")
+        fields.update(
+            work_type_source=source, work_type_id=str(identity), work_type_version_policy=policy,
+            pinned_work_type_version_id=str(version) if policy == "PINNED" else None,
+        )
+    candidate = deepcopy(item["definition"])
+    question, _ = question_rule_context({**item, "definition": candidate}, question_id)
+    question.update(fields)
+    return question_patch_request(item, question_id, candidate, fields)
+
+
 def body_model(kind):
     if kind == "SECTION":
         return TemplateDraftSectionPatchRequest
@@ -79,6 +273,20 @@ def editable_fields(kind, body):
     keys = set(fields)
     if keys == {"label_key"}:
         return True
+    if keys == set(WORK_TYPE_BINDING_FIELDS):
+        return kind == "QUESTION" and "labels" not in body
+    if len(keys) == 1 and keys.issubset(QUESTION_RULE_FIELDS):
+        field = next(iter(keys))
+        value = fields[field]
+        return kind == "QUESTION" and "labels" not in body and (
+            isinstance(value, dict) or (field == "show_if" and value is None)
+        )
+    if keys == {"after_base_phase_code", "sort_order"}:
+        order = fields["sort_order"]
+        return (
+            kind == "SECTION" and "labels" not in body and fields["after_base_phase_code"] in PHASES
+            and type(order) is int and 0 <= order <= 2**31 - 1
+        )
     if keys == {"sort_order"}:
         value = fields["sort_order"]
         return "labels" not in body and type(value) is int and 0 <= value <= 2147483647
@@ -258,6 +466,21 @@ class TemplateDraftLabelBotApi(TemplateDraftHeaderBotApi):
             "original": original, "value": value,
         }
 
+    async def prepare_bound(
+        self, *, template_id, version_id, expected_row_version, expected_definition_hash,
+        item_id, field, value, **binding,
+    ):
+        result = await self.read_draft(
+            template_id=template_id, version_id=version_id, include_content=True, **binding,
+        )
+        item = result["item"]
+        if (
+            item["version_row_version"] != expected_row_version
+            or item["definition_hash"] != expected_definition_hash
+        ):
+            raise problem(409, "ROW_VERSION_CONFLICT")
+        return {**result, **numeric_bound_request(item, item_id, field=field, value=value)}
+
     async def write_label(self, *, request, **binding):
         names = {
             "template_id", "version_id", "kind", "item_id", "body",
@@ -335,3 +558,13 @@ class TemplateDraftLabelBotApi(TemplateDraftHeaderBotApi):
         except (ValueError, TypeError, AttributeError):
             raise problem() from None
         return {**context, "item": item.model_dump(mode="json")}
+
+# CON_038_TELEGRAM_DISPLAY_CONDITION_V1
+
+# CON_038_TELEGRAM_NUMERIC_BOUNDS_V1
+
+# CON_038_TELEGRAM_ADVANCED_RULES_V1
+
+# CON_039_TELEGRAM_QUESTION_BINDING_V1
+
+# CON_039A_TELEGRAM_CUSTOM_PHASES_V1
