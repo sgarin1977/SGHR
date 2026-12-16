@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 from uuid import UUID
 
 import pytest
-from sqlalchemy import Boolean, Column, DateTime, Integer, JSON, MetaData, Table, Text, Uuid, create_engine, func, insert, select, text
+from sqlalchemy import Boolean, Column, DateTime, Integer, JSON, MetaData, Numeric, Table, Text, Uuid, create_engine, func, insert, select, text
 from sqlalchemy.orm import Session
 from sqlalchemy.types import TypeDecorator
 
@@ -44,22 +44,28 @@ def filters(**extra):
 @pytest.fixture
 def rental_database():
     metadata = MetaData()
+    place_languages = ("de", "en", "nl", "pl", "pt", "ru", "uk")
     countries = Table(
         "countries", metadata, Column("id", Uuid, primary_key=True), Column("is_active", Boolean),
         Column("code", Text, nullable=False),
-        Column("name", Text, server_default=text("'Portugal'")), Column("name_uk", Text),
+        Column("name", Text, server_default=text("'Portugal'")),
+        *(Column(f"name_{language}", Text) for language in place_languages),
     )
     cities = Table(
         "cities", metadata, Column("id", Uuid, primary_key=True), Column("country_id", Uuid),
         Column("is_active", Boolean),
         Column("name", Text, server_default=text("'Lisbon'")),
-        Column("name_uk", Text), Column("metadata", JSON),
+        *(Column(f"name_{language}", Text) for language in place_languages),
+        Column("metadata", JSON),
     )
     listings = Table(
         "marketplace_rental_listings", metadata,
         Column("id", Uuid, primary_key=True), Column("city_id", Uuid),
         Column("property_type", Text), Column("rental_term", Text), Column("description", Text),
         Column("public_contact", Text), Column("price_text", Text), Column("status", Text), Column("owner_user_id", Uuid),
+        Column("photo_storage_path", Text),
+        Column("district", Text), Column("room_count", Integer), Column("area_m2", Numeric),
+        Column("price_amount", Numeric), Column("price_currency", Text), Column("price_period", Text),
         Column("created_at", LocalUTC(), server_default=func.now()),
         Column("updated_at", LocalUTC(), server_default=func.now()),
         Column("row_version", Integer, server_default=text("1")),
@@ -285,3 +291,9 @@ async def test_ru_listing_is_hidden_and_cannot_be_published(rental_database, ser
             fields=selected | {"property_type": "room", "rental_term": "under_one_month"},
         )
     adapter.commit.assert_not_awaited()
+
+# MARKETPLACE_RENTAL_BUDGET_BACKEND_V1
+
+# MARKETPLACE_RENTAL_LISTING_CHARACTERISTICS_V1
+
+# MARKETPLACE_RENTAL_PHOTO_API_V1

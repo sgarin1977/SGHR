@@ -51,14 +51,23 @@ async def test_remote_vacancy_can_be_found_without_location_and_edited(vacancy_a
 
 
 @pytest.mark.asyncio
-async def test_remote_publication_skips_country_and_city(picker, monkeypatch):
+@pytest.mark.parametrize("scope", ["any_country", "country"])
+async def test_remote_publication_asks_eligibility_without_asking_for_city(picker, monkeypatch, scope):
     api = AsyncMock(return_value=SimpleNamespace(id=UUID(int=102)))
     monkeypatch.setattr(jobs_ui, "job_api", api)
     await open_vacancy_publication(picker, api)
     assert picker.state.data[picker_ui.FORM]["step"] == "job_mode"
     await tap(picker, action(picker, "job-remote"))
+    assert picker.state.data[picker_ui.FORM]["step"] == "job_remote_scope"
+    if scope == "country":
+        await tap(picker, action(picker, "job-remote-country"))
+        await tap(picker, action(picker, "pick-0"))
+        assert picker.load.await_count == 1
+        assert picker.load.await_args.kwargs["country_id"] is None
+    else:
+        await tap(picker, action(picker, "job-remote-any"))
+        picker.load.assert_not_awaited()
     assert picker.state.data[picker_ui.FORM]["step"] == "job_title"
-    picker.load.assert_not_awaited()
     for value in ("Дистанційна консультація", "Вимоги й обов’язки", "1500 EUR/місяць", "Гнучкий графік", "2"):
         await picker_ui.rental_location_query(message(content=value), picker.state, picker.bot, object())
     assert picker.state.data[picker_ui.FORM]["step"] == "job_review"
@@ -70,3 +79,7 @@ async def test_remote_publication_skips_country_and_city(picker, monkeypatch):
     assert published["salary_text"] == "1500 EUR/місяць" and published["experience_years"] == 2
     assert "profession_text" not in published
     assert "country_id" not in published and "city_id" not in published
+    assert published["remote_scope"] == scope
+    assert published.get("remote_country_id") == (UUID(int=1) if scope == "country" else None)
+
+# MARKETPLACE_JOB_REMOTE_GEOGRAPHY_TELEGRAM_V1

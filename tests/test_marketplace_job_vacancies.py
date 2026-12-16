@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 from pydantic import ValidationError
-from sqlalchemy import Boolean, Column, Integer, Table, Text, Uuid, func, insert, select, text, update
+from sqlalchemy import Boolean, Column, Integer, Numeric, Table, Text, Uuid, func, insert, select, text, update
 
 from database.repositories.marketplace_job_vacancies import MarketplaceJobVacancyRepository
 from services.api_platform_principal import ApiPlatformPrincipalService
@@ -21,13 +21,18 @@ def jobs(rental_database):
     professions = Table(
         "professions", metadata, Column("id", Uuid, primary_key=True), Column("is_active", Boolean),
         Column("name", Text, server_default=text("'Trade'")),
-        *(Column(f"name_{lang}", Text) for lang in ("uk", "ru", "en", "pt", "pl", "de", "nl")),
+        *(Column(f"name_{lang}", Text) for lang in ("uk", "ru", "en", "pt", "es", "pl", "de", "nl")),
     )
     vacancies = Table(
         "marketplace_job_vacancies", metadata, Column("id", Uuid, primary_key=True),
         Column("owner_user_id", Uuid), Column("city_id", Uuid), Column("profession_id", Uuid),
         Column("profession_text", Text), Column("title", Text), Column("description", Text), Column("status", Text),
+        Column("work_mode", Text), Column("remote_scope", Text), Column("remote_country_id", Uuid),
+        Column("company_name", Text),
         Column("salary_text", Text), Column("work_schedule", Text), Column("experience_years", Integer),
+        Column("work_schedule_code", Text),
+        Column("salary_min_amount", Numeric), Column("salary_currency", Text),
+        Column("salary_period", Text), Column("salary_filter_source", Text),
         Column("row_version", Integer, server_default=text("1")),
         Column("created_at", LocalUTC(), server_default=func.now()),
         Column("updated_at", LocalUTC(), server_default=func.now()),
@@ -116,9 +121,10 @@ async def test_inactive_identity_and_foreign_owner_input_are_rejected(jobs):
 async def test_author_can_list_edit_and_withdraw_own_vacancy(jobs):
     service, session, vacancies = jobs
     author, visitor = principal(), principal(13)
-    created = await service.publish(principal=author, fields=fields())
+    created = await service.publish(principal=author, fields=fields(company_name="Casa Norte"))
     first, = (await service.list_owned(principal=author, language="uk")).items
     assert (first.id, first.row_version, first.profession_name) == (created.id, 1, "Сантехнік")
+    assert first.company_name == "Casa Norte"
     assert (await service.list_owned(principal=visitor, language="uk")).items == ()
 
     with pytest.raises(OwnedVacancyNotFound):
@@ -135,14 +141,14 @@ async def test_author_can_list_edit_and_withdraw_own_vacancy(jobs):
     assert same.row_version == 1
     updated = await service.change_owned(
         principal=author, vacancy_id=created.id, expected_row_version=1,
-        fields=fields(title="New title", profession_id=identifier(52)),
+        fields=fields(title="New title", profession_id=identifier(52), company_name=None),
     )
     assert updated.row_version == 2
     changed, = (await service.list_owned(principal=author, language="uk")).items
     assert (changed.title, changed.profession_id, changed.row_version) == ("New title", identifier(52), 2)
     filters = {"country_id": identifier(1), "city_id": identifier(3), "profession_id": identifier(52)}
     public, = (await service.search(principal=visitor, filters=filters)).items
-    assert public.title == "New title"
+    assert public.title == "New title" and public.company_name is None
 
     with pytest.raises(OwnedVacancyConflict):
         await service.change_owned(principal=author, vacancy_id=created.id, expected_row_version=1)
@@ -167,3 +173,13 @@ async def test_edit_rolls_back_when_commit_fails(jobs):
         )
     item, = (await service.list_owned(principal=principal(), language="uk")).items
     assert (item.title, item.row_version) == ("Plumber", 1)
+
+# MARKETPLACE_VACANCY_ROLE_QUERY_V1
+
+# MARKETPLACE_JOB_ARRANGEMENT_BACKEND_V1
+
+# MARKETPLACE_JOB_COMPANY_V1
+
+# MARKETPLACE_JOB_SALARY_FILTER_API_V1
+
+# MARKETPLACE_JOB_SCHEDULE_CHOICE_API_V1

@@ -58,6 +58,37 @@ class RentalLocationPage:
     next_page: int | None
 
 
+class RentalCityAlternative(BaseModel):
+    country: RentalLocationItem
+    city: RentalLocationItem
+
+
+class VacancyPhrasePlace(BaseModel):
+    role_query: str
+    places: tuple[RentalCityAlternative, ...]
+
+
+def vacancy_phrase_suffixes(query):
+    words = query.split()
+    prepositions = {"в", "у", "in", "em", "en", "w", "we", "à"}
+    for index in range(max(1, len(words) - 5), len(words)):
+        if words[index].casefold() in prepositions:
+            continue
+        has_preposition = index > 1 and words[index - 1].casefold() in prepositions
+        role = " ".join(words[:index - int(has_preposition)]).rstrip(", ")
+        city = " ".join(words[index:]).strip(", ")
+        if not role or len(city) < 2:
+            continue
+        yield role, city
+        # A locative ending is tried only if the shortened form is in the city directory.
+        if (
+            has_preposition and words[index - 1].casefold() in {"в", "у"}
+            and len(city) >= 4 and city[-1].lower() in {"і", "е"}
+            and city[-2].lower() in "бвгґджзклмнпрстфхцчшщ"
+        ):
+            yield role, city[:-1]
+
+
 class RentalCityCandidate(BaseModel):
     key: str
     label: str
@@ -87,6 +118,45 @@ class MarketplaceRentalLocationService:
                 continue
             candidates.setdefault(f"{place.osm_type}:{place.osm_id}", place)
         return code, candidates
+
+    async def city_alternatives(self, *, principal, country_id, query, language):
+        if not isinstance(principal, ApiPlatformPrincipal):
+            raise PermissionError("Marketplace user is unavailable.")
+        rows = await self.repository.find_city_alternatives(
+            country_id=country_id, query=query, language=language,
+            excluded_country_codes=RENTAL_EXCLUDED_COUNTRY_CODES,
+        )
+        countries = {
+            row["country_id"]: {
+                "id": row["country_id"], "code": row["code"], "name": row["country_name"],
+                "translated_name": row["country_translation"],
+            }
+            for row in rows
+        }
+        names = {
+            country["id"]: country["name"]
+            for country in localized_country_options(countries.values(), language=language, query=None, offset=0, limit=5)
+        }
+        return tuple(
+            RentalCityAlternative(
+                city=RentalLocationItem(id=row["city_id"], name=row["city_name"]),
+                country=RentalLocationItem(id=row["country_id"], name=names[row["country_id"]]),
+            )
+            for row in rows
+        )
+
+
+    async def resolve_vacancy_phrase(self, *, principal, query, language):
+        if not isinstance(principal, ApiPlatformPrincipal):
+            raise PermissionError("Marketplace user is unavailable.")
+        for role, city in vacancy_phrase_suffixes(query):
+            places = await self.city_alternatives(
+                principal=principal, country_id=None, query=city, language=language,
+            )
+            if places:
+                return VacancyPhrasePlace(role_query=role, places=places)
+        return None
+
 
     async def discover_cities(self, *, principal, country_id, query, language):
         if not isinstance(principal, ApiPlatformPrincipal):
@@ -156,3 +226,7 @@ class MarketplaceRentalLocationService:
             items=tuple(RentalLocationItem.model_validate(row) for row in rows[:limit]),
             next_page=page + 1 if len(rows) > limit else None,
         )
+
+# MARKETPLACE_CITY_COUNTRY_ALTERNATIVES_V1
+
+# MARKETPLACE_JOB_CITY_PHRASE_V1

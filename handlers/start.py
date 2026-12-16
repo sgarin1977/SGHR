@@ -16,6 +16,7 @@ from utils.telegram_cleanup import (
 )
 from database.repositories.user import PlatformTelegramAccountUnlinkedError
 start_router = Router()
+MARKETPLACE_SEARCH_HISTORY = "marketplace_search_history"
 _main_menu_locks = WeakValueDictionary()
 
 
@@ -345,14 +346,14 @@ def get_main_menu_keyboard(
             ],
             [
                 InlineKeyboardButton(
-                    text=t("rental_title", language),
-                    callback_data="M_RENTAL",
+                    text=t("marketplace_find_home", language),
+                    callback_data="M_FIND_RENTAL",
                 )
             ],
             [
                 InlineKeyboardButton(
-                    text=t("menu_jobs", language),
-                    callback_data="M_JOBS",
+                    text=t("jobs_find_work_btn", language),
+                    callback_data="M_FIND_JOBS",
                 )
             ],
             [
@@ -594,6 +595,9 @@ async def send_global_main_menu(
             ],
         )
         await state.clear()
+        history = previous_data.get(MARKETPLACE_SEARCH_HISTORY)
+        if history:
+            await state.update_data(**{MARKETPLACE_SEARCH_HISTORY: history})
         from handlers.platform_organization_create import retain_organization_attempt
         await retain_organization_attempt(
             state, previous_data, callback.from_user.id,
@@ -748,6 +752,8 @@ async def global_main_menu(callback: CallbackQuery, state: FSMContext):
 def all_services_keyboard(language: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
+            [InlineKeyboardButton(text=t("menu_jobs", language), callback_data="M_JOBS")],
+            [InlineKeyboardButton(text=t("rental_title", language), callback_data="M_RENTAL")],
             [
                 InlineKeyboardButton(
                     text=t("all_services_community_btn", language),
@@ -1264,3 +1270,5 @@ async def switch_active_role(
         context.active_role or role,
         callback_answered=True,
     )
+
+# MARKETPLACE_DIRECT_SEARCH_ENTRY_V1
