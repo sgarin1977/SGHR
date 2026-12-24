@@ -3038,3 +3038,69 @@ def test_profile_visibility_back_callback_is_routed():
         "specialist_profile_keyboard"
         in handler_block
     )
+
+
+@pytest.mark.asyncio
+async def test_owner_preview_shows_published_services_in_selected_draft_cabinet(monkeypatch):
+    from contextlib import asynccontextmanager
+    from decimal import Decimal
+    from unittest.mock import AsyncMock
+
+    from database.repositories.search import PublishedSpecialistService
+    from handlers import billing
+    from services import specialist_profile
+    from services.specialist import SpecialistActiveCabinetProfile
+
+    service, current_actor, _, specialists = build_read_service()
+    cabinet_id = uuid4()
+    specialists.profile = SpecialistActiveCabinetProfile(
+        specialist_id=current_actor.specialist_id,
+        professional_cabinet_id=cabinet_id,
+        display_name="Owner",
+        profession_name="Electrician",
+        location="-",
+        description=None,
+        moderation_status="draft",
+        availability_status="available",
+        work_format="remote",
+        rating=0.0,
+        reviews_count=0,
+    )
+    read_services = AsyncMock(return_value=[
+        PublishedSpecialistService(
+            "Монтаж освітлення", {"service_delivery": {"formats": ["at_client"], "area": "Львів і околиці"}},
+            Decimal("25"), None, "EUR", "hour",
+        ),
+        PublishedSpecialistService("Консультація", None, None, None, "EUR", "service"),
+    ])
+    monkeypatch.setattr(
+        specialist_profile, "SpecialistSearchRepository",
+        lambda session: SimpleNamespace(get_public_service_details=read_services),
+    )
+
+    @asynccontextmanager
+    async def session_context():
+        yield service.session
+
+    render = AsyncMock(return_value=SimpleNamespace(message_id=101))
+    monkeypatch.setattr(billing, "get_session", session_context)
+    monkeypatch.setattr(billing, "get_billing_interface_language", AsyncMock(return_value="uk"))
+    monkeypatch.setattr(billing, "SpecialistProfileService", lambda session: service)
+    monkeypatch.setattr(billing, "edit_or_replace_menu_message", render)
+    callback = SimpleNamespace(from_user=SimpleNamespace(id=456, language_code="uk"), answer=AsyncMock())
+    state = SimpleNamespace(update_data=AsyncMock())
+
+    await billing.show_specialist_profile_menu(callback, state)
+
+    read_services.assert_awaited_once_with(
+        current_actor.specialist_id,
+        professional_cabinet_id=cabinet_id,
+        tenant_id=current_actor.tenant_id,
+    )
+    preview = render.await_args.kwargs["text"]
+    assert "Монтаж освітлення" in preview
+    assert "Львів і околиці" in preview
+    assert "25.00 EUR за годину" in preview
+    assert "За домовленістю" in preview
+    assert "Консультація" in preview
+    state.update_data.assert_awaited_once_with(last_menu_message_id=101)

@@ -1,9 +1,10 @@
 """Marketplace rental listing searches over the existing place dictionaries."""
+from datetime import date
 from uuid import uuid4
 
 from sqlalchemy import case, func, insert, literal, select, update
 
-from database.models import City, Country, MarketplaceRentalListing
+from database.models import City, Country, MarketplaceRentalBooking, MarketplaceRentalListing
 
 
 RENTAL_EXCLUDED_COUNTRY_CODES = ("RU",)
@@ -34,6 +35,7 @@ class MarketplaceRentalListingRepository:
     def __init__(self, session):
         self.session = session
         self.listings = MarketplaceRentalListing.__table__
+        self.bookings = MarketplaceRentalBooking.__table__
         self.cities = City.__table__
         self.countries = Country.__table__
 
@@ -167,7 +169,9 @@ class MarketplaceRentalListingRepository:
         result = await self.session.execute(statement)
         return result.one_or_none()
 
-    async def read_listing(self, *, listing_id, include_photo_path=False, language=None):
+    async def read_listing(
+        self, *, listing_id, include_photo_path=False, language=None, availability_date: date | None = None,
+    ):
         listing, city, country = self.listings.c, self.cities.c, self.countries.c
         location = self.listings.join(self.cities, listing.city_id == city.id).join(
             self.countries, city.country_id == country.id,
@@ -186,6 +190,15 @@ class MarketplaceRentalListingRepository:
         )
         if include_photo_path:
             statement = statement.add_columns(listing.photo_storage_path)
+        if availability_date is not None:
+            booking = self.bookings.c
+            has_booking = select(booking.listing_id).where(
+                booking.listing_id == listing.id,
+                booking.status == "confirmed",
+                booking.check_in <= availability_date,
+                availability_date < booking.check_out,
+            ).exists()
+            statement = statement.add_columns(has_booking.label("has_confirmed_booking_today"))
         result = await self.session.execute(statement.execution_options(autoflush=False))
         row = result.mappings().one_or_none()
         return None if row is None else dict(row)

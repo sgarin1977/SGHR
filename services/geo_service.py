@@ -59,6 +59,7 @@ class GeoService:
         query: str,
         language: str = "ru",
         limit: int = 5,
+        localities_only: bool = False,
     ) -> list[GeoPlaceCandidate]:
         normalized_query = (query or "").strip()
         if len(normalized_query) < 2:
@@ -69,6 +70,7 @@ class GeoService:
                 query=normalized_query,
                 language=self._normalize_language(language),
                 limit=limit,
+                **({"localities_only": True} if localities_only else {}),
             )
         except GeoProviderError as exc:
             raise GeoServiceError(str(exc)) from exc
@@ -100,12 +102,15 @@ class GeoService:
         normalized_language = self._normalize_language(language)
 
         if hasattr(self.provider, "search_nearby"):
-            candidates = await self.provider.search_nearby(
-                latitude=latitude,
-                longitude=longitude,
-                language=normalized_language,
-                limit=limit,
-            )
+            try:
+                candidates = await self.provider.search_nearby(
+                    latitude=latitude,
+                    longitude=longitude,
+                    language=normalized_language,
+                    limit=limit,
+                )
+            except GeoProviderError:
+                raise GeoServiceError("Nearby place lookup failed.") from None
             if candidates:
                 return candidates[:limit]
 

@@ -23,6 +23,7 @@ from services.specialist import (
 )
 from services.specialist_cabinets import (
     SpecialistCabinetsAccessError,
+    SpecialistCabinetsProfileNotFoundError,
     SpecialistCabinetsSelectionError,
     SpecialistCabinetsService,
 )
@@ -120,6 +121,8 @@ def professional_cabinets_keyboard(
         ...,
     ],
     language: str,
+    *,
+    for_services: bool = False,
 ) -> InlineKeyboardMarkup:
     rows: list[
         list[InlineKeyboardButton]
@@ -140,8 +143,8 @@ def professional_cabinets_keyboard(
                         f"{option.profession_name}"
                     ),
                     callback_data=(
-                        "SPEC_PRO_CABINET_SWITCH:"
-                        f"{option.id}"
+                        f"SPEC_SERVICES_CABINET:{option.id}" if for_services
+                        else f"SPEC_PRO_CABINET_SWITCH:{option.id}"
                     ),
                 )
             ]
@@ -150,7 +153,7 @@ def professional_cabinets_keyboard(
         [
             InlineKeyboardButton(
                 text=t(
-                    "professional_cabinet_add_btn",
+                    "menu_offer_services" if for_services and not options else "professional_cabinet_add_btn",
                     language,
                 ),
                 callback_data=(
@@ -257,6 +260,52 @@ def professional_cabinet_add_selection_keyboard(
     )
 
 
+async def open_professional_destination(
+    callback: CallbackQuery, state: FSMContext, *, services: bool, callback_answered: bool = False,
+):
+    if not callback_answered:
+        await callback.answer()
+
+    language = normalize_language(callback.from_user.language_code)
+    try:
+        async with get_session() as session:
+            service = SpecialistCabinetsService(session)
+            action = await service.list_cabinets(platform_user_id=callback.from_user.id)
+            options = action.result
+            language = action.actor.language
+            selected = next((option for option in options if option.is_selected), None)
+            if selected is None and len(options) == 1:
+                selected = options[0]
+                await service.switch_cabinet(
+                    platform_user_id=callback.from_user.id, professional_cabinet_id=selected.id,
+                )
+    except SpecialistCabinetsProfileNotFoundError:
+        await show_specialist_cabinet(callback, state, callback_answered=True)
+        return
+    except (SpecialistCabinetsAccessError, SpecialistCabinetsSelectionError, SpecialistRegistrationError):
+        await replace_billing_callback_screen(
+            callback=callback, state=state, text=t("cabinet_profile_not_found", language),
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(text=t("search_menu", language), callback_data="GLOBAL_MAIN_MENU"),
+            ]]),
+            callback_answered=True,
+        )
+        return
+
+    if selected is None:
+        await replace_billing_callback_screen(
+            callback=callback, state=state,
+            text=format_professional_cabinets_text(options, language),
+            reply_markup=professional_cabinets_keyboard(options, language, for_services=services),
+            callback_answered=True,
+        )
+    elif services:
+        from handlers.specialist_services import specialist_services_entry
+        await specialist_services_entry(callback, state, callback_answered=True)
+    else:
+        await show_specialist_cabinet(callback, state, callback_answered=True)
+
+
 @specialist_cabinets_router.callback_query(
     F.data == "SPEC_PRO_CABINETS"
 )
@@ -323,9 +372,7 @@ async def show_professional_cabinets(
 
 
 @specialist_cabinets_router.callback_query(
-    F.data.startswith(
-        "SPEC_PRO_CABINET_SWITCH:"
-    )
+    F.data.startswith(("SPEC_PRO_CABINET_SWITCH:", "SPEC_SERVICES_CABINET:"))
 )
 async def switch_professional_cabinet(
     callback: CallbackQuery,
@@ -402,11 +449,12 @@ async def switch_professional_cabinet(
         )
     )
 
-    await show_specialist_cabinet(
-        callback,
-        state,
-        callback_answered=True,
-    )
+    if (callback.data or "").startswith("SPEC_SERVICES_CABINET:"):
+        from handlers.specialist_services import specialist_services_entry
+        await specialist_services_entry(callback, state, callback_answered=True)
+        return
+
+    await show_specialist_cabinet(callback, state, callback_answered=True)
 
 
 @specialist_cabinets_router.callback_query(

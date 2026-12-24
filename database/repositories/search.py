@@ -1,7 +1,8 @@
 from dataclasses import dataclass
 from datetime import datetime
+from decimal import Decimal
 from uuid import UUID
-from sqlalchemy import and_, case, exists, func, literal, or_, select
+from sqlalchemy import Integer, and_, case, cast, exists, func, literal, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database.models import (
@@ -24,6 +25,22 @@ from database.models import (
     Country,
     SpecialistPromotion,
 )
+from services.specialist_service_delivery import DELIVERY_KEY, SERVICE_COVERAGE_RADII_KM
+
+
+@dataclass(frozen=True)
+class PublishedSpecialistService:
+    title: str
+    extra_metadata: dict | None
+    price_from: Decimal | None
+    price_to: Decimal | None
+    currency: str | None
+    price_unit: str | None
+
+
+SEARCH_SERVICE_FORMATS = {"at_client": "at_client", "at_specialist": "at_provider", "remote": "remote"}
+
+
 PUBLIC_SPECIALIST_STATUSES = (
     "approved",
     "pending_moderation",
@@ -56,6 +73,7 @@ class SpecialistSearchFilters:
     limit: int | None = None
     offset: int | None = None
     sort_by: str = "distance"
+    service_title_query: str | None = None
 
     @property
     def normalized_radius_km(self) -> float:
@@ -528,12 +546,13 @@ class SpecialistSearchRepository:
 
         return enrichment
 
-    async def get_public_service_titles(
+    async def get_public_service_details(
         self,
         specialist_id: UUID,
         professional_cabinet_id: UUID | None = None,
         limit: int = 5,
-    ) -> list[str]:
+        *, tenant_id: UUID | None = None,
+    ) -> list[PublishedSpecialistService]:
         filters = [
             SpecialistService.specialist_id
             == specialist_id,
@@ -546,19 +565,93 @@ class SpecialistSearchRepository:
                 == professional_cabinet_id
             )
 
+        if tenant_id is not None:
+            filters.append(SpecialistService.tenant_id == tenant_id)
+
         result = await self.session.execute(
-            select(SpecialistService.title)
+            select(
+                SpecialistService.title,
+                SpecialistService.extra_metadata,
+                SpecialistService.price_from,
+                SpecialistService.price_to,
+                SpecialistService.currency,
+                SpecialistService.price_unit,
+            )
             .where(*filters)
             .order_by(
                 SpecialistService.created_at.desc()
             )
             .limit(max(1, int(limit)))
         )
-        return [
-            title
-            for title in result.scalars().all()
-            if title
-        ]
+        return [PublishedSpecialistService(*row) for row in result.all() if row[0]]
+
+    async def get_search_result_services(
+        self, *, tenant_id: UUID, cabinet_ids: list[UUID], service_title: str | None,
+        work_format: str | None = None,
+        client_point: tuple[float, float] | None = None,
+    ) -> dict[UUID, PublishedSpecialistService]:
+        if not cabinet_ids:
+            return {}
+
+        cabinet_id = SpecialistService.professional_cabinet_id
+        query = (
+            select(
+                cabinet_id,
+                SpecialistService.title,
+                SpecialistService.extra_metadata,
+                SpecialistService.price_from,
+                SpecialistService.price_to,
+                SpecialistService.currency,
+                SpecialistService.price_unit,
+            )
+            .join(
+                ProfessionalCabinet,
+                and_(
+                    ProfessionalCabinet.id == cabinet_id,
+                    ProfessionalCabinet.tenant_id == SpecialistService.tenant_id,
+                    ProfessionalCabinet.specialist_id == SpecialistService.specialist_id,
+                ),
+            )
+            .where(
+                SpecialistService.tenant_id == tenant_id,
+                cabinet_id.in_(cabinet_ids),
+                SpecialistService.status == "active",
+                func.btrim(SpecialistService.title) != "",
+            )
+            .distinct(cabinet_id)
+            .order_by(cabinet_id, SpecialistService.created_at.desc(), SpecialistService.id)
+        )
+        if service_title is not None:
+            query = query.where(func.lower(func.btrim(SpecialistService.title)) == func.lower(service_title))
+        if work_format in SEARCH_SERVICE_FORMATS:
+            query = query.where(self._published_service_supports_work_format(work_format))
+        if client_point is not None and work_format in (None, "at_client"):
+            distance = self._cabinet_city_distance(*client_point)
+            query = query.outerjoin(City, City.id == ProfessionalCabinet.city_id).where(
+                self._published_service_matches_client_point(work_format, distance),
+            )
+
+        rows = await self.session.execute(query)
+        return {row[0]: PublishedSpecialistService(*row[1:]) for row in rows}
+
+    async def get_public_services(
+        self,
+        specialist_id: UUID,
+        professional_cabinet_id: UUID | None = None,
+        limit: int = 5,
+        *, tenant_id: UUID | None = None,
+    ) -> list[tuple[str, dict | None]]:
+        services = await self.get_public_service_details(
+            specialist_id, professional_cabinet_id, limit, tenant_id=tenant_id,
+        )
+        return [(service.title, service.extra_metadata) for service in services]
+
+    async def get_public_service_titles(
+        self, specialist_id: UUID, professional_cabinet_id: UUID | None = None, limit: int = 5,
+    ) -> list[str]:
+        rows = await self.get_public_services(specialist_id, professional_cabinet_id, limit)
+        return [title for title, _ in rows]
+
 
     async def get_public_skill_names_for_cabinet(
         self,
@@ -711,28 +804,35 @@ class SpecialistSearchRepository:
         await self.session.commit()
 
     async def list_recent_search_events(
-        self,
-        *,
-        tenant_id: UUID,
-        user_id: UUID,
-        limit: int = 5,
+        self, *, tenant_id: UUID, user_id: UUID, limit: int = 5, event_id: UUID | None = None,
     ) -> list[EventLog]:
-        normalized_limit = max(1, min(int(limit), 10))
-
-        result = await self.session.execute(
-            select(EventLog)
-            .where(
-                EventLog.tenant_id == tenant_id,
-                EventLog.user_id == user_id,
-                EventLog.event_type.in_(
-                    ["search_performed", "results_viewed", "empty_search"]
-                ),
-                EventLog.entity_type.in_(["search", "specialist_search"]),
-            )
-            .order_by(EventLog.created_at.desc())
-            .limit(normalized_limit)
+        history_key = EventLog.payload["history"]["key"].astext
+        scope = (
+            EventLog.tenant_id == tenant_id,
+            EventLog.user_id == user_id,
+            EventLog.platform == "telegram",
+            EventLog.event_type == "results_viewed",
+            EventLog.entity_type == "search",
+            history_key.is_not(None),
         )
-
+        if event_id is not None:
+            statement = select(EventLog).where(*scope, EventLog.id == event_id)
+        else:
+            latest = select(
+                EventLog.id.label("id"),
+                func.row_number().over(
+                    partition_by=history_key,
+                    order_by=(EventLog.created_at.desc(), EventLog.id.desc()),
+                ).label("position"),
+            ).where(*scope).subquery()
+            statement = (
+                select(EventLog)
+                .join(latest, latest.c.id == EventLog.id)
+                .where(latest.c.position == 1)
+                .order_by(EventLog.created_at.desc(), EventLog.id.desc())
+                .limit(max(1, min(int(limit), 10)))
+            )
+        result = await self.session.execute(statement)
         return list(result.scalars().all())
 
     async def search_specialists(
@@ -877,6 +977,95 @@ class SpecialistSearchRepository:
         result = await self.session.execute(stmt)
         return list(result.scalars().all())
 
+    @staticmethod
+    def _published_service_scope(*, tenant_id, specialist_id, cabinet_id, title: str | None = None):
+        conditions = [
+            SpecialistService.tenant_id == tenant_id,
+            SpecialistService.specialist_id == specialist_id,
+            SpecialistService.professional_cabinet_id == cabinet_id,
+            SpecialistService.status == "active",
+        ]
+        if title is not None:
+            conditions.append(func.lower(func.btrim(SpecialistService.title)) == func.lower(title))
+        return and_(*conditions)
+
+    @staticmethod
+    def _published_service_supports_work_format(work_format: str):
+        formats = SpecialistService.extra_metadata["service_delivery"]["formats"]
+        has_known_format = func.coalesce(
+            or_(*(formats.contains([code]) for code in SEARCH_SERVICE_FORMATS.values())),
+            False,
+        )
+        return or_(
+            formats.contains([SEARCH_SERVICE_FORMATS[work_format]]),
+            and_(~has_known_format, ProfessionalCabinet.work_format == work_format),
+        )
+
+    @staticmethod
+    def _published_service_matches_client_point(work_format, distance):
+        delivery = SpecialistService.extra_metadata[DELIVERY_KEY]
+        formats = delivery["formats"]
+        radius_json = delivery["coverage_radius_km"]
+        radius_text = radius_json.astext
+        radius = case(
+            (and_(func.jsonb_typeof(radius_json) == "number",
+                  radius_text.in_(tuple(str(km) for km in SERVICE_COVERAGE_RADII_KM))),
+             cast(radius_text, Integer)),
+        )
+        at_client = func.coalesce(
+            and_(func.jsonb_typeof(formats) == "array", formats.has_key("at_client")),
+            False,
+        )
+        if work_format == "at_client":
+            return and_(at_client, radius.isnot(None), distance <= radius)
+        mobile_only = and_(
+            at_client,
+            ~func.coalesce(formats.has_key("at_provider"), False),
+            ~func.coalesce(formats.has_key("remote"), False),
+        )
+        return or_(~mobile_only, radius.is_(None), distance <= radius)
+
+    @classmethod
+    def _cabinet_service_search_conditions(cls, title: str | None, work_format: str | None, distance=None) -> tuple:
+        published = select(SpecialistService.id).where(cls._published_service_scope(
+            tenant_id=ProfessionalCabinet.tenant_id,
+            specialist_id=ProfessionalCabinet.specialist_id,
+            cabinet_id=ProfessionalCabinet.id,
+            title=title or None,
+        )).correlate(ProfessionalCabinet, City)
+
+        if distance is not None and work_format in (None, "at_client"):
+            eligible = published.where(cls._published_service_matches_client_point(work_format, distance)).exists()
+            if title or work_format == "at_client":
+                return (eligible,)
+            return (or_(eligible, ~published.exists()),)
+
+        if work_format in SEARCH_SERVICE_FORMATS:
+            matching = published.where(cls._published_service_supports_work_format(work_format)).exists()
+            if title:
+                return (matching,)
+            legacy_cabinet = and_(~published.exists(), ProfessionalCabinet.work_format == work_format)
+            return (or_(matching, legacy_cabinet),)
+
+        conditions = []
+        if title:
+            conditions.append(published.exists())
+        if work_format:
+            conditions.append(ProfessionalCabinet.work_format == work_format)
+        return tuple(conditions)
+
+    async def get_published_service_title(
+        self, *, tenant_id: UUID, specialist_id: UUID, cabinet_id: UUID, title: str,
+    ) -> str | None:
+        return await self.session.scalar(
+            select(SpecialistService.title)
+            .where(self._published_service_scope(
+                tenant_id=tenant_id, specialist_id=specialist_id, cabinet_id=cabinet_id, title=title,
+            ))
+            .order_by(SpecialistService.id)
+            .limit(1)
+        )
+
     async def search_professional_cabinets(
         self,
         filters: SpecialistSearchFilters,
@@ -942,6 +1131,7 @@ class SpecialistSearchRepository:
                 ),
             )
         )
+        stmt = stmt.where(*self._cabinet_service_search_conditions(filters.service_title_query, filters.work_format))
         if filters.status:
             stmt = stmt.where(
                 ProfessionalCabinet.moderation_status
@@ -1020,12 +1210,6 @@ class SpecialistSearchRepository:
                     0,
                 )
                 >= filters.rating_min
-            )
-
-        if filters.work_format:
-            stmt = stmt.where(
-                ProfessionalCabinet.work_format
-                == filters.work_format
             )
 
         stmt = (
@@ -1178,6 +1362,17 @@ class SpecialistSearchRepository:
         result = await self.session.execute(stmt)
         return list(result.scalars().all())
     
+    @staticmethod
+    def _cabinet_city_distance(latitude: float, longitude: float):
+        lat1, lon1 = func.radians(literal(latitude)), func.radians(literal(longitude))
+        lat2, lon2 = func.radians(City.latitude), func.radians(City.longitude)
+        haversine = (
+            func.pow(func.sin((lat2 - lat1) / 2), 2)
+            + func.cos(lat1) * func.cos(lat2) * func.pow(func.sin((lon2 - lon1) / 2), 2)
+        )
+        bounded = case((haversine > 1.0, 1.0), else_=haversine)
+        return 6371.0 * 2 * func.asin(func.sqrt(bounded))
+
     async def search_professional_cabinets_within_radius(
         self,
         *,
@@ -1197,6 +1392,8 @@ class SpecialistSearchRepository:
         rating_min: float | None = None,
         work_format: str | None = None,
         limit: int = 200,
+        service_title_query: str | None = None,
+        sort_by: str = "distance",
     ) -> list[
         tuple[
             Specialist,
@@ -1213,39 +1410,10 @@ class SpecialistSearchRepository:
             self._cabinet_promotion_priority_expression()
         )
 
-        cabinet_latitude = City.latitude
-        cabinet_longitude = City.longitude
-
-        earth_radius_km = 6371.0
-        lat1 = func.radians(
-            literal(latitude)
-        )
-        lon1 = func.radians(
-            literal(longitude)
-        )
-        lat2 = func.radians(cabinet_latitude)
-        lon2 = func.radians(cabinet_longitude)
-
-        delta_lat = lat2 - lat1
-        delta_lon = lon2 - lon1
-
-        haversine = (
-            func.pow(
-                func.sin(delta_lat / 2),
-                2,
-            )
-            + func.cos(lat1)
-            * func.cos(lat2)
-            * func.pow(
-                func.sin(delta_lon / 2),
-                2,
-            )
-        )
-
-        distance_expr = (
-            earth_radius_km
-            * 2
-            * func.asin(func.sqrt(haversine))
+        geographic_distance = self._cabinet_city_distance(latitude, longitude)
+        distance_expr = case(
+            (and_(ProfessionalCabinet.work_format == "remote", work_format not in {"at_client", "at_specialist"}), None),
+            else_=geographic_distance,
         ).label("distance_km")
 
         stmt = (
@@ -1312,6 +1480,9 @@ class SpecialistSearchRepository:
                 == category_id
             )
 
+        coverage_distance = None if country_wide else geographic_distance
+        stmt = stmt.where(*self._cabinet_service_search_conditions(service_title_query, work_format, coverage_distance))
+
         selected_profession_ids = list(
             profession_ids or []
         )
@@ -1369,24 +1540,22 @@ class SpecialistSearchRepository:
                 >= rating_min
             )
 
-        if work_format:
-            stmt = stmt.where(
-                ProfessionalCabinet.work_format
-                == work_format
-            )
-
         if not country_wide:
             stmt = stmt.where(
-                cabinet_latitude.isnot(None),
-                cabinet_longitude.isnot(None),
-                distance_expr <= radius_km,
+                City.latitude.isnot(None),
+                City.longitude.isnot(None),
+                geographic_distance <= radius_km,
             )
 
+        distance_order = distance_expr.asc().nulls_last()
+        promotion_order = (premium_promotion_exists.desc(), promotion_priority.desc())
+        first_order = (
+            (distance_order, *promotion_order) if sort_by == "distance"
+            else (*promotion_order, distance_order)
+        )
         stmt = (
             stmt.order_by(
-                premium_promotion_exists.desc(),
-                promotion_priority.desc(),
-                distance_expr.asc().nulls_last(),
+                *first_order,
                 func.coalesce(
                     ReputationScore.score,
                     0,

@@ -1183,7 +1183,7 @@ def test_user_dialogs_router_imports_independently():
     assert len(
         user_dialogs_router
         .callback_query.handlers
-    ) == 11
+    ) == 12
     assert len(
         user_dialogs_router
         .message.handlers
@@ -1334,6 +1334,7 @@ async def test_open_contact_uses_actor_scope():
     )
     specialist_id = uuid4()
     profession_id = uuid4()
+    cabinet_id = uuid4()
     chat = SimpleNamespace(
         thread_id=uuid4(),
         contact_request_id=uuid4(),
@@ -1369,8 +1370,9 @@ async def test_open_contact_uses_actor_scope():
         platform_user_id=456,
         specialist_id=str(specialist_id),
         profession_id=str(profession_id),
-        system_message="Hello",
         original_language="uk",
+        professional_cabinet_id=str(cabinet_id),
+        service_title_query="Door Finish Repair",
     )
 
     assert result.actor is actor
@@ -1381,8 +1383,9 @@ async def test_open_contact_uses_actor_scope():
             "from_user_id": actor.user_id,
             "specialist_id": specialist_id,
             "profession_id": profession_id,
-            "system_message": "Hello",
             "original_language": "uk",
+            "professional_cabinet_id": cabinet_id,
+            "service_title_query": "Door Finish Repair",
         }
     ]
 
@@ -1435,7 +1438,6 @@ async def test_open_contact_rejects_invalid_ids():
             platform_user_id=123,
             specialist_id="invalid",
             profession_id=None,
-            system_message="Hello",
             original_language="uk",
         )
 
@@ -1703,7 +1705,7 @@ def test_show_contact_chat_uses_application_service():
 
 
 @pytest.mark.asyncio
-async def test_thread_notification_switches_specialist_context():
+async def test_thread_notification_keeps_original_specialist_context():
     from types import SimpleNamespace
     from uuid import uuid4
 
@@ -1755,6 +1757,8 @@ async def test_thread_notification_switches_specialist_context():
         ):
             self.calls.append(args)
 
+    from unittest.mock import AsyncMock
+    roles = AsyncMock(return_value=["specialist"])
     chats = FakeChats()
     specialists = FakeSpecialists()
     users = FakeUsers()
@@ -1765,6 +1769,7 @@ async def test_thread_notification_switches_specialist_context():
     service.chats = chats
     service.specialists = specialists
     service.users = users
+    service.user_repository = SimpleNamespace(list_active_roles=roles)
 
     async def require_actor(
         *,
@@ -1782,6 +1787,7 @@ async def test_thread_notification_switches_specialist_context():
         )
     )
 
+    roles.assert_awaited_once_with(actor.user_id, tenant_id=actor.tenant_id)
     assert result.actor is actor
     assert result.context is context
     assert chats.calls == [
@@ -1791,27 +1797,11 @@ async def test_thread_notification_switches_specialist_context():
                 actor.user_id
             ),
             "language": "uk",
-        }
-    ]
-    assert specialists.calls == [
-        {
             "tenant_id": actor.tenant_id,
-            "user_id": actor.user_id,
-            "specialist_id": (
-                context.specialist_id
-            ),
-            "professional_cabinet_id": (
-                context
-                .professional_cabinet_id
-            ),
         }
     ]
-    assert users.calls == [
-        (
-            456,
-            "specialist",
-        )
-    ]
+    assert specialists.calls == []
+    assert users.calls == []
 
 
 @pytest.mark.asyncio
@@ -1869,6 +1859,8 @@ async def test_client_notification_skips_cabinet_switch():
     service.chats = FakeChats()
     service.specialists = specialists
     service.users = users
+    from unittest.mock import AsyncMock
+    service.user_repository = SimpleNamespace(list_active_roles=AsyncMock(return_value=["client"]))
 
     async def require_actor(
         *,
@@ -1884,12 +1876,7 @@ async def test_client_notification_skips_cabinet_switch():
     )
 
     assert specialists.calls == []
-    assert users.calls == [
-        (
-            123,
-            "client",
-        )
-    ]
+    assert users.calls == []
 
 
 def test_notification_open_handler_uses_application_service():
@@ -2289,3 +2276,601 @@ def test_receive_thread_message_uses_application_service():
     assert "message.bot.send_photo" not in block
     assert "message.bot.send_document" not in block
     assert "show_contact_chat" in block
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("scope", "allowed"), [("active", True), ("archived", False), ("foreign", False)])
+async def test_notification_rechecks_tenant_and_cabinet_before_read(monkeypatch, scope, allowed):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+    from services import contact_chat as domain
+
+    tenant_id, thread_id, specialist_id, cabinet_id, receiver_id = (uuid4() for _ in range(5))
+    thread = SimpleNamespace(
+        id=thread_id, tenant_id=uuid4() if scope == "foreign" else tenant_id,
+        client_user_id=uuid4(), specialist_id=specialist_id, professional_cabinet_id=cabinet_id,
+    )
+    repository = SimpleNamespace(session=object(), get_thread_for_user=AsyncMock(return_value=thread))
+    get_cabinet = AsyncMock(return_value=(SimpleNamespace(is_active=scope == "active"), object()))
+    monkeypatch.setattr(domain, "SpecialistRepository",
+                        lambda _: SimpleNamespace(get_professional_cabinet=get_cabinet))
+    service = domain.ContactChatService(repository)
+    detail = AsyncMock(return_value=SimpleNamespace(
+        contact_request_id=None, specialist_name="B", client_name="A", profession_name="Електрик",
+    ))
+    monkeypatch.setattr(service, "get_thread_detail", detail)
+    kwargs = dict(thread_id=thread_id, receiver_user_id=receiver_id, tenant_id=tenant_id, language="uk")
+
+    if allowed:
+        result = await service.get_thread_notification_context(**kwargs)
+        assert result.professional_cabinet_id == cabinet_id
+        assert result.receiver_role == "specialist"
+        detail.assert_awaited_once()
+    else:
+        with pytest.raises(domain.ContactChatError):
+            await service.get_thread_notification_context(**kwargs)
+        detail.assert_not_awaited()
+    if scope == "foreign":
+        get_cabinet.assert_not_awaited()
+    else:
+        get_cabinet.assert_awaited_once_with(
+            tenant_id=tenant_id, specialist_id=specialist_id, professional_cabinet_id=cabinet_id,
+        )
+
+
+@pytest.mark.asyncio
+async def test_notification_renders_with_clickers_identity_and_back_button(monkeypatch):
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+    from aiogram.fsm.context import FSMContext
+    from aiogram.fsm.storage.base import StorageKey
+    from aiogram.fsm.storage.memory import MemoryStorage
+    from handlers import search
+
+    thread_id, user_id = uuid4(), uuid4()
+    actor = SimpleNamespace(language="uk", user_id=user_id)
+    thread = SimpleNamespace(thread_id=thread_id, contact_request_id=None, receiver_role="specialist")
+    detail = SimpleNamespace(
+        client_name="Олена",
+        profession_name="Електрик",
+        cabinet_label="Аварійний виїзд",
+        thread_status="waiting_specialist",
+        messages=[],
+        show_original_button=False,
+    )
+    open_thread = AsyncMock(return_value=SimpleNamespace(context=thread, actor=actor))
+    get_chat = AsyncMock(return_value=SimpleNamespace(detail=detail, actor=actor))
+
+    @asynccontextmanager
+    async def session():
+        yield object()
+
+    class FakeMessage:
+        chat = SimpleNamespace(id=42, type="private")
+        from_user = SimpleNamespace(id=999, is_bot=True)
+        bot = object()
+        message_id = 17
+        answer = AsyncMock(return_value=SimpleNamespace(message_id=18))
+
+    monkeypatch.setattr(search, "Message", FakeMessage)
+    monkeypatch.setattr(search, "get_session", session)
+    monkeypatch.setattr(search, "get_search_language", AsyncMock(return_value="uk"))
+    monkeypatch.setattr(search, "UserDialogsService", lambda _: SimpleNamespace(
+        open_thread_notification=open_thread, get_contact_chat=get_chat,
+    ))
+    monkeypatch.setattr(search, "delete_telegram_messages", AsyncMock())
+
+    callback = SimpleNamespace(
+        data=f"CONTACT_THREAD_OPEN:{thread_id}", from_user=SimpleNamespace(id=42),
+        message=FakeMessage(), answer=AsyncMock(),
+    )
+    state = FSMContext(MemoryStorage(), StorageKey(bot_id=1, chat_id=42, user_id=42))
+    await search.open_contact_thread_from_notification(callback, state)
+
+    get_chat.assert_awaited_once_with(platform_user_id=42, thread_id=str(thread_id), viewer_role="specialist")
+    screen = callback.message.answer.await_args.args[0]
+    assert "💬 Олена" in screen
+    assert "💼 Електрик" in screen
+    assert screen.count("Ви відповідаєте як Аварійний виїзд.") == 1
+    rows = callback.message.answer.await_args.kwargs["reply_markup"].inline_keyboard
+    assert rows[-1][0].callback_data == "CONTACT_NOTIFICATION_BACK"
+    assert (await state.get_data())["active_thread_id"] == str(thread_id)
+
+
+def test_dialog_header_uses_thread_cabinet_and_falls_back_to_profession():
+    from handlers.user_dialogs import (
+        format_client_thread_detail_text,
+        format_specialist_thread_detail_text,
+    )
+
+    detail = SimpleNamespace(
+        client_name="Олена",
+        specialist_name="Іван",
+        profession_name="Електрик",
+        cabinet_label="Аварійний виїзд",
+        thread_status="waiting_specialist",
+        messages=[],
+    )
+    specialist_screen = format_specialist_thread_detail_text(detail, "uk")
+    assert "💬 Олена" in specialist_screen
+    assert "💼 Електрик" in specialist_screen
+    assert "Ви відповідаєте як Аварійний виїзд." in specialist_screen
+
+    client_screen = format_client_thread_detail_text(detail, "uk")
+    assert "💬 Іван" in client_screen
+    assert "💼 Електрик" in client_screen
+    assert "Ви відповідаєте як Аварійний виїзд." not in client_screen
+
+    detail.cabinet_label = None
+    assert "Ви відповідаєте як Електрик." in format_specialist_thread_detail_text(detail, "uk")
+
+
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.asyncio
+async def test_open_contact_snapshots_topic_only_for_new_dialog(existing):
+    from unittest.mock import AsyncMock
+    from services.contact_chat import ContactChatService, ExistingContactChat
+
+    thread_id, request_id, tenant_id, user_id = uuid4(), uuid4(), uuid4(), uuid4()
+    specialist_id, profession_id, cabinet_id = uuid4(), uuid4(), uuid4()
+    repository = SimpleNamespace(
+        create_empty_contact_thread=AsyncMock(return_value=(
+            SimpleNamespace(id=request_id), SimpleNamespace(id=thread_id),
+        )),
+    )
+    rate_limit = SimpleNamespace(ensure_contact_request_allowed=AsyncMock())
+    service = ContactChatService(repository, rate_limit_service=rate_limit)
+    service.find_existing_contact_chat = AsyncMock(
+        return_value=ExistingContactChat(contact_request_id=request_id, thread_id=thread_id) if existing else None,
+    )
+    service._get_contact_cabinet_context = AsyncMock(return_value=SimpleNamespace(
+        specialist_id=specialist_id, profession_id=profession_id,
+        professional_cabinet_id=cabinet_id, specialist_user_id=uuid4(),
+    ))
+
+    result = await service.open_contact_chat(
+        tenant_id=tenant_id, from_user_id=user_id, specialist_id=specialist_id,
+        profession_id=profession_id, service_title_query="Door Finish Repair",
+    )
+
+    assert (result.thread_id, result.contact_request_id) == (thread_id, request_id)
+    if existing:
+        repository.create_empty_contact_thread.assert_not_awaited()
+    else:
+        repository.create_empty_contact_thread.assert_awaited_once()
+        kwargs = repository.create_empty_contact_thread.await_args.kwargs
+        assert kwargs["professional_cabinet_id"] == cabinet_id
+        assert kwargs["service_title_query"] == "Door Finish Repair"
+
+
+def test_dialog_topic_is_shown_on_both_sides_and_in_the_list():
+    from handlers.search import format_contact_chat_text
+    from handlers.user_dialogs import format_dialog_card, format_specialist_thread_detail_text
+
+    detail = SimpleNamespace(
+        specialist_name="Alex", client_name="Sam", profession_name="Joiner",
+        service_title="Door Finish Repair", cabinet_label="Joinery",
+        thread_status="open", messages=[], unread_count=0,
+        status="open", last_message_text=None, last_message_at=None,
+    )
+    assert detail.service_title in format_dialog_card(item=detail, display_number=1, language="en")
+    assert detail.service_title in format_specialist_thread_detail_text(detail, "en")
+    assert detail.service_title in format_contact_chat_text(detail, viewer_role="client", language="en")
+    detail.service_title = None
+    assert "Joiner" in format_contact_chat_text(detail, viewer_role="client", language="en")
+
+
+def test_empty_chat_hint_is_shown_only_to_the_client():
+    from handlers.search import format_contact_chat_text
+    from handlers.user_dialogs import format_client_thread_detail_text, format_specialist_thread_detail_text
+
+    detail = SimpleNamespace(
+        client_name="Client",
+        specialist_name="Specialist",
+        profession_name="Electrician",
+        thread_status="open",
+        messages=[],
+    )
+    prompt = "Describe what needs to be done."
+    assert prompt in format_contact_chat_text(detail, viewer_role="client", language="en")
+    assert prompt in format_client_thread_detail_text(detail, "en")
+    assert prompt not in format_contact_chat_text(detail, viewer_role="specialist", language="en")
+    assert prompt not in format_specialist_thread_detail_text(detail, "en")
+
+
+def test_telegram_update_identity_separates_individual_deliveries():
+    from handlers.search import telegram_message_identity
+
+    first = telegram_message_identity(100, 42, 7)
+    assert first is not None
+    assert first == telegram_message_identity(100, 42, 7)
+    assert first != telegram_message_identity(100, 42, 8)
+    assert first != telegram_message_identity(100, 43, 7)
+    assert first != telegram_message_identity(101, 42, 7)
+    assert telegram_message_identity(100, -42, 7) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("already_seen", [True, False])
+async def test_telegram_delivery_is_reserved_before_rate_limit_and_commits_after_moderation(monkeypatch, already_seen):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+    from services import contact_chat as domain
+
+    tenant_id, thread_id, sender, receiver, message_id, notification_id = (uuid4() for _ in range(6))
+    operations = []
+
+    async def check(value):
+        operations.append("reserve")
+        assert value == message_id
+        return already_seen
+
+    async def rate(**kwargs):
+        operations.append("rate")
+
+    async def save(**kwargs):
+        operations.append("insert")
+        assert kwargs["message_id"] == message_id
+        assert kwargs["commit"] is False
+        return (
+            SimpleNamespace(id=thread_id, status="in_discussion"),
+            SimpleNamespace(id=message_id, sender_user_id=sender, receiver_user_id=receiver),
+            SimpleNamespace(id=notification_id),
+        )
+
+    async def moderate(value, *, commit):
+        operations.append("moderate")
+        assert value == message_id and commit is False
+        return SimpleNamespace(is_masked=False, detected_types=[], thread_restricted=False)
+
+    async def commit():
+        operations.append("commit")
+
+    session = SimpleNamespace(commit=commit)
+    repository = SimpleNamespace(
+        session=session, telegram_message_already_received=check,
+        get_thread_for_user=AsyncMock(return_value=SimpleNamespace(tenant_id=tenant_id)),
+        create_thread_message=save,
+    )
+    service = domain.ContactChatService(repository, rate_limit_service=SimpleNamespace(ensure_chat_message_allowed=rate))
+    monkeypatch.setattr(domain, "ContactDetectionService", lambda _: SimpleNamespace(process_message=moderate))
+    kwargs = dict(tenant_id=tenant_id, thread_id=thread_id, sender_user_id=sender,
+                  text="Вітаю", original_language="uk", telegram_message_id=message_id)
+    if already_seen:
+        with pytest.raises(domain.ContactChatMessageReplay):
+            await service.send_thread_message(**kwargs)
+        assert operations == ["reserve"]
+    else:
+        result = await service.send_thread_message(**kwargs)
+        assert result.message_id == message_id and result.notification_id == notification_id
+        assert operations == ["reserve", "rate", "insert", "moderate", "commit"]
+
+
+@pytest.mark.asyncio
+async def test_replayed_bot_message_does_not_send_or_render_again(monkeypatch):
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+    from handlers import search
+    from services.contact_chat import ContactChatMessageReplay
+
+    @asynccontextmanager
+    async def session():
+        yield object()
+
+    thread_id = str(uuid4())
+    replay = AsyncMock(side_effect=ContactChatMessageReplay())
+    notify = AsyncMock()
+    render = AsyncMock()
+    monkeypatch.setattr(search, "get_session", session)
+    monkeypatch.setattr(search, "get_search_language", AsyncMock(return_value="uk"))
+    monkeypatch.setattr(search, "UserDialogsService", lambda session: SimpleNamespace(send_contact_message=replay))
+    monkeypatch.setattr(search, "send_contact_notification", notify)
+    monkeypatch.setattr(search, "show_contact_chat", render)
+    message = SimpleNamespace(
+        bot=SimpleNamespace(id=123), chat=SimpleNamespace(id=42), message_id=7, from_user=SimpleNamespace(id=42),
+        text="Вітаю", caption=None, photo=None, document=None,
+    )
+    state = SimpleNamespace(get_data=AsyncMock(return_value={"active_thread_id": thread_id}))
+    await search.receive_thread_message(message, state)
+    assert replay.await_args.kwargs["telegram_message_id"] == search.telegram_message_identity(123, 42, 7)
+    notify.assert_not_awaited()
+    render.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_reply_to_unavailable_cabinet_exits_input_and_keeps_typed_message(monkeypatch):
+    from contextlib import asynccontextmanager
+    from unittest.mock import AsyncMock
+
+    from handlers import search
+    from services.contact_chat import ContactChatThreadNotFoundError
+
+    @asynccontextmanager
+    async def session():
+        yield object()
+
+    thread_id = str(uuid4())
+    denied = AsyncMock(side_effect=ContactChatThreadNotFoundError())
+    monkeypatch.setattr(search, "get_session", session)
+    monkeypatch.setattr(search, "get_search_language", AsyncMock(return_value="en"))
+    monkeypatch.setattr(search, "UserDialogsService", lambda _: SimpleNamespace(send_contact_message=denied))
+    notify = AsyncMock()
+    monkeypatch.setattr(search, "send_contact_notification", notify)
+
+    message = SimpleNamespace(
+        bot=SimpleNamespace(id=123), chat=SimpleNamespace(id=42),
+        from_user=SimpleNamespace(id=42), message_id=7,
+        text="Test", caption=None, photo=None, document=None,
+        answer=AsyncMock(return_value=SimpleNamespace(message_id=8)), delete=AsyncMock(),
+    )
+    state = SimpleNamespace(
+        get_data=AsyncMock(return_value={
+            "active_thread_id": thread_id,
+            "active_thread_role": "specialist",
+            "specialist_dialog_return_thread": thread_id,
+        }),
+        update_data=AsyncMock(), set_state=AsyncMock(),
+    )
+    await search.receive_thread_message(message, state)
+
+    denied.assert_awaited_once()
+    notify.assert_not_awaited()
+    state.set_state.assert_awaited_once_with(None)
+    assert state.update_data.await_args_list[0].kwargs == {
+        "active_thread_id": None, "active_contact_request_id": None,
+    }
+    message.answer.assert_awaited_once()
+    assert message.answer.await_args.args[0] == "Replies are no longer available in this conversation."
+    buttons = message.answer.await_args.kwargs["reply_markup"].inline_keyboard
+    assert buttons[0][0].callback_data == "SPEC_DIALOGS_BACK"
+    message.delete.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_saved_contact_screen_waits_for_replacement_before_cleanup(monkeypatch):
+    from contextlib import asynccontextmanager
+    from unittest.mock import AsyncMock
+
+    from aiogram.exceptions import TelegramNetworkError
+    from aiogram.fsm.context import FSMContext
+    from aiogram.fsm.storage.base import StorageKey
+    from aiogram.fsm.storage.memory import MemoryStorage
+    from aiogram.methods import SendMessage
+    from handlers import search
+
+    @asynccontextmanager
+    async def session():
+        yield object()
+
+    user_id, thread_id = uuid4(), uuid4()
+    get_chat = AsyncMock(return_value=SimpleNamespace(
+        detail=SimpleNamespace(
+            specialist_name="Alex", profession_name="Joiner", thread_status="in_discussion",
+            messages=[], show_original_button=False,
+        ),
+        actor=SimpleNamespace(language="en"),
+    ))
+    delete = AsyncMock()
+    monkeypatch.setattr(search, "get_session", session)
+    monkeypatch.setattr(search, "delete_telegram_messages", delete)
+    monkeypatch.setattr(search, "UserDialogsService", lambda _: SimpleNamespace(get_contact_chat=get_chat))
+    failure = TelegramNetworkError(method=SendMessage(chat_id=42, text="Test"), message="simulated")
+    message = SimpleNamespace(
+        bot=object(), chat=SimpleNamespace(id=42), message_id=15,
+        answer=AsyncMock(side_effect=[failure, SimpleNamespace(message_id=16)]),
+    )
+    state = FSMContext(MemoryStorage(), StorageKey(bot_id=123, chat_id=42, user_id=42))
+    await state.update_data(last_contact_chat_message_ids=[10], last_menu_message_id=10)
+    kwargs = dict(
+        message=message, state=state, thread_id=str(thread_id), user_id=user_id,
+        viewer_role="client", language="en", include_attachments=False, platform_user_id=42,
+        preserve_previous_screen=True, source_message_id=7,
+    )
+
+    with pytest.raises(TelegramNetworkError):
+        await search.show_contact_chat(**kwargs)
+    delete.assert_not_awaited()
+    assert (await state.get_data())["last_contact_chat_message_ids"] == [10]
+
+    assert await search.show_contact_chat(**kwargs) is True
+    delete.assert_awaited_once()
+    assert set(delete.await_args.kwargs["message_ids"]) == {7, 10, 15}
+    assert (await state.get_data())["last_contact_chat_message_ids"] == [16]
+
+
+@pytest.mark.parametrize("failure", [None, "network", "server", "screen_replay", "screen_refresh"])
+@pytest.mark.asyncio
+async def test_committed_message_is_shown_and_replay_keeps_one_notification(monkeypatch, failure):
+    from contextlib import asynccontextmanager
+    from unittest.mock import AsyncMock
+
+    from aiogram.exceptions import TelegramNetworkError, TelegramServerError
+    from aiogram.methods import SendMessage
+    from aiogram.fsm.context import FSMContext
+    from aiogram.fsm.storage.base import StorageKey
+    from aiogram.fsm.storage.memory import MemoryStorage
+    from handlers import search
+    from services.contact_chat import ContactChatMessageReplay
+    from ui.texts import t
+
+    @asynccontextmanager
+    async def session():
+        yield object()
+
+    thread_id, sender_id = uuid4(), uuid4()
+    action = SimpleNamespace(
+        actor=SimpleNamespace(user_id=sender_id),
+        result=SimpleNamespace(thread_id=thread_id, message_masked=True),
+        receiver_platform_user_id=43,
+        receiver_language="uk",
+        receiver_notification_context=None,
+        receiver_notification_message="Test",
+        receiver_used_translation=False,
+        receiver_translation_status="not_needed",
+    )
+    persist = AsyncMock(side_effect=[action, ContactChatMessageReplay()])
+    bot_send = AsyncMock()
+    failed_notification = failure in {"network", "server"}
+    failed_screen = failure in {"screen_replay", "screen_refresh"}
+    if failed_notification:
+        error_type = TelegramNetworkError if failure == "network" else TelegramServerError
+        bot_send.side_effect = error_type(method=SendMessage(chat_id=43, text="Test"), message="simulated")
+    render = AsyncMock(return_value=True)
+    if failed_screen:
+        render.side_effect = [
+            TelegramNetworkError(method=SendMessage(chat_id=42, text="Test"), message="simulated"),
+            True,
+        ]
+
+    monkeypatch.setattr(search, "get_session", session)
+    monkeypatch.setattr(search, "get_search_language", AsyncMock(return_value="uk"))
+    monkeypatch.setattr(search, "UserDialogsService", lambda _: SimpleNamespace(send_contact_message=persist))
+    monkeypatch.setattr(search, "show_contact_chat", render)
+
+    class FakeMessage:
+        bot = SimpleNamespace(id=123, send_message=bot_send)
+        chat = SimpleNamespace(id=42, type="private")
+        message_id = 7
+        from_user = SimpleNamespace(id=42)
+        text, caption, photo, document = "Test", None, None, None
+        answer = AsyncMock(return_value=SimpleNamespace(message_id=8))
+
+    monkeypatch.setattr(search, "Message", FakeMessage)
+    message = FakeMessage()
+    state = FSMContext(MemoryStorage(), StorageKey(bot_id=123, chat_id=42, user_id=42))
+    await state.update_data(active_thread_id=str(thread_id), active_thread_role="client")
+    await search.receive_thread_message(message, state)
+
+    if failed_screen:
+        keyboard = message.answer.await_args.kwargs["reply_markup"]
+        assert keyboard.inline_keyboard[0][0].callback_data == "CONTACT_CHAT_REFRESH:7"
+        assert (await state.get_data())["pending_contact_render"]["thread_id"] == str(thread_id)
+
+    if failure == "screen_refresh":
+        callback = SimpleNamespace(
+            data="CONTACT_CHAT_REFRESH:7", from_user=SimpleNamespace(id=42),
+            message=message, answer=AsyncMock(),
+        )
+        await search.refresh_saved_contact_message(callback, state)
+        await search.refresh_saved_contact_message(callback, state)
+        persist.assert_awaited_once()
+
+    await search.receive_thread_message(message, state)
+
+    assert [call.kwargs["telegram_message_id"] for call in persist.await_args_list] == [
+        search.telegram_message_identity(123, 42, 7),
+        search.telegram_message_identity(123, 42, 7),
+    ]
+    bot_send.assert_awaited_once()
+    assert render.await_count == (2 if failed_screen else 1)
+    assert render.await_args.kwargs["thread_id"] == str(thread_id)
+    assert render.await_args.kwargs["user_id"] == sender_id
+    assert render.await_args.kwargs["preserve_previous_screen"] is True
+    notice = render.await_args.kwargs["notice"]
+    assert t("contact_detection_warning", "uk") in notice
+    assert (t("contact_chat_saved_notification_unconfirmed", "uk") in notice) == failed_notification
+    assert (await state.get_data()).get("pending_contact_render") is None
+    assert await state.get_state() == search.SpecialistSearchFSM.entering_thread_message.state
+
+
+@pytest.mark.asyncio
+async def test_all_specialist_dialogs_and_badge_are_limited_to_owned_active_cabinets():
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+    from sqlalchemy.dialects import postgresql
+    from database.repositories.contact import ContactChatRepository
+
+    tenant, user = uuid4(), uuid4()
+    session = SimpleNamespace(execute=AsyncMock(return_value=SimpleNamespace(all=lambda: [], scalar_one=lambda: 0)))
+    repo = ContactChatRepository(session)
+    await repo.list_threads_for_user(
+        tenant_id=tenant, user_id=user, participant_role="specialist", all_specialist_cabinets=True,
+    )
+    await repo.count_unread_messages_for_user(
+        tenant_id=tenant, user_id=user, participant_role="specialist", all_specialist_cabinets=True,
+    )
+    for call in session.execute.await_args_list:
+        compiled = call.args[0].compile(dialect=postgresql.dialect())
+        sql = str(compiled)
+        assert "professional_cabinets.is_active IS true" in sql
+        assert "specialists.user_id =" in sql and "conversation_participants.user_id =" in sql
+        assert "professional_cabinets.tenant_id =" in sql
+        assert all(value in compiled.params.values() for value in (tenant, user, "specialist"))
+    assert "cabinet_label" in str(session.execute.await_args_list[0].args[0])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("allowed", [True, False])
+async def test_all_cabinets_requires_specialist_role_and_uses_same_scope_for_unread(allowed):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+    from services.user_dialogs import UserDialogsAccessError, UserDialogsActor, UserDialogsService
+
+    actor = UserDialogsActor(user_id=uuid4(), tenant_id=uuid4(), language="uk")
+    service = object.__new__(UserDialogsService)
+    service.require_actor = AsyncMock(return_value=actor)
+    service.user_repository = SimpleNamespace(list_active_roles=AsyncMock(return_value=["specialist"] if allowed else ["client"]))
+    service.chats = SimpleNamespace(
+        list_specialist_threads=AsyncMock(return_value=[]), count_unread_messages=AsyncMock(return_value=0),
+        record_messages_opened=AsyncMock(),
+    )
+    if allowed:
+        result = await service.list_specialist_dialogs(platform_user_id=42, all_cabinets=True)
+        assert result.items == []
+        assert service.chats.list_specialist_threads.await_args.kwargs["all_cabinets"] is True
+        assert service.chats.count_unread_messages.await_args.kwargs["all_cabinets"] is True
+    else:
+        with pytest.raises(UserDialogsAccessError):
+            await service.list_specialist_dialogs(platform_user_id=42, all_cabinets=True)
+        service.chats.list_specialist_threads.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_specialist_dialog_back_preserves_explicit_scope_and_page(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+    from handlers import user_dialogs as ui
+    from handlers.search import notification_thread_keyboard
+
+    thread_id = uuid4()
+    keyboard = ui.specialist_dialogs_keyboard(
+        items_count=5, page=2, view="new", has_next=True, language="uk", all_cabinets=True,
+    )
+    buttons = {button.callback_data for row in keyboard.inline_keyboard for button in row}
+    assert {"SPEC_DIALOGS_VIEW:new:0", "SPEC_DIALOGS_VIEW:new:1:all", "SPEC_DIALOGS_VIEW:new:3:all"} <= buttons
+    card = ui.specialist_dialog_card_keyboard(thread_id=thread_id, language="uk", all_cabinets=True)
+    assert card.inline_keyboard[0][0].callback_data == f"SPEC_DIALOG_OPEN:{thread_id.hex}:all"
+    chat = ui.message_thread_keyboard("uk", role="specialist")
+    rewired = notification_thread_keyboard(chat, {"specialist_dialog_return_thread": str(thread_id)}, str(thread_id))
+    assert rewired.inline_keyboard[-1][0].callback_data == "SPEC_DIALOGS_BACK"
+
+    callback = object()
+    state = SimpleNamespace(get_data=AsyncMock(return_value={
+        "specialist_dialogs_view": "new", "specialist_dialogs_page": 2, "specialist_dialogs_all_cabinets": True,
+    }))
+    show = AsyncMock()
+    monkeypatch.setattr(ui, "clear_cross_feature_messages", AsyncMock())
+    monkeypatch.setattr(ui, "show_specialist_dialogs", show)
+    await ui.return_to_specialist_dialogs(callback, state)
+    show.assert_awaited_once_with(callback, state, view="new", page=2, all_cabinets=True)
+
+
+def test_waiting_status_is_relative_to_the_viewer():
+    from types import SimpleNamespace
+    from handlers import user_dialogs as ui
+
+    item = SimpleNamespace(specialist_name="Тестер", profession_name=None, unread_count=0,
+                           last_message_text=None, last_message_at=None, status="waiting_specialist")
+    specialist = ui.format_dialog_card(item=item, display_number=1, language="uk", role="specialist")
+    client = ui.format_dialog_card(item=item, display_number=1, language="uk", role="client")
+    assert ui.t("messages_card_status_waiting_you", "uk") in specialist
+    assert ui.t("messages_card_status_waiting_other", "uk") in client

@@ -1,8 +1,16 @@
 from dataclasses import dataclass
+from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database.repositories.event import EventRepository
+from database.repositories.user import TELEGRAM_LAST_CABINET
+from services.specialist import SpecialistRegistrationError
+from services.specialist_cabinets import (
+    SpecialistCabinetsAccessError,
+    SpecialistCabinetsSelectionError,
+    SpecialistCabinetsService,
+)
 
 from database.repositories.translation import (
     normalize_translation_language,
@@ -29,6 +37,12 @@ class UserStartContext:
 class UserStartRegistration:
     registration: TelegramRegistrationResult
     context: UserStartContext
+
+
+@dataclass(frozen=True)
+class TelegramCabinetReturn:
+    role: str | None
+    previous_unavailable: bool = False
 
 
 class UserStartService:
@@ -101,6 +115,43 @@ class UserStartService:
             language=language,
             role_context=role_context,
         )
+
+    async def get_cabinet_return(
+        self, *, platform_user_id: int | str, context: UserStartContext,
+    ) -> TelegramCabinetReturn:
+        roles = set(context.role_context.available_roles) if context.role_context else set()
+        user = await self.users.get_user_by_telegram_id(platform_user_id)
+        if not user or user.status != "active":
+            return TelegramCabinetReturn(None)
+        metadata = user.extra_metadata or {}
+        previous = metadata.get(TELEGRAM_LAST_CABINET)
+        if not isinstance(previous, str):
+            return TelegramCabinetReturn(None)
+        if previous == "client" and "client" in roles:
+            return TelegramCabinetReturn("client")
+
+        try:
+            previous_id = UUID(previous)
+        except ValueError:
+            previous_id = None
+
+        if "specialist" in roles:
+            cabinets = SpecialistCabinetsService(self.session)
+            try:
+                action = await cabinets.list_cabinets(platform_user_id=platform_user_id)
+                options = action.result
+                match = next((option for option in options if option.id == previous_id), None)
+                selected = match or (options[0] if len(options) == 1 else None)
+                if selected is not None:
+                    if not selected.is_selected:
+                        await cabinets.switch_cabinet(
+                            platform_user_id=platform_user_id, professional_cabinet_id=selected.id,
+                        )
+                    return TelegramCabinetReturn("specialist", previous_unavailable=match is None)
+            except (SpecialistCabinetsAccessError, SpecialistCabinetsSelectionError, SpecialistRegistrationError):
+                pass
+
+        return TelegramCabinetReturn("client" if "client" in roles else None, previous_unavailable=True)
 
     async def register_user(
         self,

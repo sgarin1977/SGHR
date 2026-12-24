@@ -5,6 +5,7 @@ from uuid import UUID
 
 from api.platform_bot_context import make_platform_bot_api_context
 from api.telegram_auth import TelegramAuthenticationError
+from handlers.marketplace_search_pagination import load_marketplace_result_page
 from services.construction.construction_api_client import ConstructionApiClientError
 from services.marketplace_job_vacancies import normalize_vacancy_company, salary_has_terms, salary_search_values
 from services.platform_bot_api_client import PlatformBotApiClient
@@ -559,12 +560,17 @@ async def render_job_screen(form, *, button, app, bot, event_update):
             search_text["schedule_query"] = schedule
         if salary_filter:
             search_text.update(salary_filter)
+        form.pop("search_page_failed", None)
         try:
-            page = await job_api(
-                **context, method="search_job_vacancies", **location(form), **search_text,
-                cursor=form["pages"][-1], limit=5, language=lang,
+            page = await load_marketplace_result_page(
+                form, lambda pages: job_api(
+                    **context, method="search_job_vacancies", **location(form), **search_text,
+                    cursor=pages[-1], limit=5, language=lang,
+                ),
             )
         except (TelegramAuthenticationError, ConstructionApiClientError) as error:
+            form["search_page_failed"] = True
+            form["next"] = None
             logger.warning(
                 "marketplace_job_search_failed type=%s status=%s code=%s request_id=%s",
                 type(error).__name__, getattr(error, "status_code", None),

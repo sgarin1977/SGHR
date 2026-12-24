@@ -9,6 +9,9 @@ from api.settings import ApiIdempotencySettings
 from database.repositories.contact import (
     ContactChatRepository,
 )
+from database.repositories.user import UserRepository
+from database.models import ServiceOrder
+from services.user_settings import UserSettingsService
 from database.repositories.webhooks import (
     WebhookRepository,
 )
@@ -25,6 +28,39 @@ from services.api_idempotency import (
 from services.webhooks import (
     WebhookEventPublisher,
 )
+
+
+@dataclass(frozen=True)
+class TelegramOrderCard:
+    language: str
+    role: str
+    order: ServiceOrder
+    counterpart: str
+    profession: str | None
+    viewer_user_id: UUID | None = None
+    history: tuple[tuple[str, UUID | None, datetime], ...] = ()
+
+
+async def load_telegram_order_card(
+    session: AsyncSession, *, platform_user_id: int, order_id: UUID,
+) -> TelegramOrderCard | None:
+    actor = await UserSettingsService(session).get_context(platform_user_id=platform_user_id)
+    roles = set(await UserRepository(session).list_active_roles(actor.user_id, tenant_id=actor.tenant_id))
+    repository = ContactChatRepository(session)
+    row = await repository.get_linked_service_order(
+        tenant_id=actor.tenant_id, user_id=actor.user_id, order_id=order_id,
+        language=actor.interface_language, roles=roles,
+    )
+    if row is None:
+        return None
+    order, specialist_name, profession_name, client_name = row
+    history = await repository.list_service_order_agreement_events(tenant_id=actor.tenant_id, order_id=order.id)
+    is_client = order.client_user_id == actor.user_id and "client" in roles
+    return TelegramOrderCard(
+        language=actor.interface_language, role="client" if is_client else "specialist",
+        order=order, counterpart=specialist_name if is_client else client_name, profession=profession_name,
+        viewer_user_id=actor.user_id, history=tuple(history),
+    )
 
 
 @dataclass(frozen=True)

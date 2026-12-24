@@ -1,5 +1,5 @@
 """Listing details do not expose legacy rental contacts."""
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -111,6 +111,7 @@ async def test_telegram_opens_exact_listing_from_results(picker, monkeypatch):
         id=identifier(30), country_id=identifier(1), city_id=identifier(2),
         property_type="room", rental_term="under_one_month",
         description="Quiet room", public_contact="@owner", price_text="90 EUR / день",
+        has_confirmed_booking_today=True,
     )
     other = SimpleNamespace(**(vars(listing) | {
         "id": identifier(31), "description": "Another room", "price_text": "110 EUR",
@@ -142,6 +143,7 @@ async def test_telegram_opens_exact_listing_from_results(picker, monkeypatch):
     assert load.await_args.kwargs["listing_id"] == identifier(30)
     assert "@owner" not in picker.tracked.await_args.kwargs["text"]
     assert "Ціна: 90 EUR / добу" in picker.tracked.await_args.kwargs["text"]
+    assert "Сьогодні є підтверджене бронювання" in picker.tracked.await_args.kwargs["text"]
     for card_id in (first_id, second_id):
         picker.bot.delete_message.assert_any_await(chat_id=42, message_id=card_id)
     markup = picker.tracked.await_args.kwargs["reply_markup"]
@@ -209,3 +211,51 @@ async def test_rental_photo_uses_card_buttons_and_falls_back_to_text(picker, mon
 # MARKETPLACE_RENTAL_TELEGRAM_PHOTO_DISPLAY_V1
 
 # MARKETPLACE_RENTAL_CARD_LANGUAGE_V1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("starts,ends,status,booked_today", [
+    (0, 1, "confirmed", True),
+    (-1, 1, "confirmed", True),
+    (-1, 0, "confirmed", False),
+    (1, 2, "confirmed", False),
+    (0, 1, "pending", False),
+    (0, 1, "cancelled", False),
+])
+async def test_listing_detail_exposes_only_the_current_confirmed_booking_flag(
+    api, monkeypatch, starts, ends, status, booked_today,
+):
+    from services import marketplace_rental_search
+
+    fixed_now = datetime(2026, 10, 1, tzinfo=timezone.utc)
+    class FixedClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed_now if tz is not None else fixed_now.replace(tzinfo=None)
+
+    monkeypatch.setattr(marketplace_rental_search, "datetime", FixedClock)
+    today = fixed_now.date()
+    listing_id = identifier(30)
+    booking_id = identifier(90)
+    bookings = api.repository.bookings
+    api.session.execute(bookings.insert(), [
+        {"id": booking_id, "listing_id": listing_id, "status": status,
+         "check_in": today + timedelta(days=starts), "check_out": today + timedelta(days=ends)},
+        {"id": identifier(91), "listing_id": identifier(31), "status": "confirmed",
+         "check_in": today, "check_out": today + timedelta(days=1)},
+    ])
+    api.session.commit()
+    token = api.codec.issue_access_token(user_id=identifier(13), tenant_id=None)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app, raise_app_exceptions=False),
+        base_url="http://test.local",
+    ) as client:
+        response = await client.get(
+            f"/api/v1/marketplace/rental-listings/{listing_id}",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    assert data["has_confirmed_booking_today"] is booked_today
+    assert not {"booking_id", "check_in", "check_out", "guest_user_id", "owner_user_id"}.intersection(data)
+    assert str(booking_id) not in response.text

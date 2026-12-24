@@ -3,126 +3,30 @@ from __future__ import annotations
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from database.session import get_session
-from handlers.start import normalize_language
+from handlers.start import clear_cabinet_navigation, normalize_language
 from ui.texts import t
 from utils.telegram_cleanup import edit_or_replace_menu_message
 from services.specialist_cabinets import SpecialistCabinetsAccessError, SpecialistCabinetsService
 
 
+# MARKETPLACE_UX_202_SPECIALIST_HOME
 def cabinet_menu_keyboard(
-    language: str,
-    *,
-    show_role_switch: bool = False,
-    show_moderation: bool = False,
-    moderation_status: str | None = None,
+    language: str, *, unread_count: int = 0, active_order_count: int = 0
 ) -> InlineKeyboardMarkup:
-    rows = [
-        [
-            InlineKeyboardButton(
-                text=t("spec_public_profile_btn", language),
-                callback_data="SPEC_PUBLIC_PROFILE",
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                text=t(
-                    "professional_cabinets_btn",
-                    language,
-                ),
-                callback_data=(
-                    "SPEC_PRO_CABINETS"
-                ),
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                text=t("specialist_dialogs_btn", language),
-                callback_data="SPEC_DIALOGS",
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                text=t(
-                    "spec_categories_directions_btn",
-                    language,
-                ),
-                callback_data="CAB_EDIT_CATEGORY",
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                text=t("spec_skills_btn", language),
-                callback_data="SPEC_SKILLS",
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                text=t("spec_geo_work_btn", language),
-                callback_data="CAB_EDIT_LOCATION",
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                text=t(
-                    "specialist_profile_languages_btn",
-                    language,
-                ),
-                callback_data="CAB_EDIT_LANGUAGES",
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                text=t(
-                    "specialist_profile_portfolio_btn",
-                    language,
-                ),
-                callback_data="CAB_PORTFOLIO",
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                text=t("spec_availability_btn", language),
-                callback_data="SPEC_AVAILABILITY",
-            )
-        ],
-    ]
-
-    if show_moderation:
-        is_draft = moderation_status == "draft"
-        label = "spec_moderation_draft_entry_btn" if is_draft else "spec_moderation_btn"
-        moderation_row = [
-            InlineKeyboardButton(
-                text=t(label, language),
-                callback_data="SPEC_MODERATION",
-            )
-        ]
-        if is_draft:
-            rows.insert(0, moderation_row)
-        else:
-            rows.append(moderation_row)
-
-    if show_role_switch:
-        rows.append(
-            [
-                InlineKeyboardButton(
-                    text=t("switch_profile", language),
-                    callback_data="ROLE_SWITCH_MENU",
-                )
-            ]
-        )
-
-    rows.append(
-        [
-            InlineKeyboardButton(
-                text=t("search_menu", language),
-                callback_data="BILL_MENU",
-            )
-        ]
-    )
-
-    return InlineKeyboardMarkup(
-        inline_keyboard=rows,
-    )
+    dialogs = t("specialist_dialogs_btn", language)
+    if unread_count:
+        dialogs += f" · {unread_count}"
+    orders = t("cabinet_my_orders_btn", language)
+    if active_order_count:
+        orders += f" · {active_order_count}"
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=t("spec_switch_working_cabinet", language), callback_data="SPEC_PRO_CABINETS")],
+        [InlineKeyboardButton(text=dialogs, callback_data="SPEC_DIALOGS")],
+        [InlineKeyboardButton(text=orders, callback_data="CAB_ORDERS:specialist:0")],
+        [InlineKeyboardButton(text=t("specialist_profile_services_btn", language), callback_data="SPEC_SERVICES")],
+        [InlineKeyboardButton(text=t("cabinet_my_profile_btn", language), callback_data="CAB_PROFILE_VIEW")],
+        [InlineKeyboardButton(text=t("search_menu", language), callback_data="GLOBAL_MAIN_MENU")],
+    ])
 
 
 def specialist_cabinet_publication_text(
@@ -150,35 +54,21 @@ def specialist_cabinet_publication_text(
 
 
 def format_specialist_cabinet_text(
-    *,
-    display_name: str,
-    status: str | None,
-    unread_count: int,
-    language: str,
+    *, display_name: str, status: str | None, availability_status: str | None,
+    other_unread_count: int, language: str,
 ) -> str:
-    lines = [
-        t("specialist_cabinet_title", language),
-        "",
-        display_name,
-        "",
-        specialist_cabinet_publication_text(
-            status,
-            language,
-        ),
-    ]
-
-    if unread_count > 0:
-        lines.extend(
-            [
-                "",
-                t(
-                    "specialist_cabinet_unread",
-                    language,
-                ).format(count=unread_count),
-            ]
-        )
-
-    return "\n".join(lines)
+    availability_keys = {
+        "available": "spec_accepting_orders",
+        "temporarily_unavailable": "spec_orders_paused",
+        "busy": "spec_availability_busy",
+        "vacation": "spec_availability_vacation",
+    }
+    label = availability_keys.get(availability_status)
+    header = f"{display_name} · {t(label, language)}" if label else display_name
+    lines = [header, specialist_cabinet_publication_text(status, language)]
+    if other_unread_count:
+        lines.append(t("spec_other_cabinets_unread", language).format(count=other_unread_count))
+    return "\n\n".join(lines)
 
 
 async def build_specialist_cabinet_payload(
@@ -266,19 +156,13 @@ async def build_specialist_cabinet_payload(
     text = format_specialist_cabinet_text(
         display_name=profession_name,
         status=context.status,
-        unread_count=context.unread_count,
+        availability_status=context.availability_status,
+        other_unread_count=context.other_unread_count,
         language=language,
     )
 
     keyboard = cabinet_menu_keyboard(
-        language,
-        show_role_switch=(
-            context.show_role_switch
-        ),
-        show_moderation=(
-            context.show_moderation
-        ),
-        moderation_status=context.status,
+        language, unread_count=context.unread_count, active_order_count=context.active_order_count
     )
 
     return language, text, keyboard
@@ -300,7 +184,7 @@ async def show_specialist_cabinet(
         )
     )
 
-    await state.clear()
+    await clear_cabinet_navigation(state)
 
     menu_message = await edit_or_replace_menu_message(
         callback=callback,
@@ -322,7 +206,7 @@ async def send_specialist_cabinet_message(message: Message, state: FSMContext):
         message.from_user.language_code,
     )
 
-    await state.clear()
+    await clear_cabinet_navigation(state)
     await message.answer(
         text,
         reply_markup=keyboard,

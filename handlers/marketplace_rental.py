@@ -1,4 +1,5 @@
 """Telegram country and city selector for marketplace rentals."""
+import logging
 import re
 from contextlib import suppress
 from datetime import date, datetime
@@ -19,8 +20,10 @@ from api.platform_bot_context import make_platform_bot_api_context
 from api.telegram_auth import TelegramAuthenticationError
 from database.models import City, Country
 from database.repositories.marketplace_rental_listings import rental_city_name, rental_country_allowed
+from database.repositories.user import PlatformTelegramAccountUnlinkedError, TELEGRAM_MARKETPLACE_SEARCH_KEYS
 from database.session import get_session
 from handlers import marketplace_job_application_ui, marketplace_jobs
+from handlers.marketplace_search_pagination import load_marketplace_result_page, restore_search_pages
 from handlers.start import MARKETPLACE_SEARCH_HISTORY, main_menu_transition_lock, normalize_language
 from services.construction.construction_api_client import ConstructionApiClientError
 from services.marketplace_rental_geography import localized_country_options
@@ -41,6 +44,7 @@ from utils.telegram_cleanup import (
 
 
 router = Router(name="marketplace_rental")
+logger = logging.getLogger(__name__)
 FORM = "marketplace_rental_location"
 OPEN = "M_RENTAL"
 DIRECT_ENTRIES = {"M_FIND_RENTAL": "rental", "M_FIND_JOBS": "jobs"}
@@ -318,18 +322,107 @@ def listing_place_label(item, form):
     )
 
 
+MARKETPLACE_SEARCH_FILTERS = {
+    "rental": ("property_type", "rental_term", "max_monthly_eur"),
+    "jobs": ("job_title_query", "job_search_mode", "job_schedule_query", "job_schedule_code", "job_salary_filter"),
+}
+MARKETPLACE_SEARCH_PLACES = {
+    "rental": ("country", "city"),
+    "jobs": ("country", "city", "job_candidate_country"),
+}
+
+
 def search_history_update(form, snapshot):
-    if not form.get("direct_search") or form["step"] not in ("results", "job_results"):
+    if (
+        not form.get("direct_search") or form["step"] not in ("results", "job_results")
+        or form.get("search_page_failed")
+    ):
         return {}
     section = form["marketplace_section"]
     history = snapshot.get(MARKETPLACE_SEARCH_HISTORY) or {}
-    fields = ("country", "city", "pages", "property_type", "rental_term",
-              "job_title_query", "job_search_mode", "job_candidate_country", "job_schedule_query",
-              "job_schedule_code",
-              "job_salary_filter",
-              "max_monthly_eur")
+    fields = (*MARKETPLACE_SEARCH_PLACES[section], *MARKETPLACE_SEARCH_FILTERS[section], "pages")
     entry = {key: form[key] for key in fields if key in form}
     return {MARKETPLACE_SEARCH_HISTORY: {**history, section: {**entry, "sender": form["sender"]}}}
+
+
+def marketplace_search_preference(form, section):
+    preference = {key: form[key] for key in MARKETPLACE_SEARCH_FILTERS[section] if key in form}
+    preference["pages"] = restore_search_pages(form.get("pages"))
+    for key in MARKETPLACE_SEARCH_PLACES[section]:
+        place = form.get(key)
+        if place and place.get("id"):
+            preference[f"{key}_id"] = str(place["id"])
+    return preference
+
+
+async def persist_marketplace_search(form, snapshot):
+    history = search_history_update(form, snapshot).get(MARKETPLACE_SEARCH_HISTORY)
+    if not history:
+        return
+    section = form["marketplace_section"]
+    previous = (snapshot.get(MARKETPLACE_SEARCH_HISTORY) or {}).get(section) or {}
+    previous = previous if previous.get("sender") == form["sender"] else {}
+    preference = marketplace_search_preference(form, section)
+    if preference == marketplace_search_preference(previous, section):
+        return
+    try:
+        async with get_session() as session:
+            users = UserService(session)
+            user = await users.get_user_by_telegram_id(form["sender"])
+            if user is None or user.status != "active":
+                return
+            await users.repository.remember_marketplace_search(
+                user_id=user.id, tenant_id=user.tenant_id, section=section, preference=preference,
+            )
+            await session.commit()
+    except (SQLAlchemyError, PlatformTelegramAccountUnlinkedError) as error:
+        logger.warning("marketplace_search_preference_write_failed type=%s", type(error).__name__)
+
+
+async def load_marketplace_search(telegram_id, section, language):
+    try:
+        async with get_session() as session:
+            user = await UserService(session).get_user_by_telegram_id(telegram_id)
+            if user is None or user.status != "active":
+                return None
+            stored = (user.extra_metadata or {}).get(TELEGRAM_MARKETPLACE_SEARCH_KEYS[section])
+            if not isinstance(stored, dict):
+                return None
+
+            entry = {key: stored[key] for key in MARKETPLACE_SEARCH_FILTERS[section] if key in stored}
+            ids = {
+                key: UUID(stored[f"{key}_id"])
+                for key in MARKETPLACE_SEARCH_PLACES[section] if stored.get(f"{key}_id")
+            }
+            country_ids = [ids[key] for key in ("country", "job_candidate_country") if key in ids]
+            if country_ids:
+                translated_name = getattr(Country, f"name_{language}", Country.name)
+                rows = (await session.execute(
+                    select(Country.id, Country.code, Country.name, translated_name.label("translated_name"))
+                    .where(Country.id.in_(country_ids), Country.is_active.is_(True), rental_country_allowed(Country))
+                )).mappings().all()
+                localized = localized_country_options(rows, language=language, query=None, offset=0, limit=len(rows))
+                by_id = {row["id"]: {**row, "id": str(row["id"])} for row in localized}
+                for key in ("country", "job_candidate_country"):
+                    if ids.get(key) in by_id:
+                        entry[key] = by_id[ids[key]]
+
+            if "country" in entry and "city" in ids:
+                city = (await session.execute(
+                    select(City.id, rental_city_name(City.__table__.c, language).label("name"))
+                    .where(City.id == ids["city"], City.country_id == ids["country"], City.is_active.is_(True))
+                )).mappings().one_or_none()
+                if city is not None:
+                    entry["city"] = {"id": str(city["id"]), "name": city["name"]}
+
+            if ids.keys() <= entry.keys():
+                entry["pages"] = restore_search_pages(stored.get("pages"))
+            else:
+                entry["pages"] = [None]
+            return {**entry, "sender": telegram_id}
+    except (SQLAlchemyError, PlatformTelegramAccountUnlinkedError, TypeError, ValueError) as error:
+        logger.warning("marketplace_search_preference_read_failed type=%s", type(error).__name__)
+        return None
 
 
 def direct_place_change(form, action):
@@ -441,6 +534,10 @@ async def render_rental_detail(form, *, bot, event_update):
     text += " · " + filter_label(item.rental_term, language)
     text += rental_characteristic_lines(item, language)
     text += "\n" + rental_price_line(item, language, public=True)
+    booking_today = getattr(item, "has_confirmed_booking_today", None)
+    if booking_today is not None:
+        key = "rental_booking_today_confirmed" if booking_today else "rental_booking_today_clear"
+        text += "\n" + t(key, language)
     if item.description:
         text += "\n\n" + (item.description[:1000] + "…" if len(item.description) > 1000 else item.description)
     if getattr(item, "has_photo", False):
@@ -501,9 +598,14 @@ async def render_rental_search(form, *, bot, event_update):
         ]
     form["listing_ids"] = []
     form["rental_empty"] = False
+    form.pop("search_page_failed", None)
     try:
-        page = await load_listings(bot=bot, event_update=event_update, form=form)
+        page = await load_marketplace_result_page(
+            form, lambda pages: load_listings(bot=bot, event_update=event_update, form={**form, "pages": pages}),
+        )
     except (ConstructionApiClientError, TelegramAuthenticationError):
+        form["search_page_failed"] = True
+        form["next"] = None
         return text + "\n\n" + t("rental_load_failed", language), [
             [place_button(form, t("search_geo_retry", language), "retry")],
             *filters,
@@ -537,7 +639,7 @@ async def render_rental_search(form, *, bot, event_update):
     if form.get("direct_search") and not cards:
         form["rental_empty"] = True
         place_label = "marketplace_rent_other_city" if form.get("city") else "marketplace_rent_choose_city"
-        filters = [[place_button(form, t(place_label, language), "search-place")]]
+        filters[0][0] = place_button(form, t(place_label, language), "search-place")
         if form.get("property_type") is not None:
             filters.append([place_button(form, t("marketplace_rent_any_type", language), "clear-type")])
         if form.get("rental_term") is not None:
@@ -1251,6 +1353,7 @@ async def replace_marketplace_screen(
     finally:
         if not applied:
             await clear_booking_chat_messages(bot, source.chat.id, sent_ids)
+    await persist_marketplace_search(form, snapshot)
     previous = snapshot.get(FORM) or {}
     obsolete = [
         *previous.get("booking_chat_message_ids", []),
@@ -1502,6 +1605,7 @@ async def render(event, state, form, *, snapshot, bot, event_update, input_error
         "last_menu_message_id": menu,
         **search_history_update(form, snapshot),
     })
+    await persist_marketplace_search(form, snapshot)
     previous_chat = (snapshot.get(FORM) or {}).get("booking_chat_message_ids")
     chat_id = (event if isinstance(event, Message) else event.message).chat.id
     await clear_booking_chat_messages(bot, chat_id, previous_chat)
@@ -1724,6 +1828,7 @@ async def handle_rental_location_callback(callback, state, bot, event_update):
         data = await state.get_data()
         menu = callback.message.message_id
         form = None
+        callback_answered = False
         if await state.get_state() is None:
             if callback.data.startswith(CHAT_NOTICE_PREFIX):
                 language = await get_rental_language(callback.from_user.id, language)
@@ -1732,15 +1837,23 @@ async def handle_rental_location_callback(callback, state, bot, event_update):
                     form = await open_notified_chat(callback, bot=bot, event_update=event_update, language=language)
                 except (ConstructionApiClientError, TelegramAuthenticationError, ValueError):
                     pass
-            elif callback.data in SEARCH_RECOVERY_ENTRIES:
-                if is_rental_entry(callback.message, callback.data):
+            elif callback.data in ENTRY_ACTIONS or callback.data in SEARCH_RECOVERY_ENTRIES:
+                recovery = callback.data in SEARCH_RECOVERY_ENTRIES
+                if (recovery or menu == data.get("last_menu_message_id")) and is_rental_entry(callback.message, callback.data):
+                    entry = SEARCH_RECOVERY_ENTRIES.get(callback.data, callback.data)
+                    section = DIRECT_ENTRIES.get(entry)
+                    if section is not None:
+                        key = "marketplace_jobs_loading" if section == "jobs" else "marketplace_rent_loading"
+                        await callback.answer(t(key, normalize_language(data.get("user_language") or language)))
+                        callback_answered = True
                     language = await get_rental_language(callback.from_user.id, language)
-                    entry = SEARCH_RECOVERY_ENTRIES[callback.data]
-                    form = marketplace_entry_view(data, callback.from_user.id, language, entry)
-            elif callback.data in ENTRY_ACTIONS:
-                if menu == data.get("last_menu_message_id") and is_rental_entry(callback.message, callback.data):
-                    language = await get_rental_language(callback.from_user.id, language)
-                    form = marketplace_entry_view(data, callback.from_user.id, language, callback.data)
+                    sender_id = callback.from_user.id
+                    history = data.get(MARKETPLACE_SEARCH_HISTORY) or {}
+                    if section is not None and (history.get(section) or {}).get("sender") != sender_id:
+                        saved_search = await load_marketplace_search(sender_id, section, language)
+                        if saved_search is not None:
+                            data = {**data, MARKETPLACE_SEARCH_HISTORY: {**history, section: saved_search}}
+                    form = marketplace_entry_view(data, sender_id, language, entry)
             else:
                 existing = current_form(data, callback.from_user.id)
                 parts = callback.data.split(":")
@@ -1886,10 +1999,12 @@ async def handle_rental_location_callback(callback, state, bot, event_update):
                 return
             await callback.answer(t(reopen, language), show_alert=True)
             return
-        if form.get("direct_search") and form["step"] == "results":
-            await callback.answer(t("marketplace_rent_loading", form["language"]))
-        else:
-            await callback.answer()
+        if not callback_answered:
+            if form.get("direct_search") and form["step"] in {"results", "job_results"}:
+                key = "marketplace_jobs_loading" if form["step"] == "job_results" else "marketplace_rent_loading"
+                await callback.answer(t(key, form["language"]))
+            else:
+                await callback.answer()
         await render(callback, state, form, snapshot=data, bot=bot, event_update=event_update)
 
 

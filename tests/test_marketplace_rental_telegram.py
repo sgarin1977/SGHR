@@ -7,7 +7,9 @@ from uuid import UUID
 import pytest
 from aiogram.types import Message
 
+from handlers import marketplace_jobs
 from handlers import marketplace_rental as rental
+from handlers.marketplace_rental import load_marketplace_search, persist_marketplace_search
 from handlers.start import all_services_keyboard, get_main_menu_keyboard
 from services.marketplace_rental_geography import RentalLocationItem
 
@@ -60,6 +62,8 @@ def picker(monkeypatch):
     tracked = AsyncMock(return_value=10)
     monkeypatch.setattr(rental, "load_places", load)
     monkeypatch.setattr(rental, "get_rental_language", AsyncMock(return_value="uk"))
+    monkeypatch.setattr(rental, "load_marketplace_search", AsyncMock(return_value=None))
+    monkeypatch.setattr(rental, "persist_marketplace_search", AsyncMock())
     monkeypatch.setattr(rental, "edit_or_replace_menu_message", draw)
     monkeypatch.setattr(rental, "edit_or_replace_tracked_menu_message", tracked)
     message_ids = count(50)
@@ -729,6 +733,36 @@ async def test_direct_entries_restore_search_independently(picker, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_empty_rental_catalog_allows_setting_filters_from_first_screen(picker, monkeypatch):
+    empty = SimpleNamespace(data=(), meta=SimpleNamespace(next_cursor=None))
+    load = AsyncMock(return_value=empty)
+    monkeypatch.setattr(rental, "load_listings", load)
+
+    await tap(picker, "M_FIND_RENTAL")
+    keyboard = picker.draw.await_args.kwargs["reply_markup"].inline_keyboard
+    assert [[button.text for button in row] for row in keyboard[:2]] == [
+        ["Обрати місто", "До € / місяць"],
+        ["Тип нерухомості", "Ще"],
+    ]
+    for command in ("search-place", "pick-0", "pick-0", "types", "types-room", "rental-more",
+                    "terms", "terms-under_one_month", "budget"):
+        await tap(picker, action(picker, command))
+    await rental.rental_location_query(message(content="700"), picker.state, picker.bot, object())
+    form = picker.state.data[rental.FORM]
+    assert form["city"]["id"] == str(UUID(int=2))
+    assert form["property_type"] == "room" and form["rental_term"] == "under_one_month"
+    assert form["max_monthly_eur"] == "700"
+    keyboard = picker.tracked.await_args.kwargs["reply_markup"].inline_keyboard
+    actions = {button.callback_data.split(":")[-1] for row in keyboard for button in row}
+    assert {"clear-budget", "clear-type", "clear-term", "budget", "types", "rental-more"} <= actions
+
+    await tap(picker, action(picker, "clear-budget"))
+    form = load.await_args.kwargs["form"]
+    assert form["max_monthly_eur"] is None and form["city"]["id"] == str(UUID(int=2))
+    assert form["property_type"] == "room" and form["rental_term"] == "under_one_month"
+
+
+@pytest.mark.asyncio
 async def test_rental_empty_results_clear_only_the_chosen_filter(picker, monkeypatch):
     from services.construction.construction_api_client import ConstructionApiClientError
 
@@ -768,24 +802,24 @@ async def test_rental_empty_results_clear_only_the_chosen_filter(picker, monkeyp
     await tap(picker, action(picker, "terms"))
     await tap(picker, action(picker, "terms-under_one_month"))
 
-    assert actions() == {"search-place", "clear-type", "clear-term", "GLOBAL_MAIN_MENU"}
+    assert actions() == filters | {"clear-type", "clear-term"}
     assert rental.t("rental_listings_empty", "uk") in picker.draw.await_args.kwargs["text"]
     stale = action(picker, "clear-term")
     await tap(picker, action(picker, "clear-type"))
     form = load.await_args.kwargs["form"]
     assert form["property_type"] is None and form["rental_term"] == "under_one_month"
     assert form["city"]["id"] == str(UUID(int=2)) and form["pages"] == [None]
-    assert actions() == {"search-place", "clear-term", "GLOBAL_MAIN_MENU"}
+    assert actions() == filters | {"clear-term"}
     assert (await tap(picker, stale)).answer.await_args.kwargs["show_alert"] is True
 
     await tap(picker, action(picker, "clear-term"))
     assert load.await_args.kwargs["form"]["rental_term"] is None
-    assert actions() == {"search-place", "GLOBAL_MAIN_MENU"}
+    assert actions() == filters
     await tap(picker, "M_FIND_RENTAL")
     assert "retry" in actions() and "clear-type" not in actions()
     assert rental.t("rental_load_failed", "uk") in picker.draw.await_args.kwargs["text"]
     await tap(picker, action(picker, "retry"))
-    assert actions() == {"search-place", "GLOBAL_MAIN_MENU"}
+    assert actions() == filters
 
 # MARKETPLACE_RENTAL_EMPTY_RESULTS_V1
 
@@ -975,3 +1009,162 @@ async def test_rental_budget_persists_and_clears_independently(picker, monkeypat
 # MARKETPLACE_JOB_SCHEDULE_TELEGRAM_V1
 
 # MARKETPLACE_SEARCH_RESULTS_HEADER_V1
+
+
+@pytest.fixture
+def saved_marketplace_search(picker, monkeypatch):
+    from contextlib import asynccontextmanager
+
+    keys = rental.TELEGRAM_MARKETPLACE_SEARCH_KEYS
+    metadata = {
+        keys["jobs"]: {"job_title_query": "Електрик"},
+        keys["rental"]: {"property_type": "room", "max_monthly_eur": "700"},
+    }
+    user = SimpleNamespace(id=UUID(int=1), tenant_id=UUID(int=2), status="active", extra_metadata=metadata)
+    session = SimpleNamespace(commit=AsyncMock())
+
+    async def write(*, user_id, tenant_id, section, preference):
+        assert user_id == user.id and tenant_id == user.tenant_id
+        metadata[keys[section]] = preference
+
+    save = AsyncMock(side_effect=write)
+
+    @asynccontextmanager
+    async def get_session():
+        yield session
+
+    users = SimpleNamespace(
+        get_user_by_telegram_id=AsyncMock(return_value=user),
+        repository=SimpleNamespace(remember_marketplace_search=save),
+    )
+    monkeypatch.setattr(rental, "UserService", lambda _: users)
+    monkeypatch.setattr(rental, "get_session", get_session)
+    monkeypatch.setattr(rental, "load_marketplace_search", load_marketplace_search)
+    monkeypatch.setattr(rental, "persist_marketplace_search", persist_marketplace_search)
+    return metadata, keys, save
+
+
+def marketplace_results_for_page(cursor, *, jobs=False):
+    vacancy = {
+        "id": str(UUID(int=30)), "title": "Електрик", "description": "Робота на об’єкті",
+        "work_mode": "remote",
+    }
+    item = SimpleNamespace(model_dump=lambda **_: vacancy) if jobs else SimpleNamespace(
+        id=UUID(int=31), property_type="room", rental_term="under_one_month", description=None,
+    )
+    next_cursor = {None: "MQ", "MQ": "Mg"}.get(cursor)
+    return SimpleNamespace(data=(item,), meta=SimpleNamespace(next_cursor=next_cursor))
+
+
+@pytest.mark.asyncio
+async def test_jobs_and_housing_restore_separate_pages_after_restart(picker, monkeypatch, saved_marketplace_search):
+    metadata, keys, save = saved_marketplace_search
+
+    async def search_jobs(**query):
+        assert query["role_query"] == "Електрик"
+        return marketplace_results_for_page(query["cursor"], jobs=True)
+
+    async def search_rentals(*, form, **_):
+        assert form["property_type"] == "room" and form["max_monthly_eur"] == "700"
+        return marketplace_results_for_page(form["pages"][-1])
+
+    jobs = AsyncMock(side_effect=search_jobs)
+    housing = AsyncMock(side_effect=search_rentals)
+    monkeypatch.setattr(marketplace_jobs, "job_api", jobs)
+    monkeypatch.setattr(rental, "load_listings", housing)
+
+    await tap(picker, "M_FIND_JOBS")
+    assert jobs.await_args.kwargs["cursor"] is None
+    await tap(picker, action(picker, "next"))
+    await tap(picker, action(picker, "next"))
+    assert metadata[keys["jobs"]]["pages"] == [None, "MQ", "Mg"]
+    await tap(picker, "M_FIND_RENTAL")
+    assert housing.await_args.kwargs["form"]["pages"] == [None]
+    await tap(picker, action(picker, "next"))
+    assert metadata[keys["rental"]]["pages"] == [None, "MQ"]
+    save.reset_mock()
+
+    picker.state = State()
+    await tap(picker, "M_FIND_JOBS")
+    assert jobs.await_args.kwargs["cursor"] == "Mg"
+    await tap(picker, "M_FIND_RENTAL")
+    assert housing.await_args.kwargs["form"]["pages"] == [None, "MQ"]
+    save.assert_not_awaited()
+
+    await tap(picker, "M_FIND_JOBS")
+    await tap(picker, action(picker, "previous"))
+    assert jobs.await_args.kwargs["cursor"] == "MQ"
+    assert metadata[keys["jobs"]]["pages"] == [None, "MQ"]
+    await tap(picker, "M_FIND_RENTAL")
+    await tap(picker, action(picker, "previous"))
+    assert housing.await_args.kwargs["form"]["pages"] == [None]
+    assert metadata[keys["rental"]]["pages"] == [None]
+    assert metadata[keys["jobs"]]["pages"] == [None, "MQ"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("section", ["jobs", "rental"])
+@pytest.mark.parametrize("problem", ["invalid_cursor", "empty", "offline"])
+async def test_saved_page_falls_back_only_if_unavailable(picker, monkeypatch, saved_marketplace_search, section, problem):
+    from services.construction.construction_api_client import ConstructionApiClientError
+
+    metadata, keys, save = saved_marketplace_search
+    metadata[keys[section]]["pages"] = [None, "MQ"]
+    calls = []
+    jobs_section = section == "jobs"
+
+    def page_for(cursor):
+        calls.append(cursor)
+        if cursor is not None:
+            if problem == "invalid_cursor":
+                raise ConstructionApiClientError(status_code=422, code="invalid_cursor")
+            if problem == "offline" and len(calls) == 1:
+                raise ConstructionApiClientError(status_code=503, code="service_unavailable")
+            if problem == "empty":
+                return SimpleNamespace(data=(), meta=SimpleNamespace(next_cursor=None))
+        return marketplace_results_for_page(cursor, jobs=jobs_section)
+
+    async def search_jobs(**query):
+        assert query["role_query"] == "Електрик"
+        return page_for(query["cursor"])
+
+    async def search_rentals(*, form, **_):
+        assert form["property_type"] == "room" and form["max_monthly_eur"] == "700"
+        return page_for(form["pages"][-1])
+
+    monkeypatch.setattr(marketplace_jobs, "job_api", search_jobs)
+    monkeypatch.setattr(rental, "load_listings", search_rentals)
+    await tap(picker, "M_FIND_JOBS" if jobs_section else "M_FIND_RENTAL")
+    if problem == "offline":
+        assert calls == ["MQ"]
+        assert metadata[keys[section]]["pages"] == [None, "MQ"]
+        save.assert_not_awaited()
+        await tap(picker, action(picker, "retry"))
+        assert calls == ["MQ", "MQ"]
+        assert picker.state.data[rental.FORM]["pages"] == [None, "MQ"]
+    else:
+        assert calls == ["MQ", None]
+        assert picker.state.data[rental.FORM]["pages"] == [None]
+        assert metadata[keys[section]]["pages"] == [None]
+
+
+@pytest.mark.parametrize("language,label", [
+    ("uk", "Продукти Sivita"),
+    ("ru", "Продукты Sivita"),
+    ("en", "Sivita products"),
+    ("pt", "Produtos Sivita"),
+    ("pl", "Produkty Sivita"),
+    ("de", "Sivita-Produkte"),
+    ("nl", "Sivita-producten"),
+])
+def test_products_menu_uses_localized_label_and_existing_navigation(language, label):
+    from handlers.start import suites_keyboard
+    from ui.texts import t
+
+    buttons = [button for row in all_services_keyboard(language).inline_keyboard for button in row]
+    entry, = (button for button in buttons if button.callback_data == "M_SUITES")
+    assert entry.text == f"📦 {label}"
+    assert t("suites_title", language).splitlines()[0] == entry.text
+    assert [row[0].callback_data for row in suites_keyboard(language).inline_keyboard] == [
+        "M_SUITE_CONSTRUCTION", "M_ALL_SERVICES", "GLOBAL_MAIN_MENU",
+    ]

@@ -1,3 +1,4 @@
+import asyncio
 import os
 import time
 from dataclasses import dataclass
@@ -8,6 +9,7 @@ import httpx
 from database.repositories.translation import (
     TranslationRepository,
     InterfaceLanguageValidationError,
+    SUPPORTED_TRANSLATION_LANGUAGES,
     normalize_interface_language,
     normalize_translation_language,
     normalize_translation_mode,
@@ -262,6 +264,22 @@ class LibreTranslateProvider:
             )
 
         return translated_text
+
+
+async def translate_public_profile_description(text: str, language: str) -> str | None:
+    if not text or language not in SUPPORTED_TRANSLATION_LANGUAGES:
+        return text
+    try:
+        async with asyncio.timeout(1.5):
+            translated = await LibreTranslateProvider(timeout_seconds=1.5).translate(
+                text=text, source_language="auto", target_language=language,
+            )
+    except (TimeoutError, TranslationProviderError):
+        return None
+
+    original_digits = [character for character in text if character.isdecimal()]
+    translated_digits = [character for character in translated if character.isdecimal()]
+    return translated if translated_digits == original_digits else None
 
 
 class TranslationService:

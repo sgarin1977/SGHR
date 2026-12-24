@@ -1,7 +1,7 @@
 """Exact rental search filters for authenticated marketplace callers."""
 import re
 from dataclasses import dataclass
-from datetime import timezone
+from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Annotated, Literal, get_args
 from uuid import UUID
@@ -144,6 +144,8 @@ class OwnedRentalListingItem(RentalListingFields):
 class RentalListingDetail(RentalSearchItem):
     """Listing details for an authenticated marketplace reader."""
 
+    has_confirmed_booking_today: bool | None = None
+
 
 @dataclass(frozen=True)
 class RentalSearchPage:
@@ -196,7 +198,9 @@ class MarketplaceRentalSearchService:
             raise RentalSearchAccessError("Marketplace user is unavailable.")
         if language is not None and language not in get_args(RentalListingLanguage):
             raise RentalSearchValidationError("Rental listing language is invalid.")
-        row = await self.repository.read_listing(listing_id=listing_id, language=language)
+        row = await self.repository.read_listing(
+            listing_id=listing_id, language=language, availability_date=datetime.now(timezone.utc).date(),
+        )
         return None if row is None else RentalListingDetail.model_validate(localize_listing_country(row, language))
 
     async def search(self, *, principal, filters, page=0, limit=20):

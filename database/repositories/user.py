@@ -2,7 +2,8 @@ import os
 import uuid
 from typing import Optional
 
-from sqlalchemy import bindparam, func, select, text
+from sqlalchemy import bindparam, func, select, text, update
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -46,9 +47,53 @@ class PlatformInvitationMembershipUnavailableError(PermissionError):
         super().__init__("Platform invitation membership is not available.")
 
 
+TELEGRAM_LAST_CABINET = "telegram_last_marketplace_cabinet"
+TELEGRAM_MARKETPLACE_SEARCH_KEYS = {
+    "rental": "telegram_rental_search",
+    "jobs": "telegram_job_search",
+}
+
+
 class UserRepository:
     def __init__(self, session: AsyncSession):
         self.session = session
+
+    async def remember_telegram_cabinet(
+        self, *, user_id: uuid.UUID, tenant_id: uuid.UUID, cabinet_id: uuid.UUID | None = None,
+    ) -> None:
+        destination = "client" if cabinet_id is None else str(cabinet_id)
+        fragment = bindparam("cabinet_preference", {TELEGRAM_LAST_CABINET: destination}, type_=JSONB)
+        empty = bindparam("empty_metadata", {}, type_=JSONB)
+        await self.session.execute(
+            update(User)
+            .where(
+                User.id == user_id,
+                User.tenant_id == tenant_id,
+                User.status == "active",
+                User.extra_metadata[TELEGRAM_LAST_CABINET].astext.is_distinct_from(destination),
+            )
+            .values(extra_metadata=func.coalesce(User.extra_metadata, empty).op("||")(fragment))
+            .execution_options(synchronize_session=False)
+        )
+
+    async def remember_marketplace_search(
+        self, *, user_id: uuid.UUID, tenant_id: uuid.UUID, section: str, preference: dict,
+    ) -> None:
+        key = TELEGRAM_MARKETPLACE_SEARCH_KEYS[section]
+        value = bindparam("marketplace_search_value", preference, type_=JSONB)
+        fragment = bindparam("marketplace_search_fragment", {key: preference}, type_=JSONB)
+        empty = bindparam("empty_metadata", {}, type_=JSONB)
+        await self.session.execute(
+            update(User)
+            .where(
+                User.id == user_id,
+                User.tenant_id == tenant_id,
+                User.status == "active",
+                User.extra_metadata[key].is_distinct_from(value),
+            )
+            .values(extra_metadata=func.coalesce(User.extra_metadata, empty).op("||")(fragment))
+            .execution_options(synchronize_session=False)
+        )
 
     async def has_verified_email(self, *, user_id: uuid.UUID, email: str) -> bool:
         from sqlalchemy import or_

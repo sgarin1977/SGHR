@@ -1,9 +1,10 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from database.repositories.search import SpecialistSearchRepository
 from database.repositories.specialist import (
     SpecialistRepository,
 )
@@ -215,6 +216,7 @@ class SpecialistProfileService:
         self,
         *,
         platform_user_id: int | str,
+        include_published_services: bool = False,
     ) -> SpecialistProfileAction:
         actor = await self.require_actor(
             platform_user_id=(
@@ -232,6 +234,17 @@ class SpecialistProfileService:
                 language=actor.language,
             )
         )
+
+        if include_published_services and profile is not None:
+            services = await SpecialistSearchRepository(self.session).get_public_service_details(
+                actor.specialist_id,
+                professional_cabinet_id=profile.professional_cabinet_id,
+                tenant_id=actor.tenant_id,
+            )
+            profile = replace(
+                profile,
+                published_services=tuple(services),
+            )
 
         return SpecialistProfileAction(
             actor=actor,

@@ -40,6 +40,7 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 DATABASE_URL = os.getenv("DATABASE_URL")
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO")
 ENVIRONMENT = os.getenv("ENVIRONMENT", "local")
+TELEGRAM_TEST_BUILD = os.getenv("TELEGRAM_TEST_BUILD", "").strip()
 BOT_DROP_PENDING_UPDATES = _get_bool_env(
     "BOT_DROP_PENDING_UPDATES",
     default=False,

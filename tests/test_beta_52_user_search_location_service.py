@@ -124,6 +124,7 @@ async def test_location_query_uses_actor_language():
             "search",
             {
                 "query": "Kyiv",
+                "localities_only": True,
                 "language": "uk",
                 "limit": 8,
             },
@@ -354,3 +355,38 @@ def test_location_handlers_use_application_service():
     ) or ""
 
     assert "index < 0" in choose_block
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query", ["Сезимбра", "Sesimbra"])
+@pytest.mark.parametrize("address_type", ["municipality", "administrative"])
+async def test_specialist_locality_lookup_excludes_unsafe_matches(query, address_type):
+    from unittest.mock import AsyncMock
+
+    from services.geo_provider import NominatimGeoProvider
+    from services.geo_service import GeoService
+
+    place = {
+        "lat": "38.44", "lon": "-9.10", "name": "Sesimbra",
+        "category": "boundary", "type": "administrative", "addresstype": address_type,
+        "address": {"municipality": "Sesimbra", "district": "Сетубал",
+                    "country": "Португалия", "country_code": "pt"},
+    }
+    peak = {**place, "category": "natural", "type": "peak", "addresstype": "peak"}
+    house = {**place, "name": "Howth", "category": "building", "type": "house",
+             "addresstype": "building",
+             "address": {"town": "Howth", "country": "Ирландия", "country_code": "ie"}}
+    unrelated = {**house, "category": "place", "type": "town", "addresstype": "town"}
+    provider = NominatimGeoProvider()
+    provider._get_json = AsyncMock(return_value=[house, peak, unrelated, place])
+    service = GeoService(SimpleNamespace(session=object()), provider=provider)
+    locations = await service.search_places(query=query, language="ru", localities_only=True)
+
+    assert provider._get_json.await_args.kwargs["params"]["q"] == "Sesimbra"
+    assert [(p.name, p.region_name, p.country_name) for p in locations] == [
+        ("Сезимбра", "Сетубал", "Португалия"),
+    ]
+    generic = await service.search_places(query=query, language="ru")
+    assert len(generic) == 4
+    provider._get_json.return_value = [house, peak, unrelated]
+    assert await service.search_places(query=query, language="ru", localities_only=True) == []

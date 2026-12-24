@@ -291,6 +291,31 @@ async def test_contact_notification_falls_back_to_text(
 
 
 @pytest.mark.asyncio
+async def test_contact_notification_timeout_does_not_send_attachment_fallback():
+    from unittest.mock import AsyncMock
+
+    from aiogram.exceptions import TelegramNetworkError
+    from aiogram.methods import SendPhoto
+    from aiogram.types import InlineKeyboardMarkup
+    from handlers import search
+
+    method = SendPhoto(chat_id=456, photo="valid")
+    send_photo = AsyncMock(side_effect=TelegramNetworkError(method=method, message="simulated"))
+    send_message = AsyncMock()
+    bot = SimpleNamespace(send_photo=send_photo, send_message=send_message)
+
+    delivered = await search.send_contact_notification(
+        bot=bot, chat_id=456, text="Test", language="en",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[]),
+        attachment={"type": "photo", "file_id": "valid"},
+    )
+
+    assert delivered is False
+    send_photo.assert_awaited_once()
+    send_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_contact_notification_uses_valid_attachment(
     monkeypatch,
 ):

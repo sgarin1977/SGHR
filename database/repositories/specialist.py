@@ -1,7 +1,7 @@
 from typing import Optional
 from uuid import UUID
 
-from sqlalchemy import Integer, and_, delete, func, literal, or_, select
+from sqlalchemy import Integer, and_, case, delete, func, literal, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from datetime import datetime
 from database.models import (
@@ -37,6 +37,7 @@ class SpecialistRepository:
         *,
         tenant_id: UUID,
         specialist_id: UUID,
+        for_update: bool = False,
     ) -> ProfessionalCabinet | None:
         specialist = await self.session.get(
             Specialist,
@@ -50,17 +51,15 @@ class SpecialistRepository:
         ):
             return None
 
-        result = await self.session.execute(
-            select(ProfessionalCabinet).where(
-                ProfessionalCabinet.id
-                == specialist.active_professional_cabinet_id,
-                ProfessionalCabinet.tenant_id
-                == tenant_id,
-                ProfessionalCabinet.specialist_id
-                == specialist_id,
-                ProfessionalCabinet.is_active.is_(True),
-            )
+        statement = select(ProfessionalCabinet).where(
+            ProfessionalCabinet.id == specialist.active_professional_cabinet_id,
+            ProfessionalCabinet.tenant_id == tenant_id,
+            ProfessionalCabinet.specialist_id == specialist_id,
+            ProfessionalCabinet.is_active.is_(True),
         )
+        if for_update:
+            statement = statement.with_for_update()
+        result = await self.session.execute(statement)
         return result.scalar_one_or_none()
 
     async def list_active_professional_cabinets(
@@ -625,6 +624,8 @@ class SpecialistRepository:
     async def find_active_city_in_text(
         self,
         query: str,
+        *,
+        exact_names: tuple[str, ...] = (),
     ) -> City | None:
         normalized_query = (
             f" {(query or '').strip().lower()} "
@@ -645,6 +646,17 @@ class SpecialistRepository:
             City.name_de,
             City.name_nl,
         )
+        if exact_names:
+            names = tuple(dict.fromkeys(name.strip().lower() for name in exact_names if name.strip()))
+            exact = await self.session.execute(
+                select(City).where(
+                    City.is_active.is_(True),
+                    or_(*(func.lower(func.trim(column)).in_(names) for column in name_columns)),
+                ).limit(2)
+            )
+            cities = exact.scalars().all()
+            return cities[0] if len(cities) == 1 else None
+
         name_matches = [
             and_(
                 column.is_not(None),
@@ -804,7 +816,17 @@ class SpecialistRepository:
         professional_cabinet_id: UUID,
         limit: int,
         offset: int,
+        group_by_status: bool = False,
     ) -> tuple[int, list[SpecialistService]]:
+        ordering = [SpecialistService.created_at.desc(), SpecialistService.id.desc()]
+        if group_by_status:
+            ordering.insert(0, case(
+                (SpecialistService.status == "active", 0),
+                (SpecialistService.status == "draft", 1),
+                (SpecialistService.status == "paused", 2),
+                else_=3,
+            ))
+
         total_result = await self.session.execute(
             select(func.count())
             .select_from(SpecialistService)
@@ -825,7 +847,7 @@ class SpecialistRepository:
                 == professional_cabinet_id,
                 SpecialistService.status != "deleted",
             )
-            .order_by(SpecialistService.created_at.desc())
+            .order_by(*ordering)
             .offset(offset)
             .limit(limit)
         )
@@ -1067,6 +1089,7 @@ class SpecialistRepository:
         specialist_id: UUID,
         user_id: UUID,
         service_id: UUID,
+        for_update: bool = False,
     ) -> SpecialistService | None:
         specialist = await self.session.get(
             Specialist,
@@ -1080,8 +1103,8 @@ class SpecialistRepository:
             return None
 
         service = await self.session.get(
-            SpecialistService,
-            service_id,
+            SpecialistService, service_id,
+            **({"with_for_update": True, "populate_existing": True} if for_update else {}),
         )
         if (
             not service
@@ -1107,6 +1130,8 @@ class SpecialistRepository:
         price_from: float | None,
         price_to: float | None,
         currency: str,
+        status: str = "active",
+        new_service_id: UUID | None = None,
     ) -> SpecialistService:
         service = SpecialistService(
             tenant_id=tenant_id,
@@ -1122,7 +1147,8 @@ class SpecialistRepository:
             price_to=price_to,
             currency=currency,
             price_unit="service",
-            status="active",
+            status=status,
+            **({"id": new_service_id} if new_service_id is not None else {}),
         )
         self.session.add(service)
         await self.session.flush()

@@ -2,9 +2,10 @@ from asyncio import Lock
 from weakref import WeakValueDictionary
 
 from aiogram import F, Router
-from aiogram.filters import CommandStart
+from aiogram.filters import CommandObject, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from config import TELEGRAM_TEST_BUILD
 from database.session import get_session
 from services.rate_limit import RateLimitError
 from services.user_start import UserStartService
@@ -26,6 +27,15 @@ def main_menu_transition_lock(state: FSMContext) -> Lock:
         lock = Lock()
         _main_menu_locks[state.key] = lock
     return lock
+
+
+# MARKETPLACE_UX_201_CABINET_ENTRY
+async def clear_cabinet_navigation(state: FSMContext) -> None:
+    data = await state.get_data()
+    await state.clear()
+    history = data.get(MARKETPLACE_SEARCH_HISTORY)
+    if history:
+        await state.update_data(**{MARKETPLACE_SEARCH_HISTORY: history})
 
 
 def normalize_language(language_code: str | None) -> str:
@@ -174,16 +184,10 @@ async def open_active_role_cabinet(
         return
 
     if role == "specialist":
-        from handlers.specialist_cabinets import (
-            show_professional_cabinets,
-        )
+        from handlers.specialist_cabinets import open_professional_destination
 
-        await show_professional_cabinets(
-            callback,
-            state,
-            callback_answered=(
-                callback_answered
-            ),
+        await open_professional_destination(
+            callback, state, services=False, callback_answered=callback_answered,
         )
         return
 
@@ -216,7 +220,10 @@ async def open_active_role_cabinet(
 async def open_current_role_cabinet(
     callback: CallbackQuery,
     state: FSMContext,
+    *,
+    from_notification: bool = False,
 ):
+    await callback.answer()
     previous_data = await state.get_data()
     current_message_id = (
         callback.message.message_id
@@ -296,13 +303,22 @@ async def open_current_role_cabinet(
         ],
     )
 
-    await callback.answer()
+    async with get_session() as session:
+        service = UserStartService(session)
+        context = await service.get_context(
+            platform_user_id=callback.from_user.id, fallback_language=callback.from_user.language_code,
+        )
+        role = context.role_context.active_role if context.role_context else None
+        if from_notification:
+            destination = await service.get_cabinet_return(platform_user_id=callback.from_user.id, context=context)
+            if destination.role or destination.previous_unavailable:
+                role = destination.role
+    await open_active_role_cabinet(callback, state, role, callback_answered=True)
 
-    await show_role_switch(
-        callback,
-        callback_answered=True,
-        specialist_cabinets_label=True,
-    )
+
+@start_router.callback_query(F.data == "CONTACT_NOTIFICATION_BACK")
+async def return_to_notification_cabinet(callback: CallbackQuery, state: FSMContext):
+    await open_current_role_cabinet(callback, state, from_notification=True)
 
 def get_main_menu_keyboard(
     language: str = "ru",
@@ -310,6 +326,7 @@ def get_main_menu_keyboard(
     show_role_switch: bool = False,
     show_admin: bool = False,
     dialogs_callback_data: str = "CLIENT_DIALOGS",
+    show_offer_services: bool = False,
 ) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
@@ -321,10 +338,16 @@ def get_main_menu_keyboard(
             ],
             [
                 InlineKeyboardButton(
-                    text=t("menu_specialist", language),
+                    text=t("menu_offer_services" if show_offer_services else "menu_specialist", language),
                     callback_data=(
                         "M_SPECIALIST_CABINETS"
                     ),
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text=t("menu_all_services", language),
+                    callback_data="M_ALL_SERVICES",
                 )
             ],
             [
@@ -354,12 +377,6 @@ def get_main_menu_keyboard(
                 InlineKeyboardButton(
                     text=t("jobs_find_work_btn", language),
                     callback_data="M_FIND_JOBS",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text=t("menu_all_services", language),
-                    callback_data="M_ALL_SERVICES",
                 )
             ],
         ]
@@ -452,7 +469,15 @@ async def get_main_menu_keyboard_for_user(
         dialogs_callback_data=(
             dialogs_callback_data
         ),
+        show_offer_services="specialist" not in available_roles,
     )
+
+def with_telegram_test_build(text: str, language: str) -> str:
+    if not TELEGRAM_TEST_BUILD:
+        return text
+    banner = t("telegram_test_build", language).format(build=TELEGRAM_TEST_BUILD)
+    return f"{banner}\n\n{text}"
+
 
 async def get_main_menu_text(language: str) -> str:
     return t("search_main_menu", language)
@@ -476,7 +501,7 @@ async def replace_main_menu_message(
 
         menu_message_id = await edit_or_replace_tracked_menu_message(
             message=message, menu_message_id=previous_message_id,
-            text=text, reply_markup=keyboard,
+            text=with_telegram_test_build(text, language), reply_markup=keyboard,
         )
         await state.update_data(last_menu_message_id=menu_message_id)
         return menu_message_id
@@ -638,7 +663,7 @@ async def send_global_main_menu(
 
     menu_message = await edit_or_replace_menu_message(
         callback=callback,
-        text=await get_main_menu_text(language),
+        text=with_telegram_test_build(await get_main_menu_text(language), language),
         reply_markup=(
             await get_main_menu_keyboard_for_user(
                 callback.from_user.id,
@@ -934,48 +959,12 @@ async def open_active_specialist_cabinet(
     )
 
 
-@start_router.callback_query(
-    F.data == "M_SPECIALIST_CABINETS"
-)
-async def main_menu_specialist_cabinets(
-    callback: CallbackQuery,
-    state: FSMContext,
-):
-    from database.session import (
-        get_session,
-    )
-    from fsm.specialist_form import (
-        register_specialist,
-    )
-    from handlers.specialist_cabinets import (
-        show_professional_cabinets,
-    )
-    from services.specialist_cabinets import (
-        SpecialistCabinetsService,
-    )
+@start_router.callback_query(F.data == "M_SPECIALIST_CABINETS")
+async def main_menu_specialist_cabinets(callback: CallbackQuery, state: FSMContext):
+    from handlers.specialist_cabinets import open_professional_destination
 
-    async with get_session() as session:
-        has_profile = await (
-            SpecialistCabinetsService(
-                session
-            ).has_profile(
-                platform_user_id=(
-                    callback.from_user.id
-                ),
-            )
-        )
+    await open_professional_destination(callback, state, services=True)
 
-    if has_profile:
-        await show_professional_cabinets(
-            callback,
-            state,
-        )
-        return
-
-    await register_specialist(
-        callback,
-        state,
-    )
 
 @start_router.callback_query(
     F.data.in_(
@@ -1036,10 +1025,57 @@ async def main_menu_beta_stub(
         last_menu_message_id=menu_message.message_id
     )
 
+async def restore_start_cabinet(message: Message, state: FSMContext, context) -> bool:
+    if message.chat.type != "private" or len((message.text or "").split(maxsplit=1)) != 1:
+        return False
+
+    user_id = message.from_user.id
+    async with get_session() as session:
+        destination = await UserStartService(session).get_cabinet_return(
+            platform_user_id=user_id, context=context,
+        )
+
+    if destination.role == "specialist":
+        from handlers.specialist_cabinet_common import build_specialist_cabinet_payload
+
+        language, text, keyboard = await build_specialist_cabinet_payload(user_id, context.language)
+    elif destination.role == "client":
+        from handlers.billing import client_cabinet_keyboard
+
+        language = context.language
+        text = t("client_cabinet_title", language)
+        keyboard = client_cabinet_keyboard(language)
+    elif destination.previous_unavailable:
+        language = context.language
+        text = await get_main_menu_text(language)
+        keyboard = await get_main_menu_keyboard_for_user(user_id, language)
+    else:
+        return False
+
+    if destination.previous_unavailable:
+        text = t("cabinet_previous_unavailable", language) + "\n\n" + text
+
+    async with main_menu_transition_lock(state):
+        previous = await state.get_data()
+        message_id = await edit_or_replace_tracked_menu_message(
+            message=message, menu_message_id=previous.get("last_menu_message_id"),
+            text=with_telegram_test_build(text, language), reply_markup=keyboard,
+        )
+        await clear_cabinet_navigation(state)
+        await state.update_data(last_menu_message_id=message_id)
+    return True
+
+
 @start_router.message(CommandStart())
-async def cmd_start(message: Message, state: FSMContext):
+async def cmd_start(message: Message, state: FSMContext, command: CommandObject | None = None):
     if not message.from_user:
         return
+    data = await state.get_data()
+    if data.get("search_pending_gps_point") or data.get("search_active_gps_point"):
+        await state.update_data(
+            search_pending_gps_point=None, search_active_gps_point=None,
+            location_state="selected" if data.get("location_state") == "gps" else data.get("location_state"),
+        )
     await delete_telegram_messages(
         bot=message.bot,
         chat_id=message.chat.id,
@@ -1110,6 +1146,12 @@ async def cmd_start(message: Message, state: FSMContext):
         return
 
 
+    if command and command.args and command.args.startswith("spec_"):
+        from handlers.search import open_linked_specialist_card
+
+        await open_linked_specialist_card(message, state, command.args, language)
+        return
+
     if result.is_new:
         first_name = message.from_user.first_name or t("start_default_first_name", language)
         await replace_main_menu_message(
@@ -1138,6 +1180,9 @@ async def cmd_start(message: Message, state: FSMContext):
         state=state,
         language=language,
     ):
+        return
+
+    if await restore_start_cabinet(message, state, start_action.context):
         return
 
     await replace_main_menu_message(

@@ -533,7 +533,7 @@ async def test_open_cabinet_counts_unread_for_current_tenant(monkeypatch):
 
     tenant_id, user_id, specialist_id, cabinet_id = (uuid4() for _ in range(4))
     cabinet = SimpleNamespace(
-        id=cabinet_id, profession_id=uuid4(), title="Draft", moderation_status="draft",
+        id=cabinet_id, profession_id=uuid4(), title="Draft", moderation_status="draft", availability_status="busy",
     )
     context = SimpleNamespace(
         tenant_id=tenant_id,
@@ -547,7 +547,8 @@ async def test_open_cabinet_counts_unread_for_current_tenant(monkeypatch):
     monkeypatch.setattr(domain, "UserService", lambda session: user_service)
 
     session = SimpleNamespace(
-        execute=AsyncMock(return_value=SimpleNamespace(scalar_one=lambda: 2)),
+        execute=AsyncMock(return_value=SimpleNamespace(one=lambda: (2, 3))),
+        scalar=AsyncMock(return_value=4),
     )
     repository = SimpleNamespace(
         session=session,
@@ -561,9 +562,17 @@ async def test_open_cabinet_counts_unread_for_current_tenant(monkeypatch):
 
     assert result.status == "draft"
     assert result.unread_count == 2
+    assert result.other_unread_count == 3
+    assert result.active_order_count == 4
+    count_params = session.scalar.await_args.args[0].compile().params.values()
+    assert {tenant_id, user_id, specialist_id, cabinet_id} <= {
+        value for value in count_params if not isinstance(value, list)
+    }
+    assert any(isinstance(value, list) and set(value) == {"draft", "confirmed"} for value in count_params)
+    assert result.availability_status == "busy"
     session.execute.assert_awaited_once()
     statement = session.execute.await_args.args[0]
-    assert {tenant_id, user_id, cabinet_id} <= set(statement.compile().params.values())
+    assert {tenant_id, user_id, specialist_id, cabinet_id} <= set(statement.compile().params.values())
 
 
 def test_cabinet_payload_uses_application_service():
@@ -892,7 +901,7 @@ def test_professional_cabinets_router_is_independent():
         == "handlers.specialist_cabinets"
         and any(
             alias.name
-            == "show_professional_cabinets"
+            == "open_professional_destination"
             for alias in node.names
         )
     ]
@@ -1135,81 +1144,58 @@ def test_start_specialist_cabinet_lookup_uses_application_service():
     import ast
     from pathlib import Path
 
-    start_source = Path(
-        "handlers/start.py"
-    ).read_text(encoding="utf-8")
-    billing_source = Path(
-        "handlers/billing.py"
-    ).read_text(encoding="utf-8")
-    start_tree = ast.parse(
-        start_source
-    )
-    billing_tree = ast.parse(
-        billing_source
-    )
+    def nodes(path):
+        source = Path(path).read_text(encoding="utf-8")
+        return {node.name: node for node in ast.parse(source).body if isinstance(node, ast.AsyncFunctionDef)}
 
-    node = next(
-        item
-        for item in start_tree.body
-        if isinstance(
-            item,
-            ast.AsyncFunctionDef,
-        )
-        and item.name
-        == (
-            "main_menu_"
-            "specialist_cabinets"
-        )
-    )
+    def calls(node):
+        return {ast.unparse(item.func) for item in ast.walk(node) if isinstance(item, ast.Call)}
 
-    called_names = {
-        call.func.id
-        for call in ast.walk(node)
-        if isinstance(call, ast.Call)
-        and isinstance(
-            call.func,
-            ast.Name,
-        )
-    }
-    called_methods = {
-        call.func.attr
-        for call in ast.walk(node)
-        if isinstance(call, ast.Call)
-        and isinstance(
-            call.func,
-            ast.Attribute,
-        )
+    entry = nodes("handlers/start.py")["main_menu_specialist_cabinets"]
+    destination = nodes("handlers/specialist_cabinets.py")["open_professional_destination"]
+    assert "open_professional_destination" in calls(entry)
+    assert {"SpecialistCabinetsService", "service.list_cabinets", "service.switch_cabinet"} <= calls(destination)
+    assert "get_current_specialist_for_telegram" not in calls(entry) | calls(destination)
+    assert "get_current_specialist_for_telegram" not in nodes("handlers/billing.py")
+
+
+def test_specialist_dashboard_shows_active_cabinet_and_separate_unread_counts():
+    from handlers.specialist_cabinet_common import cabinet_menu_keyboard, format_specialist_cabinet_text
+
+    text = format_specialist_cabinet_text(
+        display_name="Штукатур", status="approved", availability_status="available",
+        other_unread_count=3, language="uk",
+    )
+    assert text.splitlines()[0] == "Штукатур · Приймаю замовлення"
+    assert "Непрочитані в інших кабінетах: 3" in text
+    rows = cabinet_menu_keyboard("uk", unread_count=2, active_order_count=4).inline_keyboard
+    buttons = {button.callback_data: button.text for row in rows for button in row}
+    assert buttons["SPEC_DIALOGS"].endswith(" · 2")
+    assert buttons["CAB_ORDERS:specialist:0"].endswith(" · 4")
+    assert set(buttons) == {
+        "SPEC_PRO_CABINETS", "SPEC_DIALOGS", "CAB_ORDERS:specialist:0",
+        "SPEC_SERVICES", "CAB_PROFILE_VIEW", "GLOBAL_MAIN_MENU",
     }
 
-    assert (
-        "SpecialistCabinetsService"
-        in called_names
-    )
-    assert "has_profile" in called_methods
-    assert (
-        "get_current_specialist_for_telegram"
-        not in called_names
-    )
-    assert (
-        "platform_user_id"
-        in ast.get_source_segment(
-            start_source,
-            node,
-        )
-    )
 
-    billing_definitions = {
-        item.name
-        for item in billing_tree.body
-        if isinstance(
-            item,
-            (
-                ast.FunctionDef,
-                ast.AsyncFunctionDef,
-            ),
-        )
-    }
-    assert (
-        "get_current_specialist_for_telegram"
-        not in billing_definitions
-    )
+def test_specialist_profile_contains_editing_moderation_and_role_switch():
+    from handlers.billing import specialist_profile_keyboard
+
+    rows = specialist_profile_keyboard("uk", show_role_switch=True, moderation_status="draft").inline_keyboard
+    buttons = {button.callback_data: button.text for row in rows for button in row}
+    assert buttons["SPEC_PUBLIC_PROFILE"] == "Як бачать клієнти"
+    assert {
+        "CAB_EDIT_CATEGORY", "CAB_EDIT_LOCATION", "CAB_EDIT_LANGUAGES", "CAB_PORTFOLIO",
+        "SPEC_SKILLS", "SPEC_AVAILABILITY", "SPEC_MODERATION", "ROLE_SWITCH_MENU",
+    } <= set(buttons)
+    approved = specialist_profile_keyboard("uk", moderation_status="approved").inline_keyboard
+    assert {"SPEC_MODERATION", "ROLE_SWITCH_MENU"}.isdisjoint(b.callback_data for row in approved for b in row)
+
+
+def test_owner_profile_offers_add_description_only_when_empty():
+    from handlers.billing import specialist_profile_keyboard
+
+    empty = specialist_profile_keyboard("uk", has_description=False).inline_keyboard
+    filled = specialist_profile_keyboard("uk", has_description=True).inline_keyboard
+    assert [button.text for row in empty for button in row if button.callback_data == "CAB_EDIT_DESCRIPTION"] == ["Додати опис"]
+    assert all(button.callback_data != "CAB_EDIT_DESCRIPTION" for row in filled for button in row)

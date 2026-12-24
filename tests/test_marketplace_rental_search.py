@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 from uuid import UUID
 
 import pytest
-from sqlalchemy import Boolean, Column, DateTime, Integer, JSON, MetaData, Numeric, Table, Text, Uuid, create_engine, func, insert, select, text
+from sqlalchemy import Boolean, Column, Date, DateTime, Integer, JSON, MetaData, Numeric, Table, Text, Uuid, create_engine, func, insert, select, text
 from sqlalchemy.orm import Session
 from sqlalchemy.types import TypeDecorator
 
@@ -70,6 +70,11 @@ def rental_database():
         Column("updated_at", LocalUTC(), server_default=func.now()),
         Column("row_version", Integer, server_default=text("1")),
     )
+    bookings = Table(
+        "marketplace_rental_bookings", metadata,
+        Column("id", Uuid, primary_key=True), Column("listing_id", Uuid),
+        Column("check_in", Date), Column("check_out", Date), Column("status", Text),
+    )
     engine = create_engine("sqlite://")
     metadata.create_all(engine)
     try:
@@ -108,6 +113,7 @@ def rental_database():
             )
             repository = MarketplaceRentalListingRepository(adapter)
             repository.listings, repository.cities, repository.countries = listings, cities, countries
+            repository.bookings = bookings
             yield session, adapter, repository
     finally:
         engine.dispose()

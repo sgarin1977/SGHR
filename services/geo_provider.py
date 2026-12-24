@@ -1,6 +1,8 @@
+import logging
 import os
 from asyncio import Lock, sleep, wait_for
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from urllib.parse import urlsplit
 from collections import OrderedDict
 from copy import deepcopy
@@ -8,11 +10,22 @@ from dataclasses import dataclass, field, replace
 from math import asin, cos, radians, sin, sqrt
 from time import monotonic
 from typing import Any
+from unicodedata import combining, normalize
 
 import httpx
 
 
 _geo_http_client: httpx.AsyncClient | None = None
+_private_geo_request: ContextVar[bool] = ContextVar("private_geo_request", default=False)
+
+
+class _GeoHttpLogFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        return not _private_geo_request.get()
+
+
+# HTTPX logs the full request URL, including GPS coordinates in the query string.
+logging.getLogger("httpx").addFilter(_GeoHttpLogFilter())
 
 GEO_RESPONSE_CACHE_TTL_SECONDS = float(
     os.getenv(
@@ -126,6 +139,7 @@ class GeoPlaceCandidate:
     osm_id: str | None = None
     place_type: str | None = None
     localized_names: dict[str, str] = field(default_factory=dict)
+    region_name: str | None = None
 
     def to_state(self) -> dict[str, Any]:
         return {
@@ -141,6 +155,7 @@ class GeoPlaceCandidate:
             "osm_id": self.osm_id,
             "place_type": self.place_type,
             "localized_names": dict(self.localized_names),
+            "region_name": self.region_name,
         }
 
 
@@ -163,6 +178,7 @@ class GeoPlaceCandidate:
             osm_id=str(data["osm_id"]) if data.get("osm_id") is not None else None,
             place_type=str(data["place_type"]) if data.get("place_type") is not None else None,
             localized_names=localized_place_names(data.get("localized_names")),
+            region_name=str(data.get("region_name") or "").strip() or None,
         )
 
 def distance_km(
@@ -186,6 +202,19 @@ def distance_km(
         + cos(lat_a) * cos(lat_b) * sin(delta_lon / 2) ** 2
     )
     return 2 * earth_radius_km * asin(sqrt(haversine))
+
+LOCALITY_TYPES = {
+    "city", "town", "village", "hamlet", "municipality", "county", "district",
+    "city_district", "borough", "suburb", "quarter", "neighbourhood",
+}
+LOCALITY_QUERY_ALIASES = {"сезимбра": "Sesimbra", "сезімбра": "Sesimbra"}
+
+
+def locality_name_key(value: str) -> str:
+    name = normalize("NFD", value.casefold())
+    name = "".join(char for char in name if not combining(char))
+    return " ".join("".join(char if char.isalnum() else " " for char in name).split())
+
 
 class NominatimGeoProvider:
     def __init__(
@@ -220,10 +249,16 @@ class NominatimGeoProvider:
         language: str = "ru",
         limit: int = 5,
         country_code: str | None = None,
+        localities_only: bool = False,
     ) -> list[GeoPlaceCandidate]:
         normalized_query = (query or "").strip()
         if len(normalized_query) < 2:
             return []
+
+        if localities_only:
+            locality, *qualifiers = (part.strip() for part in normalized_query.split(","))
+            locality = LOCALITY_QUERY_ALIASES.get(locality_name_key(locality), locality)
+            normalized_query = ", ".join([locality, *qualifiers])
 
         payload = await self._get_json(
             "/search",
@@ -250,11 +285,18 @@ class NominatimGeoProvider:
             candidate = self._candidate_from_payload(item)
             if candidate is None:
                 continue
-            if country_code is not None:
+            if localities_only:
+                candidate = self._locality_candidate(
+                    candidate, item, locality, qualifiers, language,
+                )
+                if candidate is None:
+                    continue
+            if country_code is not None and candidate.country_code != country_code.upper():
+                continue
+            if country_code is not None and not localities_only:
                 place_type = item.get("addresstype") or candidate.place_type
                 if (
-                    candidate.country_code != country_code.upper()
-                    or place_type not in ("city", "town", "village", "hamlet")
+                    place_type not in ("city", "town", "village", "hamlet")
                 ):
                     continue
                 details = item.get("namedetails")
@@ -265,6 +307,68 @@ class NominatimGeoProvider:
 
         return candidates
     
+    @staticmethod
+    def _locality_candidate(candidate, payload, locality, qualifiers, language):
+        address = payload.get("address") or {}
+        category = payload.get("category") or payload.get("class")
+        kind = payload.get("type")
+        address_kind = payload.get("addresstype") or kind
+        is_place = category == "place" and kind in LOCALITY_TYPES
+        is_boundary = category == "boundary" and kind == "administrative"
+        if not (is_place or is_boundary):
+            return None
+
+        name = str(payload.get("name") or "").strip() or candidate.display_name.split(",", 1)[0].strip()
+        if address_kind not in LOCALITY_TYPES:
+            if not is_boundary or address_kind != "administrative":
+                return None
+            address_kind = next(
+                (
+                    key for key in ("municipality", "city", "town", "county", "district")
+                    if locality_name_key(str(address.get(key) or "")) == locality_name_key(name)
+                ),
+                None,
+            )
+            if address_kind is None:
+                return None
+
+        details = payload.get("namedetails")
+        aliases = [name, *candidate.localized_names.values()]
+        if isinstance(details, dict):
+            aliases.extend(
+                alias
+                for key, value in details.items()
+                if key.split(":", 1)[0] in {"name", "official_name", "short_name", "alt_name"}
+                and isinstance(value, str)
+                for alias in value.split(";")
+            )
+        locality_keys = {locality_name_key(alias) for alias in aliases}
+        if locality_name_key(locality) not in locality_keys:
+            return None
+        address_keys = {locality_name_key(value) for value in address.values() if isinstance(value, str)}
+        if any(locality_name_key(part) not in address_keys for part in qualifiers if part):
+            return None
+
+        names = dict(candidate.localized_names)
+        if "sesimbra" in locality_keys and candidate.country_code == "PT":
+            names.setdefault("ru", "Сезимбра")
+        region = next(
+            (
+                value.strip()
+                for key in ("district", "state_district", "state", "province", "county")
+                if isinstance(value := address.get(key), str)
+                and locality_name_key(value) not in locality_keys | {"", locality_name_key(candidate.country_name)}
+            ),
+            None,
+        )
+        return replace(
+            candidate,
+            name=names.get(language, name),
+            localized_names=names,
+            region_name=region,
+            place_type=address_kind,
+        )
+
     async def reverse(
         self,
         *,
@@ -386,25 +490,13 @@ class NominatimGeoProvider:
             "User-Agent": self.user_agent,
             "Accept": "application/json",
         }
-        cache_key = (
-            self.base_url,
-            path,
-            tuple(
-                sorted(
-                    (
-                        str(key),
-                        str(value),
-                    )
-                    for key, value
-                    in params.items()
-                )
-            ),
+        private = any(key in params for key in ("lat", "lon", "viewbox"))
+        cache_key = None if private else (
+            self.base_url, path,
+            tuple(sorted((str(key), str(value)) for key, value in params.items())),
         )
         now = monotonic()
-
-        cached = _GEO_RESPONSE_CACHE.get(
-            cache_key
-        )
+        cached = _GEO_RESPONSE_CACHE.get(cache_key) if cache_key is not None else None
 
         if cached is not None:
             expires_at, payload = cached
@@ -417,6 +509,7 @@ class NominatimGeoProvider:
 
             del _GEO_RESPONSE_CACHE[cache_key]
 
+        log_context = _private_geo_request.set(private)
         try:
             client = (
                 self.client
@@ -432,11 +525,13 @@ class NominatimGeoProvider:
             response.raise_for_status()
             payload = response.json()
         except (httpx.HTTPError, ValueError) as exc:
-            raise GeoProviderError(
-                f"Nominatim request failed: {exc}"
-            ) from exc
+            if private:
+                raise GeoProviderError("Nominatim location request failed.") from None
+            raise GeoProviderError(f"Nominatim request failed: {exc}") from exc
+        finally:
+            _private_geo_request.reset(log_context)
 
-        if GEO_RESPONSE_CACHE_TTL_SECONDS > 0:
+        if cache_key is not None and GEO_RESPONSE_CACHE_TTL_SECONDS > 0:
             _GEO_RESPONSE_CACHE[cache_key] = (
                 (
                     now

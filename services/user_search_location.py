@@ -86,6 +86,7 @@ class UserSearchLocationService:
         )
         result = await self.geo.search_places(
             query=normalized_query,
+            localities_only=True,
             language=actor.language,
             limit=max(1, int(limit)),
         )
