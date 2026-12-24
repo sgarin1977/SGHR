@@ -1,7 +1,7 @@
 from unicodedata import normalize
 from uuid import UUID
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, func, literal, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database.models import City, Country
@@ -68,6 +68,37 @@ class GeoRepository:
         statement = statement.order_by(func.lower(name), place.id).offset(offset).limit(limit)
         result = await self.session.execute(statement.execution_options(autoflush=False))
         return tuple(dict(row) for row in result.mappings())
+
+    async def find_city_alternatives(self, *, country_id, query, language, excluded_country_codes):
+        countries, cities = Country.__table__, City.__table__
+        country, city = countries.c, cities.c
+        metadata_names = city.metadata["localized_names"]
+        aliases = (
+            city.name,
+            *(city[f"name_{lang}"] for lang in CITY_NAME_LANGUAGES),
+            *(metadata_names[lang].as_string() for lang in CITY_NAME_LANGUAGES),
+        )
+        city_name = func.coalesce(
+            func.nullif(func.trim(city[f"name_{language}"]), ""),
+            func.nullif(func.trim(metadata_names[language].as_string()), ""),
+            city.name,
+        )
+        name = func.lower(literal(normalize("NFC", query.strip())))
+        statement = select(
+            city.id.label("city_id"), city_name.label("city_name"),
+            country.id.label("country_id"), country.code,
+            country.name.label("country_name"), country[f"name_{language}"].label("country_translation"),
+        ).select_from(cities.join(countries, city.country_id == country.id)).where(
+            city.is_active.is_(True), country.is_active.is_(True),
+            func.upper(func.trim(country.code)).not_in(excluded_country_codes),
+            or_(*(func.lower(func.trim(alias)) == name for alias in aliases)),
+        )
+        if country_id is not None:
+            statement = statement.where(country.id != country_id)
+        statement = statement.order_by(func.lower(city_name), country.id, city.id).limit(5)
+        result = await self.session.execute(statement.execution_options(autoflush=False))
+        return tuple(dict(row) for row in result.mappings())
+
 
     async def get_active_country(self, country_id: UUID, *, lock=False) -> Country | None:
         statement = select(Country).where(Country.id == country_id, Country.is_active.is_(True))
@@ -546,3 +577,7 @@ class GeoRepository:
         self.session.add(city)
         await self.session.flush()
         return city
+
+# MARKETPLACE_CITY_COUNTRY_ALTERNATIVES_V1
+
+# MARKETPLACE_JOB_CITY_PHRASE_V1

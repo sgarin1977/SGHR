@@ -5,6 +5,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup
 from database.session import get_session
 from handlers.start import normalize_language
+from handlers.search import allow_specialist_card_action, card_keyboard, public_card_view
 from ui.texts import t
 from utils.telegram_cleanup import edit_or_replace_menu_message, delete_telegram_messages
 from services.geo_search import SpecialistPublicCard
@@ -21,6 +22,7 @@ def favorites_list_keyboard(
     *,
     page: int,
     has_next: bool,
+    from_client: bool = False,
 ) -> InlineKeyboardMarkup:
     rows = []
     navigation_row = []
@@ -48,7 +50,7 @@ def favorites_list_keyboard(
         [
             InlineKeyboardButton(
                 text=t("billing_back", language),
-                callback_data="search_start",
+                callback_data="M_CABINET" if from_client else "search_start",
             )
         ]
     )
@@ -84,73 +86,8 @@ def favorite_list_card_keyboard(
     )
 
 
-def favorite_card_keyboard(
-    language: str,
-) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text=t(
-                        "contact",
-                        language,
-                    ),
-                    callback_data=(
-                        "search_contact_pending"
-                    ),
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text=t(
-                        "search_report_cabinet_btn",
-                        language,
-                    ),
-                    callback_data=(
-                        "search_report_pending"
-                    ),
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text=t(
-                        "search_report_user_btn",
-                        language,
-                    ),
-                    callback_data=(
-                        "search_report_user_pending"
-                    ),
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text=t(
-                        "favorite_remove_btn",
-                        language,
-                    ),
-                    callback_data="CAB_FAV_REMOVE",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text=t(
-                        "billing_back",
-                        language,
-                    ),
-                    callback_data="CAB_FAVORITES",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text=t(
-                        "search_menu",
-                        language,
-                    ),
-                    callback_data="BILL_MENU",
-                )
-            ],
-        ]
-    )
+def favorite_card_keyboard(language: str, page: int = 0, *, has_portfolio: bool = False) -> InlineKeyboardMarkup:
+    return card_keyboard(language, is_saved=True, has_portfolio=has_portfolio, favorites_page=page)
 
 
 def favorite_work_format_label(value: str | None, language: str) -> str:
@@ -214,7 +151,7 @@ def format_favorite_card(card: SpecialistPublicCard, language: str) -> str:
 
 
 @user_favorites_router.callback_query(
-    (F.data == "CAB_FAVORITES")
+    F.data.in_({"CAB_FAVORITES", "CAB_FAVORITES_HOME"})
     | F.data.startswith("CAB_FAVORITES:")
 )
 async def show_favorites(
@@ -224,6 +161,11 @@ async def show_favorites(
     requested_page: int | None = None,
     callback_answered: bool = False,
 ):
+    if callback.data in {"CAB_FAVORITES", "CAB_FAVORITES_HOME"}:
+        from_client = callback.data == "CAB_FAVORITES_HOME"
+    else:
+        from_client = bool((await state.get_data()).get("cabinet_favorites_from_client"))
+
     await clear_cross_feature_messages(
         callback=callback,
         state=state,
@@ -298,6 +240,7 @@ async def show_favorites(
             professional_cabinet_ids
         ),
         cabinet_favorites_page=page,
+        cabinet_favorites_from_client=from_client,
         result_specialist_ids=specialist_ids,
         result_professional_cabinet_ids=(
             professional_cabinet_ids
@@ -323,6 +266,7 @@ async def show_favorites(
                         language,
                         page=page,
                         has_next=False,
+                        from_client=from_client,
                     )
                 ),
             )
@@ -384,6 +328,7 @@ async def show_favorites(
                     language,
                     page=page,
                     has_next=has_next,
+                    from_client=from_client,
                 )
             ),
         )
@@ -503,16 +448,10 @@ async def show_favorite_card(
 
     await callback.answer()
 
-    menu_message = await edit_or_replace_menu_message(
-        callback=callback,
-        text=format_favorite_card(
-            card,
-            language,
-        ),
-        reply_markup=favorite_card_keyboard(
-            language
-        ),
+    text, keyboard = await public_card_view(
+        card, language, is_saved=True, favorites_page=int(data.get("cabinet_favorites_page") or 0),
     )
+    menu_message = await edit_or_replace_menu_message(callback=callback, text=text, reply_markup=keyboard)
 
     await state.update_data(
         selected_specialist_id=str(
@@ -522,6 +461,10 @@ async def show_favorite_card(
             card.professional_cabinet_id
         ),
         selected_specialist_distance=None,
+        selected_service_title_query=None,
+        selected_card_has_portfolio=card.has_portfolio,
+        selected_card_from_link=False,
+        selected_card_favorites_page=int(data.get('cabinet_favorites_page') or 0),
         results_page=0,
         user_language=language,
         cabinet_favorite_message_ids=[],
@@ -532,7 +475,7 @@ async def show_favorite_card(
 
 
 @user_favorites_router.callback_query(
-    F.data == "CAB_FAV_REMOVE"
+    (F.data == "CAB_FAV_REMOVE") | F.data.startswith("CAB_FAV_REMOVE:")
 )
 async def remove_favorite_from_cabinet(
     callback: CallbackQuery,
@@ -542,6 +485,8 @@ async def remove_favorite_from_cabinet(
         callback.from_user.language_code
     )
     data = await state.get_data()
+    if not await allow_specialist_card_action(callback, data, "CAB_FAV_REMOVE"):
+        return
     page = int(
         data.get("cabinet_favorites_page")
         or 0

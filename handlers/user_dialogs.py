@@ -8,8 +8,17 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from database.session import get_session
+from handlers.cabinet_orders import with_dialog_order
 from handlers.start import normalize_language
-from handlers.search import SpecialistSearchFSM, build_contact_translation_callback, complaint_reason_keyboard, format_chat_message_body
+from handlers.search import (
+    SpecialistSearchFSM,
+    build_contact_translation_callback,
+    complaint_reason_keyboard,
+    format_chat_message_body,
+    format_contact_chat_header,
+    format_empty_contact_chat,
+    notification_thread_keyboard,
+)
 from services.user_dialogs import UserDialogsAccessError, UserDialogsService, UserDialogsThreadError
 from ui.texts import t
 from utils.telegram_cleanup import edit_or_replace_menu_message, send_telegram_attachment, split_telegram_text, delete_telegram_messages
@@ -162,6 +171,7 @@ def format_dialog_card(
     item,
     display_number: int,
     language: str,
+    role: str = "client",
 ) -> str:
     name = (
         item.specialist_name
@@ -180,10 +190,10 @@ def format_dialog_card(
 
     if unread > 0:
         status = t("messages_card_status_new", language)
-    elif item.status == "waiting_client":
-        status = t("messages_card_status_waiting_you", language)
-    elif item.status == "waiting_specialist":
-        status = t("messages_card_status_waiting_other", language)
+    elif item.status in {"waiting_client", "waiting_specialist"}:
+        waiting_for_viewer = item.status == f"waiting_{role}"
+        key = "messages_card_status_waiting_you" if waiting_for_viewer else "messages_card_status_waiting_other"
+        status = t(key, language)
     elif item.status in {"completed", "closed"}:
         status = t("messages_card_status_completed", language)
     else:
@@ -193,8 +203,13 @@ def format_dialog_card(
         f"👤 {name}",
     ]
 
-    if item.profession_name:
-        lines.append(f"💼 {item.profession_name}")
+    topic = getattr(item, "service_title", None) or item.profession_name
+    if topic:
+        lines.append(f"💼 {compact_dialog_text(topic, limit=100)}")
+
+    cabinet = getattr(item, "cabinet_label", None)
+    if cabinet:
+        lines.append(t("messages_cabinet_label", language).format(name=compact_dialog_text(cabinet, limit=80)))
 
     lines.append(status)
 
@@ -267,9 +282,6 @@ def format_thread_history(
     counterpart_name: str,
     language: str,
 ) -> str:
-    if not messages:
-        return t("client_thread_no_messages", language)
-
     lines = []
 
     for message in messages:
@@ -325,19 +337,25 @@ def format_open_thread_chat_text(
     viewer_role: str,
     language: str,
 ) -> str:
-    history = format_thread_history(
-        detail.messages or [],
+    if detail.messages:
+        history = format_thread_history(
+            detail.messages,
+            counterpart_name=counterpart_name,
+            language=language,
+        )
+    else:
+        history = format_empty_contact_chat(
+            thread_status=detail.thread_status,
+            viewer_role=viewer_role,
+            language=language,
+        )
+
+    lines = format_contact_chat_header(
+        detail,
         counterpart_name=counterpart_name,
+        viewer_role=viewer_role,
         language=language,
     )
-
-    lines = [
-        f"💬 {counterpart_name}",
-    ]
-
-    if detail.profession_name:
-        lines.append(f"💼 {detail.profession_name}")
-
     lines.extend(
         [
             message_thread_status_label(
@@ -384,13 +402,14 @@ def message_thread_keyboard(
     allow_finish: bool = True,
     show_original: bool = False,
     thread_id: UUID | str | None = None,
+    back_callback: str | None = None,
 ) -> InlineKeyboardMarkup:
     normalized_role = (
         "specialist"
         if role == "specialist"
         else "client"
     )
-    back_callback = (
+    back_callback = back_callback or (
         "SPEC_DIALOGS"
         if normalized_role == "specialist"
         else "CLIENT_DIALOGS"
@@ -541,92 +560,46 @@ def completed_conversation_keyboard(
     )
 
 
+def specialist_dialogs_callback(view: str, page: int, all_cabinets: bool) -> str:
+    return f"SPEC_DIALOGS_VIEW:{view}:{page}" + (":all" if all_cabinets else "")
+
+
 def specialist_dialogs_keyboard(
-    *,
-    items_count: int,
-    page: int,
-    view: str,
-    has_next: bool,
-    language: str,
+    *, items_count: int, page: int, view: str, has_next: bool, language: str, all_cabinets: bool = False,
 ) -> InlineKeyboardMarkup:
+    def tab(key, tab_view):
+        return InlineKeyboardButton(text=t(key, language), callback_data=specialist_dialogs_callback(tab_view, 0, all_cabinets))
+
     rows = [
-        [
-            InlineKeyboardButton(
-                text=t("messages_tab_new", language),
-                callback_data="SPEC_DIALOGS_VIEW:new:0",
-            ),
-            InlineKeyboardButton(
-                text=t("messages_tab_correspondence", language),
-                callback_data="SPEC_DIALOGS_VIEW:active:0",
-            ),
-        ],
-        [
-            InlineKeyboardButton(
-                text=t("messages_tab_completed", language),
-                callback_data="SPEC_DIALOGS_VIEW:completed:0",
-            ),
-            InlineKeyboardButton(
-                text=t("messages_tab_archive", language),
-                callback_data="SPEC_DIALOGS_VIEW:archive:0",
-            ),
-        ],
-        [
-            InlineKeyboardButton(
-                text=t("messages_search_btn", language),
-                callback_data="SPEC_DIALOG_SEARCH",
-            )
-        ],
+        [tab("messages_tab_new", "new"), tab("messages_tab_correspondence", "active")],
+        [tab("messages_tab_completed", "completed")],
+        [InlineKeyboardButton(
+            text=t("messages_current_cabinet" if all_cabinets else "messages_all_cabinets", language),
+            callback_data=specialist_dialogs_callback(view, 0, not all_cabinets),
+        )],
+        [tab("messages_tab_archive", "archive"),
+         InlineKeyboardButton(text=t("messages_search_btn", language), callback_data="SPEC_DIALOG_SEARCH")],
     ]
-
-    nav = []
+    navigation = []
     if page > 0:
-        nav.append(
-            InlineKeyboardButton(
-                text="⬅️",
-                callback_data=(
-                    f"SPEC_DIALOGS_VIEW:{view}:{page - 1}"
-                ),
-            )
-        )
+        navigation.append(InlineKeyboardButton(text="⬅️", callback_data=specialist_dialogs_callback(view, page - 1, all_cabinets)))
     if has_next:
-        nav.append(
-            InlineKeyboardButton(
-                text="➡️",
-                callback_data=(
-                    f"SPEC_DIALOGS_VIEW:{view}:{page + 1}"
-                ),
-            )
-        )
-    if nav:
-        rows.append(nav)
-
-    rows.append(
-        [
-            InlineKeyboardButton(
-                text=t("search_menu", language),
-                callback_data="BILL_MENU",
-            )
-        ]
-    )
-
+        navigation.append(InlineKeyboardButton(text="➡️", callback_data=specialist_dialogs_callback(view, page + 1, all_cabinets)))
+    if navigation:
+        rows.append(navigation)
+    rows.extend([
+        [InlineKeyboardButton(text=t("back", language), callback_data="M_SPECIALIST")],
+        [InlineKeyboardButton(text=t("search_menu", language), callback_data="GLOBAL_MAIN_MENU")],
+    ])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def specialist_dialog_card_keyboard(
-    *,
-    index: int,
-    language: str,
-) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text=t("messages_open_chat", language),
-                    callback_data=f"SPEC_DIALOG_OPEN:{index}",
-                )
-            ]
-        ]
-    )
+def specialist_dialog_card_keyboard(*, thread_id: UUID, language: str, all_cabinets: bool = False) -> InlineKeyboardMarkup:
+    scope = "all" if all_cabinets else "current"
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text=t("messages_open_chat", language), callback_data=f"SPEC_DIALOG_OPEN:{thread_id.hex}:{scope}"),
+    ]])
+
 
 
 def format_specialist_dialogs_text(
@@ -636,12 +609,16 @@ def format_specialist_dialogs_text(
     page: int,
     unread_messages: int,
     language: str,
+    all_cabinets: bool = False,
 ) -> str:
-    return format_messages_list_text(
+    text = format_messages_list_text(
         dialogs,
         unread_messages=unread_messages,
         language=language,
     )
+    if all_cabinets:
+        return t("messages_all_cabinets", language) + "\n\n" + text
+    return text
 
 
 async def show_specialist_dialogs(
@@ -650,7 +627,11 @@ async def show_specialist_dialogs(
     *,
     view: str = "active",
     page: int = 0,
+    all_cabinets: bool = False,
 ):
+    if all_cabinets and (not isinstance(callback.message, Message) or callback.message.chat.type != "private"):
+        await callback.answer()
+        return
     language = normalize_language(
         callback.from_user.language_code
     )
@@ -674,6 +655,7 @@ async def show_specialist_dialogs(
                         CLIENT_DIALOGS_PAGE_SIZE
                     ),
                     search_query=search_query,
+                    **({"all_cabinets": True} if all_cabinets else {}),
                 )
             )
 
@@ -710,13 +692,11 @@ async def show_specialist_dialogs(
         ],
     )
 
+    await state.set_state(None)
     await state.update_data(
-        specialist_dialog_ids=[
-            str(item.thread_id)
-            for item in visible_dialogs
-        ],
-        specialist_dialogs_view=view,
-        specialist_dialogs_page=page,
+        active_thread_id=None, specialist_dialog_return_thread=None,
+        specialist_dialogs_view=view, specialist_dialogs_page=page,
+        specialist_dialogs_all_cabinets=all_cabinets,
     )
 
     rendered_message_ids: list[int] = []
@@ -731,6 +711,7 @@ async def show_specialist_dialogs(
                     unread_messages
                 ),
                 language=language,
+                all_cabinets=all_cabinets,
             ),
         )
     )
@@ -755,10 +736,11 @@ async def show_specialist_dialogs(
                         display_number
                     ),
                     language=language,
+                    role="specialist",
                 ),
                 reply_markup=(
                     specialist_dialog_card_keyboard(
-                        index=index,
+                        thread_id=item.thread_id, all_cabinets=all_cabinets,
                         language=language,
                     )
                 ),
@@ -782,6 +764,7 @@ async def show_specialist_dialogs(
                     page=page,
                     view=view,
                     has_next=has_next,
+                    all_cabinets=all_cabinets,
                     language=language,
                 )
             ),
@@ -850,6 +833,7 @@ async def send_specialist_thread_detail(
     state: FSMContext,
     thread_id: str,
     language: str,
+    all_cabinets: bool = False,
 ) -> None:
     try:
         async with get_session() as session:
@@ -860,6 +844,7 @@ async def send_specialist_thread_detail(
                     callback.from_user.id
                 ),
                 thread_id=thread_id,
+                verify_cabinet=True,
             )
     except UserDialogsAccessError:
         await callback.answer(
@@ -913,7 +898,10 @@ async def send_specialist_thread_detail(
             else None
         ),
         active_thread_id=thread_id,
+        notification_thread_id=None,
         active_thread_role="specialist",
+        specialist_dialog_return_thread=thread_id,
+        specialist_dialogs_all_cabinets=all_cabinets,
     )
     await state.set_state(
         SpecialistSearchFSM.entering_thread_message,
@@ -939,13 +927,17 @@ async def send_specialist_thread_detail(
         chat_message = await callback.message.answer(
             chunk,
             reply_markup=(
-                message_thread_keyboard(
-                    language,
-                    role="specialist",
-                    thread_id=thread_id,
-                    show_original=(
-                        detail.show_original_button
+                with_dialog_order(
+                    message_thread_keyboard(
+                        language,
+                        role="specialist",
+                        back_callback="SPEC_DIALOGS_BACK",
+                        thread_id=thread_id,
+                        show_original=(
+                            detail.show_original_button
+                        ),
                     ),
+                    detail, language,
                 )
                 if (
                     is_last_chunk
@@ -981,13 +973,17 @@ async def send_specialist_thread_detail(
                 f"{format_chat_message_body(item, language)}"
             ),
             reply_markup=(
-                message_thread_keyboard(
-                    language,
-                    role="specialist",
-                    thread_id=thread_id,
-                    show_original=(
-                        detail.show_original_button
+                with_dialog_order(
+                    message_thread_keyboard(
+                        language,
+                        role="specialist",
+                        back_callback="SPEC_DIALOGS_BACK",
+                        thread_id=thread_id,
+                        show_original=(
+                            detail.show_original_button
+                        ),
                     ),
+                    detail, language,
                 )
                 if is_last_attachment
                 else None
@@ -1010,50 +1006,30 @@ async def send_specialist_thread_detail(
 
 @user_dialogs_router.callback_query(F.data.startswith("SPEC_DIALOG_OPEN:"))
 async def open_specialist_dialog(callback: CallbackQuery, state: FSMContext):
-    language = await get_user_dialog_language(
-        callback.from_user.id,
-        callback.from_user.language_code,
-    )
-
-    data = await state.get_data()
-    thread_ids = data.get("specialist_dialog_ids") or []
-
-    try:
-        index = int((callback.data or "").split(":", 1)[1])
-    except (IndexError, TypeError, ValueError):
-        await callback.answer(t("contact_thread_not_found", language), show_alert=True)
+    if not isinstance(callback.message, Message) or callback.message.chat.type != "private":
+        await callback.answer()
         return
-
-    if index < 0 or index >= len(thread_ids):
+    language = await get_user_dialog_language(callback.from_user.id, callback.from_user.language_code)
+    try:
+        _, value, scope = (callback.data or "").split(":")
+        thread_id = UUID(hex=value)
+        if scope not in {"current", "all"}:
+            raise ValueError("Invalid dialog scope.")
+    except (TypeError, ValueError):
         await callback.answer(t("contact_thread_not_found", language), show_alert=True)
         return
 
     await send_specialist_thread_detail(
-        callback=callback,
-        state=state,
-        thread_id=thread_ids[index],
-        language=language,
+        callback=callback, state=state, thread_id=str(thread_id),
+        language=language, all_cabinets=scope == "all",
     )
 
 
 @user_dialogs_router.callback_query(F.data == "SPEC_DIALOGS")
-async def specialist_dialogs_entry(
-    callback: CallbackQuery,
-    state: FSMContext,
-):
-    await clear_cross_feature_messages(
-        callback=callback,
-        state=state,
-    )
-    await state.update_data(
-        specialist_messages_search_query=None,
-    )
-    await show_specialist_dialogs(
-        callback,
-        state,
-        view="active",
-        page=0,
-    )
+async def specialist_dialogs_entry(callback: CallbackQuery, state: FSMContext):
+    await clear_cross_feature_messages(callback=callback, state=state)
+    await state.update_data(specialist_messages_search_query=None)
+    await show_specialist_dialogs(callback, state, view="active", page=0)
 
 
 @user_dialogs_router.callback_query(F.data.startswith("SPEC_DIALOGS_VIEW:"))
@@ -1061,17 +1037,26 @@ async def specialist_dialogs_view(callback: CallbackQuery, state: FSMContext):
     parts = (callback.data or "").split(":")
     view = parts[1] if len(parts) > 1 else "active"
     try:
-        page = int(parts[2]) if len(parts) > 2 else 0
+        page = max(0, int(parts[2])) if len(parts) > 2 else 0
     except ValueError:
         page = 0
-
-    if view not in{"new", "active", "completed", "archive"}:
+    if view not in {"new", "active", "completed", "archive"}:
         view = "active"
-    if page < 0:
-        page = 0
+    all_cabinets = len(parts) == 4 and parts[3] == "all"
+    data = await state.get_data()
+    if all_cabinets != bool(data.get("specialist_dialogs_all_cabinets")):
+        await state.update_data(specialist_messages_search_query=None)
+    await show_specialist_dialogs(callback, state, view=view, page=page, all_cabinets=all_cabinets)
 
-    await show_specialist_dialogs(callback, state, view=view, page=page)
 
+@user_dialogs_router.callback_query(F.data == "SPEC_DIALOGS_BACK")
+async def return_to_specialist_dialogs(callback: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    await clear_cross_feature_messages(callback=callback, state=state)
+    await show_specialist_dialogs(
+        callback, state, view=data.get("specialist_dialogs_view") or "active",
+        page=data.get("specialist_dialogs_page") or 0, all_cabinets=bool(data.get("specialist_dialogs_all_cabinets")),
+    )
 
 @user_dialogs_router.callback_query(F.data == "SPEC_THREAD_COMPLETE")
 async def finish_thread_from_chat(
@@ -1581,6 +1566,9 @@ async def receive_messages_search(
         )
     ) or "active"
 
+    all_cabinets = role == "specialist" and bool(data.get("specialist_dialogs_all_cabinets"))
+    if all_cabinets and message.chat.type != "private":
+        return
     try:
         async with get_session() as session:
             search_result = await (
@@ -1592,6 +1580,7 @@ async def receive_messages_search(
                     role=role,
                     view=view,
                     search_query=search_query,
+                    **({"all_cabinets": True} if all_cabinets else {}),
                     page_size=(
                         CLIENT_DIALOGS_PAGE_SIZE
                     ),
@@ -1697,10 +1686,9 @@ async def receive_messages_search(
 
         await state.update_data(
             specialist_messages_search_query=search_query,
-            specialist_dialog_ids=[
-                str(item.thread_id)
-                for item in visible_items
-            ],
+            specialist_dialogs_all_cabinets=all_cabinets,
+            active_thread_id=None,
+            specialist_dialog_return_thread=None,
             specialist_dialogs_view=view,
             specialist_dialogs_page=0,
         )
@@ -1727,6 +1715,7 @@ async def receive_messages_search(
                 page=0,
                 unread_messages=unread_messages,
                 language=language,
+                all_cabinets=all_cabinets,
             )
         )
         rendered_message_ids.append(
@@ -1739,9 +1728,10 @@ async def receive_messages_search(
                     item=item,
                     display_number=index + 1,
                     language=language,
+                    role="specialist",
                 ),
                 reply_markup=specialist_dialog_card_keyboard(
-                    index=index,
+                    thread_id=item.thread_id, all_cabinets=all_cabinets,
                     language=language,
                 ),
             )
@@ -1757,6 +1747,7 @@ async def receive_messages_search(
                 view=view,
                 has_next=has_next,
                 language=language,
+                all_cabinets=all_cabinets,
             ),
         )
         rendered_message_ids.append(
@@ -2029,6 +2020,7 @@ async def send_client_thread_detail(
             else None
         ),
         active_thread_id=thread_id,
+        notification_thread_id=None,
         active_thread_role="client",
     )
     await state.set_state(
@@ -2055,13 +2047,16 @@ async def send_client_thread_detail(
         chat_message = await callback.message.answer(
             chunk,
             reply_markup=(
-                message_thread_keyboard(
-                    language,
-                    role="client",
-                    thread_id=thread_id,
-                    show_original=(
-                        detail.show_original_button
+                with_dialog_order(
+                    message_thread_keyboard(
+                        language,
+                        role="client",
+                        thread_id=thread_id,
+                        show_original=(
+                            detail.show_original_button
+                        ),
                     ),
+                    detail, language,
                 )
                 if is_last_chunk and not attachment_items
                 else None
@@ -2095,13 +2090,16 @@ async def send_client_thread_detail(
                 f"{format_chat_message_body(item, language)}"
             ),
             reply_markup=(
-                message_thread_keyboard(
-                    language,
-                    role="client",
-                    thread_id=thread_id,
-                    show_original=(
-                        detail.show_original_button
+                with_dialog_order(
+                    message_thread_keyboard(
+                        language,
+                        role="client",
+                        thread_id=thread_id,
+                        show_original=(
+                            detail.show_original_button
+                        ),
                     ),
+                    detail, language,
                 )
                 if is_last_attachment
                 else None

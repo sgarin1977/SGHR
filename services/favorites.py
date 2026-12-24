@@ -299,6 +299,7 @@ class FavoriteService:
                 distance_km=None,
                 log_event=False,
                 language=language,
+                include_portfolio=True,
             )
         )
 

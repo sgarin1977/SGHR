@@ -419,7 +419,7 @@ def test_search_selection_handlers_use_application_service():
         "toggle_profession": (
             "select_profession"
         ),
-        "choose_profession": (
+        "open_single_profession_result": (
             "select_profession"
         ),
     }
@@ -494,7 +494,23 @@ def test_search_selection_handlers_use_application_service():
             source,
             node,
         ) or ""
-        assert "index < 0" in block
+        if function_name != "open_single_profession_result":
+            assert "index < 0" in block
+
+    handlers = {
+        node.name: node for node in tree.body
+        if isinstance(node, ast.AsyncFunctionDef)
+    }
+    for name in ("choose_profession", "choose_quick_search_task"):
+        calls = {
+            call.func.id for call in ast.walk(handlers[name])
+            if isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+        }
+        assert "open_single_profession_result" in calls
+        assert "SpecialistRepository" not in calls
+
+    choose = ast.get_source_segment(source, handlers["choose_profession"]) or ""
+    assert "index < 0" in choose
 
 
 
@@ -829,6 +845,7 @@ class FakeTextSearch:
                 country_name=None,
             ),
             professions=("profession",),
+            task_code=None,
         )
 
     async def search(
@@ -894,6 +911,46 @@ async def test_text_search_uses_actor_language():
             },
         )
     ]
+
+
+@pytest.mark.asyncio
+async def test_published_service_title_is_preserved_by_the_result_search():
+    from unittest.mock import AsyncMock
+    from services.specialist import SpecialistTextSearchQuery, SpecialistTextSearchResult
+
+    current = context()
+    service, text_search = build_text_search_application(current_context=current)
+    _, service.geo_search, _ = build_result_search_application(current_context=current)
+    title = "Door finish repair"
+    text_search.result = SpecialistTextSearchResult(
+        parsed_query=SpecialistTextSearchQuery(original_query=title, profession_query=title),
+        professions=(),
+    )
+    lookup = AsyncMock(return_value=[object()])
+    service.search_repository = SimpleNamespace(search_professional_cabinets=lookup)
+
+    action = await service.search_text(platform_user_id=123, query=title)
+    assert action.result.service_title_query == title
+    assert lookup.await_args.kwargs["tenant_id"] == current.tenant_id
+    assert lookup.await_args.args[0].service_title_query == title
+
+    for route, data in [
+        ("without", {"location_state": "without"}),
+        ("city", {"city_id": str(uuid4())}),
+        ("radius", {"latitude": 38.0, "longitude": -9.0}),
+    ]:
+        filters = service.build_filters({"service_title_query": title, **data})
+        history = filters.history_snapshot(None, [])
+        if route == "without":
+            assert history["filters"]["service_title_query"] == title
+        await service._execute_search(actor=action.actor, filters=filters, limit=5, offset=0, log_event=False)
+        actual_route, kwargs = service.geo_search.calls[-1]
+        assert actual_route == route
+        assert kwargs["service_title_query"] == title
+
+    lookup.return_value = []
+    action = await service.search_text(platform_user_id=123, query=title)
+    assert action.result.service_title_query is None
 
 
 @pytest.mark.asyncio
@@ -1035,9 +1092,7 @@ def test_text_search_handler_uses_application_service():
 class FakeCardSearch:
     def __init__(self):
         self.calls = []
-        self.card = SimpleNamespace(
-            display_name="Specialist",
-        )
+        self.card = SimpleNamespace(display_name="Specialist", professional_cabinet_id=uuid4())
 
     async def get_public_card_for_viewer(
         self,
@@ -1077,6 +1132,7 @@ def build_card_search_application(
         text_search=FakeTextSearch(),
         search_repository=object(),
         geo_search=card_search,
+        favorites=FakeResultFavorites(),
     )
 
     return service, card_search
@@ -1187,6 +1243,7 @@ async def test_selected_card_uses_actor_scope():
                     current.user_id
                 ),
                 "language": "uk",
+                "include_portfolio": True,
             },
         )
     ]
@@ -1601,33 +1658,41 @@ async def test_search_results_without_location():
 
 
 @pytest.mark.asyncio
-async def test_search_results_by_radius():
-    current = context()
-    service, geo_search, _ = (
-        build_result_search_application(
-            current_context=current
-        )
-    )
-    geo_search.page_results = [
-        search_result()
-    ]
+@pytest.mark.parametrize("radius,country_wide", [(25, False), (50, False), (50, True)])
+async def test_search_results_by_radius(radius, country_wide):
+    service, geo_search, _ = build_result_search_application(current_context=context())
+    geo_search.page_results = [search_result()]
+    country_id = uuid4()
 
     page = await service.search_results(
         platform_user_id=123,
         data={
-            "latitude": "50.45",
-            "longitude": "30.52",
-            "radius_km": "20",
+            "latitude": "50.45", "longitude": "30.52", "radius_km": radius,
+            "country_wide": country_wide, "country_id": str(country_id), "sort_by": "relevance",
         },
         page=0,
     )
 
     method, kwargs = geo_search.calls[0]
     assert method == "radius"
-    assert kwargs["latitude"] == 50.45
-    assert kwargs["longitude"] == 30.52
-    assert kwargs["radius_km"] == 20.0
+    assert (kwargs["latitude"], kwargs["longitude"]) == (50.45, 30.52)
+    assert kwargs["radius_km"] == radius
+    assert kwargs["country_id"] == country_id
+    assert kwargs["country_wide"] is country_wide
+    assert kwargs["sort_by"] == "relevance"
     assert len(page.visible_results) == 1
+
+
+@pytest.mark.asyncio
+async def test_country_search_without_coordinates_keeps_country_scope():
+    service, geo_search, _ = build_result_search_application(current_context=context())
+    country_id = uuid4()
+    await service.search_results(platform_user_id=123, page=0, data={
+        "city_id": str(uuid4()), "country_id": str(country_id), "country_wide": True,
+    })
+    method, kwargs = geo_search.calls[0]
+    assert method == "without"
+    assert kwargs["country_id"] == country_id
 
 
 @pytest.mark.asyncio
@@ -1845,3 +1910,110 @@ def test_complaint_target_summary_uses_application_service():
             "get_requester_context",
         }
     )
+
+
+@pytest.mark.asyncio
+async def test_history_restores_final_filters_in_actor_scope():
+    from unittest.mock import AsyncMock
+
+    current = context()
+    service, geo_search, _ = build_result_search_application(current_context=current)
+    city_id, country_id, event_id, profession_id = uuid4(), uuid4(), uuid4(), uuid4()
+    data = {
+        "profession_id": str(profession_id), "selected_profession_ids": [str(profession_id)],
+        "profession_name": "Сантехник", "selected_profession_names": ["Сантехник"],
+        "city_id": str(city_id), "city_name": "Сезимбра", "country_name": "Португалия",
+        "country_id": str(country_id), "location_state": "city", "latitude": 38.44, "longitude": -9.10,
+        "radius_km": 25, "sort_by": "relevance", "rating_min": 4, "verified_only": True,
+        "search_text_query": "сантехник в Мадриде",
+    }
+    await service.search_results(platform_user_id=123, data=data, page=0)
+    event = next(call[1]["event"] for call in geo_search.calls if call[0] == "viewed")
+    entry = event.history
+    assert entry["filters"]["city_name"] == "Сезимбра"
+    assert entry["source"] == "сантехник в Мадриде"
+    assert "latitude" not in entry["filters"]
+    assert entry["key"] == service.build_filters({
+        **data, "search_text_query": None,
+    }).history_snapshot(data["country_name"], data["selected_profession_names"])["key"]
+
+    geo_search.list_recent_search_history = AsyncMock(return_value=[entry])
+    service.repository = SimpleNamespace(
+        get_active_city=AsyncMock(return_value=SimpleNamespace(country_id=country_id, latitude=38.44, longitude=-9.10)),
+        get_active_country=AsyncMock(return_value=object()),
+    )
+    action = await service.restore_history(platform_user_id=123, event_id=event_id, fallback_language="ru")
+    geo_search.list_recent_search_history.assert_awaited_once_with(
+        tenant_id=action.actor.tenant_id, user_id=action.actor.user_id, event_id=event_id,
+    )
+    assert action.result["selected_profession_ids"] == [str(profession_id)]
+    assert action.result["selected_profession_names"] == ["Сантехник"]
+    assert action.result["latitude"] == 38.44
+    assert action.result["radius_km"] == 25
+    assert action.result["sort_by"] == "relevance"
+    assert action.result["rating_min"] == 4
+    assert action.result["verified_only"] is True
+    geo_search.list_recent_search_history.return_value = []
+    with pytest.raises(UserSearchSelectionError):
+        await service.restore_history(platform_user_id=123, event_id=event_id, fallback_language="ru")
+
+
+@pytest.mark.asyncio
+async def test_history_records_page_but_ignores_unnamed_search():
+    service, geo_search, _ = build_result_search_application(current_context=context())
+    await service.search_results(platform_user_id=123, data={}, page=0)
+    geo_search.total_results = [search_result() for _ in range(7)]
+    result = await service.search_results(platform_user_id=123, data={
+        "category_id": str(uuid4()), "category_name": "Будівництво",
+    }, page=6)
+    histories = [kwargs["event"].history for kind, kwargs in geo_search.calls if kind == "viewed"]
+    assert histories[0] is None
+    assert result.page == histories[1]["page"] == 1
+    assert len(result.visible_results) == 2
+
+
+@pytest.mark.asyncio
+async def test_history_selects_one_entry_per_filter_set_and_scopes_repeat():
+    from unittest.mock import AsyncMock
+    from sqlalchemy.dialects import postgresql
+    from database.repositories.search import SpecialistSearchRepository
+
+    tenant_id, user_id, event_id = uuid4(), uuid4(), uuid4()
+    session = SimpleNamespace(execute=AsyncMock(return_value=SimpleNamespace(
+        scalars=lambda: SimpleNamespace(all=lambda: []),
+    )))
+    repository = SpecialistSearchRepository(session)
+    for entry in (None, event_id):
+        await repository.list_recent_search_events(tenant_id=tenant_id, user_id=user_id, event_id=entry)
+        statement = session.execute.await_args.args[0]
+        compiled = statement.compile(dialect=postgresql.dialect())
+        sql = " ".join(str(compiled).lower().split())
+        assert "event_logs.tenant_id =" in sql and "event_logs.user_id =" in sql
+        assert {tenant_id, user_id}.issubset(set(compiled.params.values()))
+        assert "results_viewed" in compiled.params.values() and "telegram" in compiled.params.values()
+        if entry is None:
+            assert "row_number() over (partition by " in sql
+            assert " as position" in sql and " limit " in sql
+        else:
+            assert "event_logs.id =" in sql and event_id in compiled.params.values()
+
+
+@pytest.mark.asyncio
+async def test_search_card_bookmark_is_reloaded_for_current_viewer():
+    service, card_search = build_card_search_application(current_context=context())
+    cabinet_id = card_search.card.professional_cabinet_id
+    service.favorites.saved = {cabinet_id}
+    opened = await service.open_result_card(
+        platform_user_id=123, specialist_id=uuid4(), professional_cabinet_id=cabinet_id,
+        results_page=0, result_index=0,
+    )
+    assert opened.result is card_search.card and opened.is_saved is True
+    assert service.favorites.calls[-1] == {
+        "tenant_id": opened.actor.tenant_id, "user_id": opened.actor.user_id,
+        "professional_cabinet_ids": [cabinet_id],
+    }
+    service.favorites.saved.clear()
+    reopened = await service.get_selected_card(
+        platform_user_id=123, specialist_id=uuid4(), professional_cabinet_id=cabinet_id,
+    )
+    assert reopened.result is card_search.card and reopened.is_saved is False

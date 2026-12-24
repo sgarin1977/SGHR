@@ -4,11 +4,13 @@ from aiogram.filters import StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, Message, ReplyKeyboardMarkup
+from database.repositories.search import PublishedSpecialistService
 from database.session import get_session
-from handlers.start import normalize_language
+from handlers.start import clear_cabinet_navigation, normalize_language
 from handlers.search import (
     SpecialistSearchFSM,
     complaint_reason_keyboard,
+    format_public_specialist_service,
     work_format_label,
 )
 from services.specialist import (
@@ -30,6 +32,7 @@ from services.specialist_profile import (
     SpecialistProfileProfessionNotFoundError,
 )
 from services.specialist_reviews import SpecialistReviewsService
+from services.specialist_service_delivery import read_service_delivery
 from services.client_cabinet import (
     ClientCabinetNotFoundError,
     ClientCabinetService,
@@ -38,6 +41,7 @@ from ui.texts import t
 from utils.telegram_cleanup import edit_or_replace_menu_message, delete_telegram_messages, edit_or_replace_tracked_menu_message
 from services.geo_service import GeoServiceError
 from services.rate_limit import RateLimitError
+from services.user_start import UserStartService
 from handlers.billing_common import (
     replace_billing_input_screen,
 )
@@ -101,61 +105,20 @@ async def get_billing_interface_language(
 
 
 
-def client_cabinet_keyboard(
-    language: str,
-    *,
-    show_role_switch: bool = False,
-    show_specialist_registration: bool = False,
-) -> InlineKeyboardMarkup:
-    rows = [
-        [
-            InlineKeyboardButton(
-                text=t("cabinet_my_profile_btn", language),
-                callback_data="CAB_USER_PROFILE",
-            )
-        ],
-    ]
-
-    if show_role_switch:
-        rows.append(
-            [
-                InlineKeyboardButton(
-                    text=t("switch_profile", language),
-                    callback_data="ROLE_SWITCH_MENU",
-                )
-            ]
-        )
-
-    rows.extend(
-        [
-            [
-                InlineKeyboardButton(
-                    text=t("cabinet_crm_btn", language),
-                    callback_data="CAB_CRM_STUB",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text=t("cabinet_finance_btn", language),
-                    callback_data="CAB_FINANCE_STUB",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text=t("menu_settings", language),
-                    callback_data="M_SETTINGS",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text=t("search_menu", language),
-                    callback_data="BILL_MENU",
-                )
-            ],
-        ]
+def client_cabinet_keyboard(language: str) -> InlineKeyboardMarkup:
+    actions = (
+        ("menu_find_specialist", "M_FIND"),
+        ("menu_dialogs", "CLIENT_DIALOGS"),
+        ("cabinet_my_orders_btn", "CAB_ORDERS:client:0"),
+        ("search_favorites_btn", "CAB_FAVORITES_HOME"),
+        ("cabinet_profile_settings_btn", "CAB_USER_PROFILE"),
+        ("search_menu", "GLOBAL_MAIN_MENU"),
     )
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=t(key, language), callback_data=action)]
+        for key, action in actions
+    ])
 
-    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def specialist_public_profile_preview_keyboard(
@@ -196,7 +159,7 @@ def specialist_public_profile_preview_keyboard(
             [
                 InlineKeyboardButton(
                     text=t("billing_back", language),
-                    callback_data="M_SPECIALIST",
+                    callback_data="CAB_PROFILE_VIEW",
                 )
             ],
             [
@@ -208,65 +171,36 @@ def specialist_public_profile_preview_keyboard(
         ]
     )
 
-def specialist_profile_keyboard(language: str) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text=t("cabinet_edit_profile", language),
-                    callback_data="CAB_PROFILE_EDIT",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text=t("specialist_profile_services_btn", language),
-                    callback_data="SPEC_SERVICES",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text=t("specialist_profile_portfolio_btn", language),
-                    callback_data="CAB_PORTFOLIO",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text=t("specialist_profile_reviews_btn", language),
-                    callback_data="SPEC_REVIEWS",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text=t("specialist_profile_languages_btn", language),
-                    callback_data="CAB_EDIT_LANGUAGES",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text=t("specialist_profile_locations_btn", language),
-                    callback_data="CAB_EDIT_LOCATION",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text=t("specialist_profile_settings_btn", language),
-                    callback_data="SPEC_SETTINGS",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text=t("billing_back", language),
-                    callback_data="M_CABINET",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text=t("search_menu", language),
-                    callback_data="BILL_MENU",
-                )
-            ],
-        ]
-    )
+def specialist_profile_keyboard(
+    language: str, *, show_role_switch: bool = False, moderation_status: str | None = None,
+    has_description: bool = True,
+) -> InlineKeyboardMarkup:
+    rows = [
+        [InlineKeyboardButton(text=t("spec_profile_public_view", language), callback_data="SPEC_PUBLIC_PROFILE")],
+        [InlineKeyboardButton(text=t("cabinet_edit_profile", language), callback_data="CAB_PROFILE_EDIT")],
+        [InlineKeyboardButton(text=t("spec_categories_directions_btn", language), callback_data="CAB_EDIT_CATEGORY")],
+        [InlineKeyboardButton(text=t("spec_geo_work_btn", language), callback_data="CAB_EDIT_LOCATION")],
+        [InlineKeyboardButton(text=t("specialist_profile_languages_btn", language), callback_data="CAB_EDIT_LANGUAGES")],
+        [InlineKeyboardButton(text=t("specialist_profile_portfolio_btn", language), callback_data="CAB_PORTFOLIO")],
+        [InlineKeyboardButton(text=t("spec_skills_btn", language), callback_data="SPEC_SKILLS")],
+        [InlineKeyboardButton(text=t("spec_availability_btn", language), callback_data="SPEC_AVAILABILITY")],
+        [InlineKeyboardButton(text=t("specialist_profile_reviews_btn", language), callback_data="SPEC_REVIEWS")],
+        [InlineKeyboardButton(text=t("specialist_profile_settings_btn", language), callback_data="SPEC_SETTINGS")],
+    ]
+    if not has_description:
+        rows.insert(1, [InlineKeyboardButton(text=t("spec_profile_add_description", language), callback_data="CAB_EDIT_DESCRIPTION")])
+    if moderation_status and moderation_status != "approved":
+        key = "spec_moderation_draft_entry_btn" if moderation_status == "draft" else "spec_moderation_btn"
+        rows.append([InlineKeyboardButton(text=t(key, language), callback_data="SPEC_MODERATION")])
+    if show_role_switch:
+        rows.append([InlineKeyboardButton(text=t("spec_switch_role", language), callback_data="ROLE_SWITCH_MENU")])
+    rows.extend([
+        [InlineKeyboardButton(text=t("billing_back", language), callback_data="M_SPECIALIST")],
+        [InlineKeyboardButton(text=t("search_menu", language), callback_data="GLOBAL_MAIN_MENU")],
+    ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 def profile_visibility_keyboard(language: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
@@ -472,7 +406,7 @@ def location_and_format_keyboard(
             [
                 InlineKeyboardButton(
                     text=t("billing_back", language),
-                    callback_data="M_SPECIALIST",
+                    callback_data="CAB_PROFILE_VIEW",
                 )
             ],
         ]
@@ -816,7 +750,7 @@ def specialist_availability_keyboard(
                         "cabinet_specialist_btn",
                         language,
                     ),
-                    callback_data="M_SPECIALIST",
+                    callback_data="CAB_PROFILE_VIEW",
                 )
             ],
         ]
@@ -1365,6 +1299,8 @@ def localized_name(item, language: str) -> str:
 def format_specialist_profile_text(
     profile: SpecialistActiveCabinetProfile | None,
     language: str,
+    *,
+    published_services: tuple[PublishedSpecialistService, ...] = (),
 ) -> str:
     if not profile:
         return t(
@@ -1425,7 +1361,14 @@ def format_specialist_profile_text(
 
     lines.append(rating_text)
 
-    if profile.work_format:
+    if published_services:
+        lines.append(t("search_services_label", language))
+        lines.extend(
+            format_public_specialist_service(service, language)
+            for service in published_services
+        )
+
+    if profile.work_format and not any(read_service_delivery(service.extra_metadata) for service in published_services):
         label = t("cabinet_edit_work_format", language)
         value = work_format_label(profile.work_format, language)
         lines.append(f"{label}: {value}")
@@ -2156,6 +2099,10 @@ async def show_client_user_profile(
 
     language = action.language
     profile = action.result
+    actions = [("menu_settings", "M_SETTINGS")]
+    if len(profile.available_roles or ()) > 1:
+        actions.append(("switch_profile", "ROLE_SWITCH_MENU"))
+    actions.extend([("back", "M_CABINET"), ("search_menu", "GLOBAL_MAIN_MENU")])
 
     await callback.answer()
 
@@ -2168,28 +2115,8 @@ async def show_client_user_profile(
             ),
             reply_markup=InlineKeyboardMarkup(
                 inline_keyboard=[
-                    [
-                        InlineKeyboardButton(
-                            text=t(
-                                "back",
-                                language,
-                            ),
-                            callback_data=(
-                                "M_CABINET"
-                            ),
-                        )
-                    ],
-                    [
-                        InlineKeyboardButton(
-                            text=t(
-                                "search_menu",
-                                language,
-                            ),
-                            callback_data=(
-                                "BILL_MENU"
-                            ),
-                        )
-                    ],
+                    [InlineKeyboardButton(text=t(key, language), callback_data=action)]
+                    for key, action in actions
                 ]
             ),
         )
@@ -2256,31 +2183,10 @@ async def show_client_cabinet(
 
     else:
         language = action.language
-        cabinet_context = action.result
+        text = t("client_cabinet_title", language)
+        keyboard = client_cabinet_keyboard(language)
 
-        text = (
-            t(
-                "client_cabinet_title",
-                language,
-            )
-            + "\n\n"
-            + t(
-                "client_cabinet_summary",
-                language,
-            )
-        )
-        keyboard = client_cabinet_keyboard(
-            language,
-            show_role_switch=(
-                cabinet_context.show_role_switch
-            ),
-            show_specialist_registration=(
-                cabinet_context
-                .show_specialist_registration
-            ),
-        )
-
-    await state.clear()
+    await clear_cabinet_navigation(state)
 
     menu_message = (
         await edit_or_replace_menu_message(
@@ -2518,6 +2424,7 @@ async def show_specialist_profile_menu(
                     platform_user_id=(
                         callback.from_user.id
                     ),
+                    include_published_services=True,
                 )
             )
     except SpecialistProfileUserNotFoundError:
@@ -2561,6 +2468,7 @@ async def show_specialist_profile_menu(
         text=format_specialist_profile_text(
             profile,
             language,
+            published_services=profile.published_services,
         ),
         reply_markup=(
             specialist_public_profile_preview_keyboard(
@@ -2690,6 +2598,9 @@ async def view_specialist_profile(
                     ),
                 )
             )
+            start_context = await UserStartService(session).get_context(
+                platform_user_id=callback.from_user.id, fallback_language=language,
+            )
     except SpecialistProfileUserNotFoundError:
         await callback.answer(
             t(
@@ -2734,7 +2645,9 @@ async def view_specialist_profile(
         ),
         reply_markup=(
             specialist_profile_keyboard(
-                language
+                language, moderation_status=profile.moderation_status,
+                has_description=bool((profile.description or "").strip()),
+                show_role_switch=bool(start_context.role_context and len(start_context.role_context.available_roles) > 1),
             )
         ),
     )

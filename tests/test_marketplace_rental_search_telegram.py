@@ -15,7 +15,7 @@ from services import platform_bot_auth_proof
 from services.platform_bot_api_client import PlatformBotApiClient
 from test_marketplace_rental_http import api, identifier
 from test_marketplace_rental_search import rental_database
-from test_marketplace_rental_telegram import action, picker, tap
+from test_marketplace_rental_telegram import action, page, picker, tap
 
 
 @pytest.fixture
@@ -32,6 +32,11 @@ def bot_clock(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_bot_client_reads_shared_search_using_canonical_user(api, bot_clock):
+    cities = api.repository.cities
+    api.session.execute(cities.update().where(cities.c.id == identifier(3)).values(
+        metadata={"localized_names": {"uk": "Лісабон"}},
+    ))
+    api.session.commit()
     actor_id = identifier(12)
     users = SimpleNamespace(
         get_by_platform_account=AsyncMock(return_value=SimpleNamespace(user_id=actor_id, status="active")),
@@ -51,12 +56,10 @@ async def test_bot_client_reads_shared_search_using_canonical_user(api, bot_cloc
         }, context={"bot": bot})
         context = make_platform_bot_api_context(bot=bot, update=update)
         async with PlatformBotApiClient(application=api.app, context=context) as client:
-            result = await client.search_rentals(
-                country_id=identifier(1), city_id=identifier(3),
-                property_type="apartment", rental_term="under_one_month",
-            )
+            result = await client.search_rentals(property_type="apartment", rental_term="under_one_month", language="uk")
     listing, = result.data
     assert listing.id == identifier(30)
+    assert (listing.country_name, listing.city_name) == ("Португалія", "Лісабон")
     assert "public_contact" not in listing.model_dump()
     users.get_by_platform_account.assert_awaited_once_with("telegram", "42")
     users.get_by_id.assert_awaited_once_with(actor_id)
@@ -112,22 +115,24 @@ async def test_telegram_filters_and_cursors_keep_the_exact_place_and_selections(
         id=identifier(30), property_type="house", rental_term="three_months_to_one_year",
         description="A quiet house",
     )
-    load = AsyncMock(side_effect=[
-        SimpleNamespace(data=(item,), meta=SimpleNamespace(next_cursor="MQ")),
-        SimpleNamespace(data=(), meta=SimpleNamespace(next_cursor=None)),
-    ])
+    found = SimpleNamespace(data=(item,), meta=SimpleNamespace(next_cursor="MQ"))
+    empty = SimpleNamespace(data=(), meta=SimpleNamespace(next_cursor=None))
+    load = AsyncMock(side_effect=[found, found, found, empty])
     monkeypatch.setattr(rental, "load_listings", load)
     await tap(picker, rental.OPEN)
+    await tap(picker, action(picker, "seek"))
     await tap(picker, action(picker, "find"))
     await tap(picker, action(picker, "pick-0"))
+    load.assert_not_awaited()
     await tap(picker, action(picker, "pick-0"))
-    assert load.await_count == 0
+    load.assert_awaited_once()
+    assert picker.state.data[rental.FORM]["step"] == "results"
 
     await tap(picker, action(picker, "types"))
     await tap(picker, action(picker, "types-house"))
     await tap(picker, action(picker, "terms"))
     await tap(picker, action(picker, "terms-three_months_to_one_year"))
-    await tap(picker, action(picker, "search"))
+    assert load.await_count == 3
     first = load.await_args.kwargs["form"]
     assert first["country"]["id"] == str(identifier(1))
     assert first["city"]["id"] == str(identifier(2))
@@ -147,6 +152,12 @@ async def test_telegram_filters_and_cursors_keep_the_exact_place_and_selections(
         assert second[key] == first[key]
     assert rental.t("rental_listings_empty", "uk") in picker.draw.await_args.kwargs["text"]
 
+    picker.load.side_effect = [page(2, "Lisbon")]
     await tap(picker, action(picker, "back"))
-    assert picker.state.data[rental.FORM]["step"] == "selected"
+    assert picker.state.data[rental.FORM]["step"] == "city"
     assert picker.state.data[rental.FORM]["property_type"] == "house"
+    assert picker.load.await_args.kwargs["country_id"] == identifier(1)
+
+# MARKETPLACE_OPTIONAL_SEARCH_FILTERS_V1
+
+# MARKETPLACE_RENTAL_CARD_LANGUAGE_V1

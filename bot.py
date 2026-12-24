@@ -81,6 +81,8 @@ from handlers.specialist_services import (
 from handlers.specialist_cabinets import specialist_cabinets_router
 from handlers.user_dialogs import user_dialogs_router
 from handlers.billing import billing_router
+from handlers.cabinet_orders import cabinet_orders_router
+from handlers.dialog_order_forms import dialog_order_form_router
 from handlers.user_favorites import user_favorites_router
 from handlers.specialist_settings import specialist_settings_router
 from handlers.specialist_portfolio import specialist_portfolio_router
@@ -149,7 +151,9 @@ async def main():
     dp.callback_query.outer_middleware(permissions_navigation_middleware)
 
     dp.include_router(platform_telegram_binding_router)
+    dp.include_router(cabinet_orders_router)
     dp.include_router(start_router)
+    dp.include_router(dialog_order_form_router)
     dp.include_router(marketplace_rental_router)
     dp.include_router(construction_suite_router)
     dp.include_router(legal_router)

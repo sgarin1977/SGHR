@@ -1,4 +1,6 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from hashlib import sha256
+import json
 from typing import Any, Mapping
 from uuid import UUID
 
@@ -10,6 +12,7 @@ from database.repositories.specialist import (
     SpecialistRepository,
 )
 from database.repositories.search import (
+    SpecialistSearchFilters,
     SpecialistSearchRepository,
 )
 from database.repositories.favorites import (
@@ -22,6 +25,7 @@ from services.specialist import (
 from services.geo_search import (
     EmptySearchEvent,
     GeoSearchService,
+    SpecialistPublicCard,
     PublicCardViewEvent,
     SearchResultsViewedEvent,
 )
@@ -61,6 +65,13 @@ class UserSearchAction:
 
 
 @dataclass(frozen=True)
+class UserSearchCardAction:
+    actor: UserSearchActor
+    result: SpecialistPublicCard | None
+    is_saved: bool
+
+
+@dataclass(frozen=True)
 class UserSearchFilters:
     category_id: UUID | None
     profession_id: UUID | None
@@ -83,6 +94,7 @@ class UserSearchFilters:
     profession_name: str | None
     city_name: str | None
     search_text_query: str | None
+    service_title_query: str | None = None
 
     @property
     def has_geo(self) -> bool:
@@ -102,6 +114,53 @@ class UserSearchFilters:
             or self.remote_only
         )
 
+
+
+    def history_snapshot(self, country_name: str | None, profession_names: list[str], *, page: int = 0) -> dict | None:
+        city_id = self.city_id if not self.without_location else None
+        country_id = self.country_id if not self.without_location else None
+        use_city_center = self.has_geo and not self.without_location
+        if use_city_center and city_id is None:
+            return None
+        if not (
+            self.category_name or self.profession_name or self.service_title_query
+            or self.city_name or (self.country_wide and country_name)
+        ):
+            return None
+        filters = {
+            "category_id": str(self.category_id) if self.category_id else None,
+            "profession_id": str(self.profession_id) if self.profession_id else None,
+            "selected_profession_ids": sorted({str(item) for item in self.profession_ids}),
+            "city_id": str(city_id) if city_id else None,
+            "country_id": str(country_id) if country_id else None,
+            "location_state": "city" if city_id or self.country_wide else "without",
+            "country_wide": self.country_wide,
+            "use_city_center": use_city_center,
+            "radius_km": min(100.0, max(0.0, self.radius_km)),
+            "sort_by": self.sort_by,
+            "work_format": self.work_format,
+            "language_code": self.language_code,
+            "rating_min": self.rating_min,
+            "verified_only": self.verified_only,
+            "available_only": self.available_only,
+            "premium_only": self.premium_only,
+        }
+        if self.service_title_query:
+            filters["service_title_query"] = self.service_title_query
+        key = sha256(json.dumps(filters, sort_keys=True).encode()).hexdigest()
+        return {
+            "key": key,
+            "filters": {
+                **filters,
+                "category_name": self.category_name,
+                "profession_name": self.profession_name,
+                "selected_profession_names": list(profession_names),
+                "city_name": self.city_name if city_id else None,
+                "country_name": country_name if country_id else None,
+            },
+            "source": self.search_text_query,
+            "page": page,
+        }
 
 
 @dataclass(frozen=True)
@@ -524,6 +583,40 @@ class UserSearchService:
             result=result,
         )
 
+    async def restore_history(
+        self, *, platform_user_id: int | str, event_id: UUID | None, fallback_language: str | None,
+    ) -> UserSearchAction:
+        actor = await self.require_registered_actor(
+            platform_user_id=platform_user_id, fallback_language=fallback_language,
+        )
+        selection = {"limit": 1} if event_id is None else {"event_id": event_id}
+        items = await self.geo_search.list_recent_search_history(
+            tenant_id=actor.tenant_id, user_id=actor.user_id, **selection,
+        )
+        if not items:
+            raise UserSearchSelectionError("Search history entry not found.")
+
+        entry = items[0]
+        filters = dict(entry["filters"])
+        filters.setdefault("service_title_query", None)
+        use_city_center = filters.pop("use_city_center")
+        city_id = self.parse_optional_id(filters["city_id"], field="city")
+        country_id = self.parse_optional_id(filters["country_id"], field="country")
+        filters.update(latitude=None, longitude=None, search_text_query=entry.get("source"),
+                       resume_page=self.parse_nonnegative_int(entry.get("page", 0), field="results page"))
+        if city_id is not None:
+            city = await self.repository.get_active_city(city_id)
+            if city is None or (country_id is not None and city.country_id != country_id):
+                raise UserSearchSelectionError("Search history city is no longer available.")
+            if use_city_center:
+                if city.latitude is None or city.longitude is None:
+                    raise UserSearchSelectionError("Search history city has no coordinates.")
+                filters.update(latitude=float(city.latitude), longitude=float(city.longitude))
+        if country_id is not None and await self.repository.get_active_country(country_id) is None:
+            raise UserSearchSelectionError("Search history country is no longer available.")
+
+        return UserSearchAction(actor=actor, result=filters)
+
     async def open_location_filter(
         self,
         *,
@@ -604,6 +697,16 @@ class UserSearchService:
 
         return actor
 
+    async def suggest_professions(
+        self, *, platform_user_id: int, terms: tuple[str, ...], fallback_language: str,
+    ) -> UserSearchAction:
+        actor = await self.resolve_actor(platform_user_id=platform_user_id, fallback_language=fallback_language)
+        for term in terms:
+            options = await self.text_search.search_profession_options(term, language=actor.language, limit=5)
+            if options:
+                return UserSearchAction(actor=actor, result=options)
+        return UserSearchAction(actor=actor, result=())
+
     async def search_text(
         self,
         *,
@@ -638,6 +741,20 @@ class UserSearchService:
             language=actor.language,
             limit=max(1, int(limit)),
         )
+
+        if actor.tenant_id is not None and (not result.professions or result.task_code):
+            parsed = result.parsed_query
+            titles = (parsed.original_query, parsed.profession_query) if parsed.unresolved_city else (parsed.profession_query,)
+            for title in dict.fromkeys(titles):
+                if not title:
+                    continue
+                matches = await self.search_repository.search_professional_cabinets(
+                    SpecialistSearchFilters(service_title_query=title, limit=1),
+                    tenant_id=actor.tenant_id,
+                )
+                if matches:
+                    result = replace(result, service_title_query=title)
+                    break
 
         return UserSearchAction(
             actor=actor,
@@ -730,7 +847,7 @@ class UserSearchService:
             str | None
         ) = None,
         source: str = "search_results",
-    ) -> UserSearchAction:
+    ) -> UserSearchCardAction:
         actor = await (
             self.require_registered_actor(
                 platform_user_id=(
@@ -794,10 +911,7 @@ class UserSearchService:
             )
         )
 
-        return UserSearchAction(
-            actor=actor,
-            result=result,
-        )
+        return await self._card_with_bookmark(actor, result)
 
     async def get_selected_card(
         self,
@@ -810,7 +924,7 @@ class UserSearchService:
         fallback_language: (
             str | None
         ) = None,
-    ) -> UserSearchAction:
+    ) -> UserSearchCardAction:
         actor = await (
             self.require_registered_actor(
                 platform_user_id=(
@@ -839,13 +953,23 @@ class UserSearchService:
                 ),
                 requester_user_id=actor.user_id,
                 language=actor.language,
+                include_portfolio=True,
             )
         )
 
-        return UserSearchAction(
-            actor=actor,
-            result=result,
+        return await self._card_with_bookmark(actor, result)
+
+    async def _card_with_bookmark(
+        self, actor: UserSearchActor, card: SpecialistPublicCard | None,
+    ) -> UserSearchCardAction:
+        if card is None:
+            return UserSearchCardAction(actor=actor, result=None, is_saved=False)
+
+        cabinet_id = card.professional_cabinet_id
+        saved = await self.favorites.list_saved_professional_cabinet_ids(
+            tenant_id=actor.tenant_id, user_id=actor.user_id, professional_cabinet_ids=[cabinet_id],
         )
+        return UserSearchCardAction(actor=actor, result=card, is_saved=cabinet_id in saved)
 
     @classmethod
     def build_filters(
@@ -918,11 +1042,9 @@ class UserSearchService:
             or work_format == "remote"
         )
 
-        if (
-            city_id is None
-            and not has_geo
-            and not without_location
-        ):
+        country_id = cls.parse_optional_id(data.get("country_id"), field="country")
+        country_wide = bool(data.get("country_wide") and country_id and not without_location)
+        if city_id is None and not has_geo and not without_location and not country_wide:
             location_state = "without"
 
         return UserSearchFilters(
@@ -940,12 +1062,7 @@ class UserSearchService:
             ),
             profession_ids=profession_ids,
             city_id=city_id,
-            country_id=(
-                cls.parse_optional_id(
-                    data.get("country_id"),
-                    field="country",
-                )
-            ),
+            country_id=country_id,
             latitude=latitude,
             longitude=longitude,
             radius_km=(
@@ -954,9 +1071,7 @@ class UserSearchService:
                 else float(default_radius_km)
             ),
             location_state=location_state,
-            country_wide=bool(
-                data.get("country_wide")
-            ),
+            country_wide=country_wide,
             language_code=(
                 data.get("language_code")
             ),
@@ -985,6 +1100,7 @@ class UserSearchService:
             search_text_query=(
                 data.get("search_text_query")
             ),
+            service_title_query=(data.get("service_title_query") or "").strip() or None,
         )
 
     async def _execute_search(
@@ -1033,7 +1149,10 @@ class UserSearchService:
             "sort_by": filters.sort_by,
         }
 
-        if filters.remote_only:
+        if filters.service_title_query:
+            common["service_title_query"] = filters.service_title_query
+
+        if filters.without_location:
             return await (
                 self.geo_search
                 .search_without_location(
@@ -1056,6 +1175,9 @@ class UserSearchService:
                     **common,
                 )
             )
+
+        if filters.country_wide:
+            return await self.geo_search.search_without_location(country_id=filters.country_id, **common)
 
         if filters.city_id is not None:
             return await (
@@ -1085,6 +1207,7 @@ class UserSearchService:
             str | None
         ) = None,
         page_size: int = 5,
+        include_published_service: bool = False,
         default_radius_km: (
             int | float
         ) = 25,
@@ -1109,6 +1232,7 @@ class UserSearchService:
                 data=data,
                 page=page,
                 page_size=page_size,
+                include_published_service=include_published_service,
                 default_radius_km=(
                     default_radius_km
                 ),
@@ -1164,6 +1288,7 @@ class UserSearchService:
             int | float
         ),
         platform: str = "telegram",
+        include_published_service: bool = False,
     ) -> UserSearchPage:
         parsed_page = (
             self.parse_nonnegative_int(
@@ -1215,6 +1340,9 @@ class UserSearchService:
             )
 
         total_count = len(total_results)
+        if parsed_page and not results:
+            parsed_page = (total_count - 1) // normalized_page_size if total_count else 0
+            results = total_results[parsed_page * normalized_page_size:]
         visible_results = tuple(
             results[:normalized_page_size]
         )
@@ -1229,6 +1357,23 @@ class UserSearchService:
             for result in visible_results
             if result.professional_cabinet
         ]
+
+        if include_published_service and cabinet_ids:
+            point = (
+                (filters.latitude, filters.longitude)
+                if filters.has_geo and not filters.country_wide and not filters.without_location
+                else None
+            )
+            offers = await self.search_repository.get_search_result_services(
+                tenant_id=actor.tenant_id, cabinet_ids=cabinet_ids,
+                service_title=filters.service_title_query, work_format=filters.work_format,
+                **({"client_point": point} if point is not None else {}),
+            )
+            visible_results = tuple(
+                replace(result, published_service=offers.get(result.professional_cabinet.id))
+                if result.professional_cabinet else result
+                for result in visible_results
+            )
 
         saved_ids: set[UUID] = set()
 
@@ -1292,9 +1437,10 @@ class UserSearchService:
                         filters.profession_name
                     ),
                     city_name=filters.city_name,
-                    search_text_query=(
-                        filters.search_text_query
-                    ),
+                    search_text_query=filters.search_text_query,
+                    history=filters.history_snapshot(
+                        data.get("country_name"), data.get("selected_profession_names") or [], page=parsed_page,
+                    ) if platform == "telegram" else None,
                 ),
                 platform=platform,
             )

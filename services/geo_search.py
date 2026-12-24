@@ -1,3 +1,4 @@
+from services.specialist_service_delivery import ServiceDelivery, read_service_delivery
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from uuid import UUID
@@ -7,7 +8,9 @@ from database.models import (
     Specialist,
 )
 from database.repositories.event import EventRepository
+from database.repositories.portfolio import PortfolioRepository
 from database.repositories.search import (
+    PublishedSpecialistService,
     SpecialistSearchFilters,
     SpecialistSearchRepository,
 )
@@ -34,6 +37,7 @@ class SpecialistSearchResult:
     languages: list[str] = field(
         default_factory=list
     )
+    published_service: PublishedSpecialistService | None = None
 
 
 @dataclass
@@ -50,6 +54,7 @@ class SpecialistPublicCard:
     profession_name: str | None = None
     work_format: str | None = None
     service_titles: list[str] = field(default_factory=list)
+    service_deliveries: list[tuple[str, ServiceDelivery]] = field(default_factory=list)
     skill_names: list[str] = field(default_factory=list)
     languages: list[str] = field(default_factory=list)
     rating: float = 0.0
@@ -64,6 +69,10 @@ class SpecialistPublicCard:
     )
     is_premium: bool = False
     distance_km: float | None = None
+    has_portfolio: bool = False
+    is_promoted: bool = False
+    profession_id: UUID | None = None
+    published_services: list[PublishedSpecialistService] = field(default_factory=list)
 
 @dataclass(frozen=True)
 class SearchResultsViewedEvent:
@@ -82,6 +91,7 @@ class SearchResultsViewedEvent:
     profession_name: str | None
     city_name: str | None
     search_text_query: str | None
+    history: dict | None = None
 
 @dataclass(frozen=True)
 class EmptySearchEvent:
@@ -121,23 +131,13 @@ class GeoSearchService:
         self.events = EventRepository(repository.session)
 
     async def list_recent_search_history(
-        self,
-        *,
-        tenant_id: UUID,
-        user_id: UUID,
-        limit: int = 5,
+        self, *, tenant_id: UUID, user_id: UUID, limit: int = 5, event_id: UUID | None = None,
     ) -> list[dict]:
-        events = await (
-            self.repository
-            .list_recent_search_events(
-                tenant_id=tenant_id,
-                user_id=user_id,
-                limit=limit,
-            )
+        events = await self.repository.list_recent_search_events(
+            tenant_id=tenant_id, user_id=user_id, limit=limit, event_id=event_id,
         )
-
         return [
-            dict(event.payload or {})
+            {"id": str(event.id), **event.payload["history"]}
             for event in events
         ]
 
@@ -270,9 +270,8 @@ class GeoSearchService:
                     "category_name": event.category_name,
                     "profession_name": event.profession_name,
                     "city_name": event.city_name,
-                    "search_text_query": (
-                        event.search_text_query
-                    ),
+                    "search_text_query": event.search_text_query,
+                    **({"history": event.history} if event.history else {}),
                 },
                 platform=platform,
             )
@@ -337,6 +336,7 @@ class GeoSearchService:
                 distance_km=event.distance_km,
                 log_event=False,
                 language=language,
+                include_portfolio=True,
             )
 
             if not card:
@@ -672,6 +672,7 @@ class GeoSearchService:
         distance_km: float | None = None,
         log_event: bool = False,
         language: str = "ru",
+        include_portfolio: bool = False,
     ) -> SpecialistPublicCard | None:
         context = await (
             self.repository
@@ -717,16 +718,14 @@ class GeoSearchService:
                 language,
             )
         )
-        service_titles = await (
-            self.repository
-            .get_public_service_titles(
-                specialist.id,
-                professional_cabinet_id=(
-                    cabinet.id
-                ),
-                limit=5,
-            )
+        services = await self.repository.get_public_service_details(
+            specialist.id, professional_cabinet_id=cabinet.id, tenant_id=effective_tenant_id, limit=5,
         )
+        service_titles = [service.title for service in services]
+        service_deliveries = [
+            (service.title, delivery) for service in services
+            if (delivery := read_service_delivery(service.extra_metadata)) is not None
+        ]
         skill_names = await (
             self.repository
             .get_public_skill_names_for_cabinet(
@@ -768,7 +767,16 @@ class GeoSearchService:
                 specialist_id=specialist.id,
             )
 
+        has_portfolio = False
+        if include_portfolio:
+            items = await PortfolioRepository(self.repository.session).list_active_items(
+                tenant_id=effective_tenant_id, specialist_id=specialist.id,
+                professional_cabinet_id=cabinet.id, limit=1,
+            )
+            has_portfolio = bool(items)
+
         return SpecialistPublicCard(
+            has_portfolio=has_portfolio,
             specialist_id=specialist.id,
             professional_cabinet_id=cabinet.id,
             display_name=specialist.display_name,
@@ -794,6 +802,8 @@ class GeoSearchService:
             profession_name=profession_name,
             work_format=cabinet.work_format,
             service_titles=service_titles,
+            service_deliveries=service_deliveries,
+            published_services=services,
             skill_names=skill_names,
             is_verified=bool(
                 specialist.is_verified
@@ -812,7 +822,9 @@ class GeoSearchService:
                 "premium"
                 in cabinet_promotion_types
             ),
-            distance_km=distance_km,
+            distance_km=None if cabinet.work_format == "remote" else distance_km,
+            is_promoted=bool(cabinet_promotion_types),
+            profession_id=cabinet.profession_id,
             city_name=city_name,
             country_name=country_name,
         )
@@ -838,6 +850,7 @@ class GeoSearchService:
         tenant_id: UUID,
         log_event: bool = False,
         interface_language: str = "ru",
+        service_title_query: str | None = None,
     ) -> list[SpecialistSearchResult]:
         filters = SpecialistSearchFilters(
             city_id=city_id,
@@ -845,6 +858,7 @@ class GeoSearchService:
             country_id=country_id,
             profession_id=profession_id,
             profession_ids=profession_ids,
+            service_title_query=service_title_query,
             language_code=language_code,
             verified_only=verified_only,
             premium_only=premium_only,
@@ -861,6 +875,7 @@ class GeoSearchService:
             country_id=country_id,
             profession_id=profession_id,
             profession_ids=profession_ids,
+            service_title_query=service_title_query,
             language_code=language_code,
             verified_only=verified_only,
             premium_only=premium_only,
@@ -973,6 +988,7 @@ class GeoSearchService:
     async def search_without_location(
         self,
         *,
+        country_id: UUID | None = None,
         sort_by: str = "relevance",
         category_id: UUID | None = None,
         profession_id: UUID | None = None,
@@ -989,11 +1005,13 @@ class GeoSearchService:
         tenant_id: UUID,
         log_event: bool = False,
         interface_language: str = "ru",
+        service_title_query: str | None = None,
     ) -> list[SpecialistSearchResult]:
         filters = SpecialistSearchFilters(
             category_id=category_id,
             profession_id=profession_id,
             profession_ids=profession_ids,
+            service_title_query=service_title_query,
             language_code=language_code,
             verified_only=verified_only,
             premium_only=premium_only,
@@ -1003,6 +1021,7 @@ class GeoSearchService:
             limit=limit,
             offset=offset,
             sort_by="relevance" if sort_by == "distance" else sort_by,
+            country_id=country_id,
         )
 
         cabinet_rows = await (
@@ -1114,6 +1133,7 @@ class GeoSearchService:
         tenant_id: UUID,
         log_event: bool = False,
         interface_language: str = "ru",
+        service_title_query: str | None = None,
     ) -> list[SpecialistSearchResult]:
         filters = SpecialistSearchFilters(
             latitude=latitude,
@@ -1123,6 +1143,7 @@ class GeoSearchService:
             category_id=category_id,
             profession_id=profession_id,
             profession_ids=profession_ids,
+            service_title_query=service_title_query,
             language_code=language_code,
             verified_only=verified_only,
             premium_only=premium_only,
@@ -1146,6 +1167,7 @@ class GeoSearchService:
             category_id=category_id,
             profession_id=profession_id,
             profession_ids=profession_ids,
+            service_title_query=service_title_query,
             language_code=language_code,
             verified_only=verified_only,
             premium_only=premium_only,
@@ -1153,6 +1175,7 @@ class GeoSearchService:
             rating_min=rating_min,
             work_format=work_format,
                 limit=200,
+                sort_by=filters.sort_by,
             )
         )
 
@@ -1213,9 +1236,10 @@ class GeoSearchService:
         if filters.sort_by == "distance":
             results.sort(
                 key=lambda item: (
+                    item.distance_km is None,
+                    item.distance_km or 0.0,
                     -int(bool(item.is_premium)),
                     -float(item.promotion_priority or 0),
-                    item.distance_km if item.distance_km is not None else 999999,
                     -float(item.rating or 0),
                     -int(bool(item.specialist.is_verified)),
                     -int(item.reviews_count or 0),

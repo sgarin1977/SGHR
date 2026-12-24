@@ -21,9 +21,10 @@ from services.api_platform_principal import ApiPlatformPrincipal, ApiPlatformPri
 from services.api_rate_limits import ApiRequestRateLimitExceededError
 from services.geo_provider import GeoProviderError
 from services.marketplace_rental_geography import (
-    MarketplaceRentalLocationService, RentalCityCandidate, RentalLocationItem,
+    MarketplaceRentalLocationService, RentalCityAlternative, RentalCityCandidate, RentalLocationItem,
 )
 from services.marketplace_rental_publication import (
+    MarketplaceRentalPhotoService, RENTAL_PHOTO_TYPES, RentalPhotoLink,
     MarketplaceRentalPublicationService, PublishedRentalListing, RentalPublicationAccessError,
     OwnedRentalListingConflict, OwnedRentalListingNotFound, RentalListingEditFields,
     RentalPublicationForm, RentalPublicationValidationError,
@@ -32,6 +33,9 @@ from services.marketplace_rental_search import (
     MarketplaceRentalSearchService, RentalListingDetail, RentalSearchAccessError, RentalSearchFilters,
     OwnedRentalListingItem, RentalListingLanguage, RentalSearchItem, RentalSearchValidationError,
 )
+
+
+from services.portfolio_storage import PHOTO_MAX_SIZE, PortfolioFileValidationError, PortfolioStorageError
 
 
 class RentalSearchQuery(RentalSearchFilters):
@@ -378,6 +382,33 @@ class RentalCityDiscoveryQuery(BaseModel):
     language: Literal["de", "en", "nl", "pl", "pt", "ru", "uk"]
 
 
+class RentalCityAlternativesResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    data: tuple[RentalCityAlternative, ...]
+    meta: dict
+    request_id: str
+
+
+@bot_router.get("/city-alternatives", response_model=RentalCityAlternativesResponse)
+async def find_bot_rental_city_alternatives(
+    request: Request,
+    response: Response,
+    principal: Annotated[ApiPlatformPrincipal, Depends(require_rental_bot_principal)],
+    query: Annotated[RentalCityDiscoveryQuery, Query()],
+    service: Annotated[MarketplaceRentalLocationService, Depends(get_rental_location_service)],
+):
+    try:
+        data = await service.city_alternatives(principal=principal, **query.model_dump())
+    except PermissionError:
+        raise invalid_token_error() from None
+    except SQLAlchemyError:
+        raise ApiHttpError(
+            status_code=503, code="service_unavailable", message="City search is unavailable.",
+        ) from None
+    response.headers["Cache-Control"] = "private, no-store"
+    return success_envelope(data=data, request_id=request.state.request_id)
+
+
 class RentalCitySelection(RentalCityDiscoveryQuery):
     key: str = Field(pattern=r"^(node|way|relation):[0-9]{1,20}$")
 
@@ -440,13 +471,13 @@ class RentalListingDetailResponse(BaseModel):
     request_id: str
 
 
-async def read_rental_listing(request, response, principal, listing_id, service):
-    if request.query_params:
+async def read_rental_listing(request, response, principal, listing_id, service, language):
+    if set(request.query_params) - {"language"} or len(request.query_params.multi_items()) > 1:
         raise ApiHttpError(
-            status_code=422, code="validation_error", message="Rental listing does not use query parameters.",
+            status_code=422, code="validation_error", message="Rental listing query is invalid.",
         )
     try:
-        item = await service.read_listing(principal=principal, listing_id=listing_id)
+        item = await service.read_listing(principal=principal, listing_id=listing_id, language=language)
     except RentalSearchAccessError:
         raise invalid_token_error() from None
     if item is None:
@@ -462,8 +493,9 @@ async def get_rental_listing(
     response: Response,
     principal: Annotated[ApiPlatformPrincipal, Depends(require_marketplace_principal)],
     service: Annotated[MarketplaceRentalSearchService, Depends(get_rental_search_service)],
+    language: RentalListingLanguage | None = None,
 ):
-    return await read_rental_listing(request, response, principal, listing_id, service)
+    return await read_rental_listing(request, response, principal, listing_id, service, language)
 
 
 @bot_router.get("/details/{listing_id}", response_model=RentalListingDetailResponse)
@@ -473,5 +505,111 @@ async def get_bot_rental_listing(
     response: Response,
     principal: Annotated[ApiPlatformPrincipal, Depends(require_rental_bot_principal)],
     service: Annotated[MarketplaceRentalSearchService, Depends(get_rental_search_service)],
+    language: RentalListingLanguage | None = None,
 ):
-    return await read_rental_listing(request, response, principal, listing_id, service)
+    return await read_rental_listing(request, response, principal, listing_id, service, language)
+
+class RentalPhotoResponse(BaseModel):
+    data: RentalPhotoLink
+    meta: dict
+    request_id: str
+
+
+def get_rental_photo_service(session=Depends(get_api_session)):
+    return MarketplaceRentalPhotoService(session)
+
+
+PhotoService = Annotated[MarketplaceRentalPhotoService, Depends(get_rental_photo_service)]
+PhotoVersion = Annotated[int, Query(ge=1, lt=2**63 - 1)]
+PhotoPrincipal = Annotated[ApiPlatformPrincipal, Depends(require_marketplace_principal)]
+BotPhotoPrincipal = Annotated[ApiPlatformPrincipal, Depends(require_rental_bot_principal)]
+
+
+async def rental_photo_action(request, response, operation):
+    try:
+        value = await operation
+    except RentalPublicationAccessError:
+        raise invalid_token_error() from None
+    except OwnedRentalListingNotFound:
+        raise ApiHttpError(status_code=404, code="not_found", message="Rental photo or listing not found.") from None
+    except OwnedRentalListingConflict:
+        raise ApiHttpError(status_code=409, code="version_conflict", message="Rental listing changed.") from None
+    except (PortfolioFileValidationError, RentalPublicationValidationError):
+        raise ApiHttpError(status_code=422, code="validation_error", message="Invalid rental photo.") from None
+    except (PortfolioStorageError, ApiPlatformPrincipalOperationError, SQLAlchemyError):
+        raise ApiHttpError(status_code=503, code="service_unavailable", message="Rental photo is unavailable.") from None
+    response.headers["Cache-Control"] = "private, no-store"
+    return success_envelope(data=value, request_id=request.state.request_id)
+
+
+async def upload_rental_photo(request, response, principal, listing_id, expected_row_version, service):
+    if set(request.query_params) != {"expected_row_version"} or len(request.query_params.multi_items()) != 1:
+        raise ApiHttpError(status_code=422, code="validation_error", message="Invalid photo query.")
+    mime_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if mime_type not in RENTAL_PHOTO_TYPES:
+        raise ApiHttpError(status_code=415, code="unsupported_photo_type", message="Choose JPG, PNG or WEBP.")
+    content = bytearray()
+    async for chunk in request.stream():
+        if len(chunk) > PHOTO_MAX_SIZE - len(content):
+            raise ApiHttpError(status_code=413, code="photo_too_large", message="Rental photo exceeds 10 MiB.")
+        content.extend(chunk)
+    return await rental_photo_action(request, response, service.replace(
+        principal=principal, listing_id=listing_id, expected_row_version=expected_row_version,
+        mime_type=mime_type, content=bytes(content),
+    ))
+
+
+@router.get("/{listing_id}/photo", response_model=RentalPhotoResponse)
+async def get_rental_photo(
+    listing_id: UUID, request: Request, response: Response, principal: PhotoPrincipal, service: PhotoService,
+):
+    return await rental_photo_action(request, response, service.read(principal=principal, listing_id=listing_id))
+
+
+@bot_router.get("/details/{listing_id}/photo", response_model=RentalPhotoResponse)
+async def get_bot_rental_photo(
+    listing_id: UUID, request: Request, response: Response, principal: BotPhotoPrincipal, service: PhotoService,
+):
+    return await rental_photo_action(request, response, service.read(principal=principal, listing_id=listing_id))
+
+
+@bot_router.get("/details/{listing_id}/photo-content")
+async def get_bot_rental_photo_content(listing_id: UUID, principal: BotPhotoPrincipal, service: PhotoService):
+    try:
+        content, mime = await service.read_content(principal=principal, listing_id=listing_id)
+    except RentalPublicationAccessError:
+        raise invalid_token_error() from None
+    except OwnedRentalListingNotFound:
+        raise ApiHttpError(status_code=404, code="not_found", message="Rental photo not found.") from None
+    except (PortfolioStorageError, SQLAlchemyError):
+        raise ApiHttpError(status_code=503, code="service_unavailable", message="Rental photo is unavailable.") from None
+    return Response(content, media_type=mime, headers={"Cache-Control": "private, no-store"})
+
+
+@router.put("/{listing_id}/photo", response_model=RentalPublicationResponse, openapi_extra={
+    "requestBody": {"required": True, "content": {
+        mime: {"schema": {"type": "string", "format": "binary"}} for mime in RENTAL_PHOTO_TYPES
+    }},
+})
+async def put_rental_photo(
+    listing_id: UUID, expected_row_version: PhotoVersion, request: Request, response: Response,
+    principal: PhotoPrincipal, service: PhotoService,
+):
+    return await upload_rental_photo(request, response, principal, listing_id, expected_row_version, service)
+
+
+@bot_router.put("/mine/{listing_id}/photo", response_model=RentalPublicationResponse)
+async def put_bot_rental_photo(
+    listing_id: UUID, expected_row_version: PhotoVersion, request: Request, response: Response,
+    principal: BotPhotoPrincipal, service: PhotoService,
+):
+    return await upload_rental_photo(request, response, principal, listing_id, expected_row_version, service)
+
+
+# MARKETPLACE_CITY_COUNTRY_ALTERNATIVES_V1
+
+# MARKETPLACE_RENTAL_PHOTO_API_V1
+
+# MARKETPLACE_RENTAL_TELEGRAM_PHOTO_DISPLAY_V1
+
+# MARKETPLACE_RENTAL_CARD_LANGUAGE_V1

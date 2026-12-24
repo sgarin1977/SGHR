@@ -296,6 +296,7 @@ class PortfolioRepository:
         tenant_id: UUID,
         specialist_id: UUID,
         professional_cabinet_id: UUID | None = None,
+        limit: int | None = None,
     ) -> list[tuple[SpecialistPortfolioItem, FileStorageObject]]:
         filters = [
             SpecialistPortfolioItem.tenant_id
@@ -314,7 +315,7 @@ class PortfolioRepository:
                 == professional_cabinet_id
             )
 
-        result = await self.session.execute(
+        statement = (
             select(
                 SpecialistPortfolioItem,
                 FileStorageObject,
@@ -330,6 +331,9 @@ class PortfolioRepository:
             )
         )
 
+        if limit is not None:
+            statement = statement.limit(limit)
+        result = await self.session.execute(statement)
         return list(result.tuples().all())
 
     async def list_pending_items(

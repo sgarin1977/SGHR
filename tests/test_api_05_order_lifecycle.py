@@ -2590,3 +2590,170 @@ async def test_user_order_create_commits_order_and_idempotency_response_atomical
     ]
     assert len(chat_calls) == 1
     assert chat_calls[0]["commit"] is False
+
+
+@pytest.mark.asyncio
+async def test_service_order_creation_locks_the_exact_tenant_thread():
+    from unittest.mock import AsyncMock
+    from sqlalchemy.dialects import postgresql
+    from database.repositories.contact import ContactChatRepository
+
+    session = SimpleNamespace(execute=AsyncMock(return_value=SimpleNamespace(scalar_one_or_none=lambda: None)))
+    tenant, actor, thread = uuid4(), uuid4(), uuid4()
+    repository = ContactChatRepository(session)
+    await repository.get_thread_for_user(thread_id=thread, user_id=actor, tenant_id=tenant, for_update=True)
+    compiled = session.execute.await_args.args[0].compile(dialect=postgresql.dialect())
+    assert "FOR UPDATE" in str(compiled)
+    assert {tenant, actor, thread} <= set(compiled.params.values())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("existing", [False, True])
+async def test_telegram_proposal_uses_one_order_and_only_publishes_a_new_proposal(existing):
+    from decimal import Decimal
+    from unittest.mock import AsyncMock
+    from services.telegram_dialog_orders import TelegramDialogOrdersService, TelegramOrderTerms
+
+    tenant, actor, partner, thread_id, request, order_id = (uuid4() for _ in range(6))
+    session = SimpleNamespace(commit=AsyncMock())
+    service = object.__new__(TelegramDialogOrdersService)
+    service.session = session
+    service.settings = SimpleNamespace(get_context=AsyncMock(return_value=SimpleNamespace(tenant_id=tenant, user_id=actor)))
+    thread = SimpleNamespace(context_id=request)
+    service._participants = AsyncMock(return_value=(thread, object(), partner))
+    current = SimpleNamespace(id=order_id, thread_id=thread_id, status="draft") if existing else None
+    service.repository = SimpleNamespace(find_open_service_order=AsyncMock(return_value=current))
+    save = AsyncMock(return_value=SimpleNamespace(order_id=order_id, thread_id=thread_id, status="draft"))
+    service.chats = SimpleNamespace(create_service_order_draft_from_thread=save)
+
+    terms = TelegramOrderTerms("  Монтаж ", Decimal("25.50"), "eur", "  Узгодимо ")
+    result = await service.propose(platform_user_id=42, thread_id=thread_id, terms=terms)
+    assert result.order_id == order_id and result.other_user_id == partner
+    assert result.changed is not existing
+    assert service._participants.await_args.kwargs == {"for_update": True}
+    if existing:
+        save.assert_not_awaited()
+        session.commit.assert_not_awaited()
+    else:
+        save.assert_awaited_once_with(
+            thread_id=thread_id, actor_user_id=actor, tenant_id=tenant, description="Монтаж",
+            schedule_text="Узгодимо", start_at=None, end_at=None, agreed_amount=Decimal("25.50"),
+            currency="EUR", commit=False, dialog_cabinet=True,
+        )
+        session.commit.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["recipient", "stale", "sender", "repeat"])
+async def test_telegram_confirmation_accepts_only_other_partys_current_terms(case):
+    from unittest.mock import AsyncMock
+    from services.contact_chat import ContactChatError
+    from services.telegram_dialog_orders import TelegramDialogOrdersService, TelegramOrderTermsChanged, order_terms_revision
+
+    tenant, client, specialist, thread_id, request, cabinet, order_id = (uuid4() for _ in range(7))
+    actor = SimpleNamespace(tenant_id=tenant, user_id=specialist)
+    session = SimpleNamespace(commit=AsyncMock())
+    service = object.__new__(TelegramDialogOrdersService)
+    service.session = session
+    service.settings = SimpleNamespace(get_context=AsyncMock(return_value=actor))
+    thread = SimpleNamespace(professional_cabinet_id=cabinet, client_user_id=client, context_id=request)
+    service._participants = AsyncMock(return_value=(thread, SimpleNamespace(user_id=specialist), client))
+    order = SimpleNamespace(
+        id=order_id, thread_id=thread_id, contact_request_id=request, professional_cabinet_id=cabinet,
+        client_user_id=client, specialist_user_id=specialist, created_by=specialist if case == "sender" else client,
+        status="confirmed" if case == "repeat" else "draft", confirmed_by=specialist if case == "repeat" else None,
+        updated_at=datetime(2026, 12, 18, 10, 0, tzinfo=UTC),
+    )
+    service.repository = SimpleNamespace(get_service_order_for_update=AsyncMock(return_value=order))
+    save = AsyncMock(return_value=SimpleNamespace(order_id=order_id, thread_id=thread_id, status="confirmed"))
+    service.chats = SimpleNamespace(confirm_service_order=save)
+
+    kwargs = dict(platform_user_id=42, order_id=order_id,
+                  revision="old" if case == "stale" else order_terms_revision(order))
+    if case in {"stale", "sender"}:
+        with pytest.raises(TelegramOrderTermsChanged if case == "stale" else ContactChatError):
+            await service.confirm(**kwargs)
+    else:
+        result = await service.confirm(**kwargs)
+        assert result.status == "confirmed" and result.changed is (case == "recipient")
+    if case == "recipient":
+        save.assert_awaited_once_with(
+            order_id=order_id, actor_user_id=specialist, tenant_id=tenant, commit=False, dialog_cabinet=True,
+        )
+        session.commit.assert_awaited_once()
+    else:
+        save.assert_not_awaited()
+        session.commit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_reproposal_reopens_same_order_and_only_other_side_can_confirm():
+    from decimal import Decimal
+    from unittest.mock import AsyncMock, Mock
+    from database.repositories.contact import ContactChatRepository, current_order_proposer
+
+    tenant, client, specialist, order_id, thread_id, request_id = (uuid4() for _ in range(6))
+    order = SimpleNamespace(
+        id=order_id, thread_id=thread_id, contact_request_id=request_id, status="confirmed",
+        client_user_id=client, specialist_user_id=specialist, created_by=client, confirmed_by=specialist,
+        confirmed_at=datetime(2026, 12, 18, 10, tzinfo=UTC), start_at=datetime(2026, 12, 20, 9, tzinfo=UTC),
+        end_at=datetime(2026, 12, 20, 10, tzinfo=UTC), extra_metadata={"schedule_text": "Ранок"},
+    )
+    session = SimpleNamespace(add=Mock(), commit=AsyncMock())
+    repo = ContactChatRepository(session)
+    repo.get_service_order_for_update = AsyncMock(return_value=order)
+    result = await repo.update_service_order_draft(
+        tenant_id=tenant, actor_user_id=specialist, order_id=order_id,
+        description="Нові умови", start_at=None, end_at=None, agreed_amount=Decimal("50.00"),
+        currency="EUR", repropose=True, keep_schedule=True, commit=False,
+    )
+    assert result.id == order_id and result.status == "draft"
+    assert result.created_by == client and result.confirmed_by is None and result.confirmed_at is None
+    assert result.start_at.hour == 9 and result.extra_metadata["schedule_text"] == "Ранок"
+    assert current_order_proposer(result) == specialist
+    assert session.add.call_args.args[0].event_type == "service_order_reproposed"
+    session.commit.assert_not_awaited()
+
+    with pytest.raises(ValueError, match="other side"):
+        await repo.confirm_service_order(order_id=order_id, actor_user_id=specialist, tenant_id=tenant)
+    confirmed = await repo.confirm_service_order(order_id=order_id, actor_user_id=client, tenant_id=tenant)
+    assert confirmed.status == "confirmed" and confirmed.confirmed_by == client
+    assert session.add.call_args.args[0].event_type == "service_order_confirmed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["stale_change", "identical_retry", "reproposal"])
+async def test_revision_blocks_stale_writes_and_keeps_repeated_revision_idempotent(case):
+    from decimal import Decimal
+    from unittest.mock import AsyncMock
+    from services.telegram_dialog_orders import (
+        TelegramDialogOrdersService, TelegramOrderTerms, TelegramOrderTermsChanged, order_terms_revision,
+    )
+
+    tenant, actor, other, order_id, thread = (uuid4() for _ in range(5))
+    session = SimpleNamespace(commit=AsyncMock())
+    service = object.__new__(TelegramDialogOrdersService)
+    service.session = session
+    service.settings = SimpleNamespace(get_context=AsyncMock(return_value=SimpleNamespace(tenant_id=tenant, user_id=actor)))
+    order = SimpleNamespace(
+        id=order_id, thread_id=thread, status="confirmed", description="Монтаж", agreed_amount=Decimal("25"),
+        currency="EUR", created_by=actor, updated_at=datetime(2026, 12, 18, 10, tzinfo=UTC),
+    )
+    service._locked_order = AsyncMock(return_value=(order, other))
+    update = AsyncMock(return_value=SimpleNamespace(id=order_id, thread_id=thread, status="draft"))
+    service.repository = SimpleNamespace(update_service_order_draft=update)
+    terms = TelegramOrderTerms("Монтаж", Decimal("25" if case == "identical_retry" else "35"), "EUR")
+    kwargs = dict(platform_user_id=42, order_id=order_id, terms=terms, keep_schedule=True,
+                  revision=order_terms_revision(order) if case == "reproposal" else "old")
+    if case == "stale_change":
+        with pytest.raises(TelegramOrderTermsChanged):
+            await service.revise(**kwargs)
+    else:
+        action = await service.revise(**kwargs)
+        assert action.order_id == order_id and action.changed is (case == "reproposal")
+    if case == "reproposal":
+        assert update.await_args.kwargs["repropose"] and update.await_args.kwargs["keep_schedule"]
+        session.commit.assert_awaited_once()
+    else:
+        update.assert_not_awaited()
+        session.commit.assert_not_awaited()

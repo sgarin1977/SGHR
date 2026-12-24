@@ -11,15 +11,18 @@ from api.dependencies import get_api_session
 from api.errors import ApiHttpError
 from api.pagination import decode_page_cursor, encode_page_cursor
 from api.routes.marketplace_rental_listings import (
+    get_rental_location_service,
     require_marketplace_principal, require_rental_bot_principal as require_marketplace_bot_principal,
 )
 from api.responses import success_envelope
 from services.specialist import build_specialist_text_search_service
 from services.api_platform_principal import ApiPlatformPrincipal, ApiPlatformPrincipalOperationError
+from services.marketplace_rental_geography import MarketplaceRentalLocationService, VacancyPhrasePlace
 from services.marketplace_job_vacancies import (
+    VACANCY_EDIT_PRESERVE_FIELDS,
     OwnedVacancyConflict, OwnedVacancyItem, OwnedVacancyNotFound,
     MarketplaceJobVacancyService, VacancyAccessError, VacancyFilters, VacancyItem,
-    VacancyPublication, VacancyPublicationError, VacancyPublicationResult,
+    VacancyPublication, VacancyPublicationError, VacancyPublicationResult, VacancySalaryError,
 )
 
 
@@ -34,6 +37,7 @@ class VacancyPublicationRequest(VacancyPublication):
     country_id: UUID | None = Field(default=None, strict=False)
     city_id: UUID | None = Field(default=None, strict=False)
     profession_id: UUID | None = Field(default=None, strict=False)
+    remote_country_id: UUID | None = Field(default=None, strict=False)
 
 
 class VacancySearchMeta(BaseModel):
@@ -107,6 +111,8 @@ async def create_vacancy(request, response, principal, body, service):
         result = await service.publish(principal=principal, fields=body.model_dump())
     except VacancyAccessError:
         raise invalid_token_error() from None
+    except VacancySalaryError as error:
+        raise ApiHttpError(status_code=422, code="validation_error", message=str(error)) from None
     except VacancyPublicationError:
         raise ApiHttpError(
             status_code=422, code="validation_error", message="Vacancy location or profession is unavailable.",
@@ -174,6 +180,37 @@ async def search_bot_professions(
         data=tuple(ProfessionOption(id=item.id, name=item.name) for item in items),
         request_id=request.state.request_id,
     )
+
+
+class VacancyPhraseQuery(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    query: str = Field(min_length=3, max_length=160, pattern=r"^[^\x00-\x1f\x7f]+$")
+    language: Literal["de", "en", "nl", "pl", "pt", "ru", "uk"]
+
+
+class VacancyPhraseResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    data: VacancyPhrasePlace | None
+    meta: dict
+    request_id: str
+
+
+@bot_router.get("/search-place", response_model=VacancyPhraseResponse)
+async def resolve_bot_vacancy_phrase(
+    request: Request, response: Response, principal: BotPrincipal,
+    query: Annotated[VacancyPhraseQuery, Query()],
+    geography: Annotated[MarketplaceRentalLocationService, Depends(get_rental_location_service)],
+):
+    try:
+        data = await geography.resolve_vacancy_phrase(principal=principal, **query.model_dump())
+    except PermissionError:
+        raise invalid_token_error() from None
+    except SQLAlchemyError:
+        raise ApiHttpError(
+            status_code=503, code="service_unavailable", message="City search is unavailable.",
+        ) from None
+    response.headers["Cache-Control"] = "private, no-store"
+    return success_envelope(data=data, request_id=request.state.request_id)
 
 
 @bot_router.get("/search", response_model=VacancySearchResponse)
@@ -254,6 +291,8 @@ async def change_bot_owned_vacancy(request, response, principal, service, vacanc
         raise ApiHttpError(status_code=404, code="not_found", message="Vacancy not found.") from None
     except OwnedVacancyConflict:
         raise ApiHttpError(status_code=409, code="version_conflict", message="Vacancy changed.") from None
+    except VacancySalaryError as error:
+        raise ApiHttpError(status_code=422, code="validation_error", message=str(error)) from None
     except VacancyPublicationError:
         raise ApiHttpError(status_code=422, code="validation_error", message="Invalid vacancy fields.") from None
     except (ApiPlatformPrincipalOperationError, SQLAlchemyError):
@@ -267,9 +306,10 @@ async def edit_bot_owned_vacancy(
     vacancy_id: UUID, request: Request, response: Response,
     principal: BotPrincipal, body: VacancyEditRequest, service: Service,
 ):
+    omitted = {"expected_row_version"} | (VACANCY_EDIT_PRESERVE_FIELDS - body.model_fields_set)
     return await change_bot_owned_vacancy(
         request, response, principal, service, vacancy_id, body.expected_row_version,
-        body.model_dump(exclude={"expected_row_version"}),
+        body.model_dump(exclude=omitted),
     )
 
 
@@ -281,3 +321,11 @@ async def withdraw_bot_owned_vacancy(
     return await change_bot_owned_vacancy(
         request, response, principal, service, vacancy_id, body.expected_row_version, None,
     )
+
+# MARKETPLACE_JOB_CITY_PHRASE_V1
+
+# MARKETPLACE_JOB_ARRANGEMENT_BACKEND_V1
+
+# MARKETPLACE_JOB_SALARY_AND_DATE_V1
+
+# MARKETPLACE_JOB_COMPANY_V1

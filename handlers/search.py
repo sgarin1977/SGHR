@@ -1,9 +1,14 @@
+from base64 import b64decode, urlsafe_b64encode
+from dataclasses import replace
 import logging
-from uuid import UUID
+from urllib.parse import urlencode
+from uuid import NAMESPACE_URL, UUID, uuid5
 from aiogram import F, Router
 from aiogram.exceptions import (
     TelegramBadRequest,
     TelegramForbiddenError,
+    TelegramNetworkError,
+    TelegramServerError,
 )
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -17,14 +22,23 @@ from aiogram.types import (
     ReplyKeyboardRemove,
 )
 from database.session import get_session
-from handlers.start import main_menu_transition_lock, send_global_main_menu
-from services.contact_chat import ContactChatError
+from handlers.cabinet_orders import with_dialog_order
+from handlers.start import (
+    MARKETPLACE_SEARCH_HISTORY, main_menu_transition_lock, replace_main_menu_message, send_global_main_menu,
+)
+from services.contact_chat import (
+    ContactChatError,
+    ContactChatMessageReplay,
+    ContactChatThreadNotFoundError,
+)
+from database.repositories.search import PublishedSpecialistService
 from services.geo_search import SpecialistPublicCard
+from services.specialist_service_delivery import ServiceDelivery, read_service_delivery
 from services.geo_service import GeoServiceError
 from services.moderation import ModerationError
 from services.rate_limit import RateLimitError
 from services.specialist import SpecialistRegistrationError
-from ui.texts import t
+from ui.texts import service_formats_text, t
 from utils.telegram_cleanup import (
     delete_telegram_messages,
     edit_or_replace_menu_message,
@@ -35,6 +49,7 @@ from utils.telegram_cleanup import (
 )
 from services.reviews import ReviewServiceError
 from services.portfolio import PortfolioServiceError
+from services.translation import translate_public_profile_description
 
 from services.user_dialogs import (
     UserDialogsAccessError,
@@ -86,12 +101,14 @@ PUBLIC_REVIEW_PAGE_SIZE = 5
 class SpecialistSearchFSM(StatesGroup):
     choosing_category = State()
     choosing_profession = State()
+    choosing_quick_task = State()
     entering_text_query = State()
     entering_location_query = State()
     choosing_geo_place = State()
     waiting_geo = State()
     choosing_filters = State()
     viewing_results = State()
+    viewing_history = State()
     entering_thread_message = State()
     entering_report_comment = State()
     confirming_report = State()
@@ -257,11 +274,15 @@ def sort_label(value: str | None, language: str) -> str:
     return labels.get(value or "distance", value or "distance")
 
 
-def geo_candidate_label(candidate: dict, index: int) -> str:
+# MARKETPLACE_SPECIALIST_GEO_02
+SEARCH_GEO_PAGE_SIZE = 4
+
+
+def geo_candidate_label(candidate: dict) -> str:
     name = candidate.get("name") or candidate.get("display_name") or "-"
-    country = candidate.get("country_name") or candidate.get("country_code") or "-"
-    place_type = candidate.get("place_type") or candidate.get("osm_type") or "place"
-    return f"{index + 1}. {name}, {country} - {place_type}"
+    country = candidate.get("country_name") or candidate.get("country_code")
+    return ", ".join(dict.fromkeys(part for part in (name, candidate.get("region_name"), country) if part))
+
 
 def dedupe_geo_candidate_states(candidates: list[dict], limit: int = 8) -> list[dict]:
     unique_candidates = []
@@ -271,19 +292,16 @@ def dedupe_geo_candidate_states(candidates: list[dict], limit: int = 8) -> list[
         name = str(candidate.get("name") or "").strip().lower()
         country_code = str(candidate.get("country_code") or "").strip().upper()
         country_name = str(candidate.get("country_name") or "").strip().lower()
-        place_type = str(candidate.get("place_type") or "").strip().lower()
+        region = str(candidate.get("region_name") or "").strip().casefold()
         display_name = str(candidate.get("display_name") or "").strip().lower()
 
         human_key = (
             name,
             country_code or country_name,
-            place_type,
+            region,
         )
 
-        fallback_key = (
-            display_name,
-            place_type,
-        )
+        fallback_key = (display_name,)
 
         dedupe_key = human_key if name else fallback_key
 
@@ -310,6 +328,126 @@ async def show_callback_message(
         text=text,
         reply_markup=reply_markup,
     )
+
+# MARKETPLACE_SPECIALIST_NAV_01
+SEARCH_INDEX_STATES = {
+    "search_category": SpecialistSearchFSM.choosing_category.state,
+    "search_categories_page": SpecialistSearchFSM.choosing_category.state,
+    "search_profession": SpecialistSearchFSM.choosing_profession.state,
+    "search_profession_toggle": SpecialistSearchFSM.choosing_profession.state,
+    "search_professions_page": SpecialistSearchFSM.choosing_profession.state,
+    "search_quick_task": SpecialistSearchFSM.choosing_quick_task.state,
+    "search_geo_place": SpecialistSearchFSM.choosing_geo_place.state,
+    "search_geo_use_point": SpecialistSearchFSM.choosing_geo_place.state,
+    "search_history_repeat": SpecialistSearchFSM.viewing_history.state,
+}
+SEARCH_RESULT_ACTIONS = ("search_result:", "search_result_contact:", "search_result_favorite:", "search_result_report:")
+SEARCH_FILTER_VALUES = ("search_radius:", "search_work:", "search_lang:", "search_availability:",
+                        "search_verified:", "search_rating:", "search_sort:")
+SEARCH_MENU_ACTIONS = {
+    "search_filter_location", "search_location_city", "search_location_geo", "search_location_without",
+    "search_geo_retry", "search_geo_other", "search_professions_select_all", "search_professions_reset",
+    "search_history_resume", "search_location_back_to_start",
+}
+
+
+def result_service_title(data: dict, callback: CallbackQuery) -> str | None:
+    message_id = getattr(getattr(callback, "message", None), "message_id", None)
+    if message_id in (data.get("last_search_result_message_ids") or ()):
+        return data.get("result_service_title_query")
+    return None
+
+
+def tracked_result_callback(value: str) -> bool:
+    return value.startswith(SEARCH_RESULT_ACTIONS) or value.startswith("search_results_page:")
+
+
+async def guard_search_navigation(handler, callback, context):
+    value = callback.data or ""
+    index_state = SEARCH_INDEX_STATES.get(value.partition(":")[0])
+    if not (index_state or tracked_result_callback(value) or value in SEARCH_MENU_ACTIONS or value.startswith(SEARCH_FILTER_VALUES)):
+        return await handler(callback, context)
+
+    state = context.get("state")
+    data = await state.get_data() if state else {}
+    current = await state.get_state() if state else None
+    message = callback.message
+    message_id = message.message_id if message is not None else None
+    active_search = bool(current and current.startswith("SpecialistSearchFSM:"))
+    live_menu = message_id is not None and message_id == data.get("last_menu_message_id")
+    live_result = message_id is not None and message_id in (data.get("last_search_result_message_ids") or [])
+    if value.startswith(SEARCH_RESULT_ACTIONS):
+        favorite_contact = value.startswith("search_result_contact:") and message_id in (
+            data.get("cabinet_favorite_message_ids") or ()
+        )
+        allowed = (current == SpecialistSearchFSM.viewing_results.state and live_result) or favorite_contact
+    elif value.startswith("search_results_page:"):
+        allowed = active_search and (live_menu or live_result) and data.get("results_page") is not None
+    elif value in {"search_filter_location", "search_location_without"}:
+        allowed = active_search and (live_menu or live_result)
+    else:
+        allowed = active_search and live_menu and (not index_state or current == index_state)
+
+    if allowed:
+        return await handler(callback, context)
+
+    language = normalize_language(data.get("user_language") or callback.from_user.language_code)
+    await show_stale_search_action(callback, language)
+    return None
+
+
+async def show_stale_search_action(callback: CallbackQuery, language: str, *, replace_keyboard: bool = True):
+    await callback.answer(t("marketplace_use_recovery_button", language))
+    message = callback.message
+    if replace_keyboard and isinstance(message, Message) and message.chat.type == "private":
+        keyboard = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text=t("search_open_current_screen", language), callback_data="search_recover"),
+        ]])
+        try:
+            await message.edit_reply_markup(reply_markup=keyboard)
+        except (TelegramBadRequest, TelegramForbiddenError) as exc:
+            if "message is not modified" not in str(exc).lower():
+                await message.answer(t("marketplace_use_recovery_button", language), reply_markup=keyboard)
+
+
+search_router.callback_query.middleware(guard_search_navigation)
+
+
+@search_router.callback_query(F.data == "search_recover")
+async def recover_search_screen(callback: CallbackQuery, state: FSMContext):
+    if not isinstance(callback.message, Message) or callback.message.chat.type != "private":
+        await callback.answer()
+        return
+    current = await state.get_state()
+    data = await state.get_data()
+    if current == SpecialistSearchFSM.viewing_results.state and data.get("results_page") is not None:
+        await render_results(event=callback, state=state, page=int(data["results_page"]))
+    elif current in {
+        SpecialistSearchFSM.choosing_filters.state, SpecialistSearchFSM.choosing_category.state,
+        SpecialistSearchFSM.choosing_profession.state, SpecialistSearchFSM.entering_location_query.state,
+        SpecialistSearchFSM.choosing_geo_place.state, SpecialistSearchFSM.waiting_geo.state,
+    }:
+        if current == SpecialistSearchFSM.waiting_geo.state:
+            await callback.answer()
+            language = await get_search_language(state, callback)
+            await replace_search_gps_prompt(
+                callback.message, state,
+                text=t("search_location_prompt", language),
+                keyboard=search_location_keyboard(language, from_search_start=bool(data.get("search_location_from_start"))),
+                delete_input=False,
+            )
+            await state.set_state(SpecialistSearchFSM.choosing_filters)
+        else:
+            await show_filters(callback, state)
+    else:
+        await resume_last_search(callback, state, open_start_if_missing=True)
+
+
+async def show_tracked_search_menu(callback, state, text, keyboard):
+    menu = await show_callback_message(callback, text, keyboard)
+    await state.update_data(last_menu_message_id=menu.message_id)
+    return menu
+
 
 async def collapse_search_results_to_callback_message(
     *,
@@ -340,6 +478,7 @@ async def collapse_search_results_to_callback_message(
         bot=callback.bot,
         chat_id=callback.message.chat.id,
         message_ids=stale_message_ids,
+        clear_keyboard_on_failure=True,
     )
 
     await state.update_data(
@@ -834,7 +973,10 @@ async def resume_post_auth_action(
     professional_cabinet_id = data.get(
         "selected_professional_cabinet_id"
     )
-    profession_id = data.get("profession_id")
+    profession_id = data.get("selected_profession_id")
+    if not profession_id and not professional_cabinet_id:
+        profession_id = data.get("profession_id")
+    service_title_query = data.get("selected_service_title_query")
 
     if not action or not specialist_id:
         return False
@@ -883,13 +1025,11 @@ async def resume_post_auth_action(
                         profession_id=(
                             profession_id
                         ),
-                        system_message=t(
-                            "contact_chat_first_prompt",
-                            language,
-                        ),
                         original_language=(
                             language
                         ),
+                        professional_cabinet_id=professional_cabinet_id,
+                        **({"service_title_query": service_title_query} if service_title_query else {}),
                     )
                 )
 
@@ -939,6 +1079,7 @@ async def resume_post_auth_action(
                 chat.contact_request_id
             ),
             active_thread_id=str(chat.thread_id),
+            notification_thread_id=None,
             active_thread_role="client",
             pending_contact_message=None,
         )
@@ -1127,6 +1268,12 @@ async def load_search_profession_options(
 
     return action.result
 
+def telegram_message_identity(bot_id: int | None, chat_id: int, message_id: int) -> UUID | None:
+    if not all(type(value) is int and value > 0 for value in (bot_id, chat_id, message_id)):
+        return None
+    return uuid5(NAMESPACE_URL, f"sghr:telegram:message:{bot_id}:{chat_id}:{message_id}")
+
+
 def telegram_chat_id(platform_user_id: str | int | None) -> int | None:
     if platform_user_id is None:
         return None
@@ -1271,29 +1418,31 @@ def profession_keyboard(
     language: str,
     selected_ids: set[str] | None = None,
     show_filters_back: bool = False,
+    multiple: bool = False,
 ) -> InlineKeyboardMarkup:
     selected_ids = selected_ids or set()
     page_size = PER_PAGE
     start = page * page_size
     end = start + page_size
 
-    rows = [
-        [
-            InlineKeyboardButton(
-                text=t("search_all_professions", language),
-                callback_data="search_professions_select_all",
-            )
-        ]
-    ]
+    rows = []
+    if multiple:
+        rows.append([InlineKeyboardButton(
+            text=t("search_select_page_professions", language), callback_data="search_professions_select_all",
+        )])
 
     for index, profession in enumerate(professions[start:end], start=start):
         profession_id = str(profession.id)
-        marker = "☑" if profession_id in selected_ids else "☐"
+        label = item_name(profession, language)
+        if multiple:
+            marker = "☑" if profession_id in selected_ids else "☐"
+            label = f"{marker} {label}"
+        prefix = "search_profession_toggle" if multiple else "search_profession"
         rows.append(
             [
                 InlineKeyboardButton(
-                    text=f"{marker} {item_name(profession, language)}",
-                    callback_data=f"search_profession_toggle:{index}",
+                    text=label,
+                    callback_data=f"{prefix}:{index}",
                 )
             ]
         )
@@ -1326,22 +1475,13 @@ def profession_keyboard(
     if nav:
         rows.append(nav)
 
-    rows.append(
-        [
-            InlineKeyboardButton(
-                text=t("search_reset_directions_btn", language),
-                callback_data="search_professions_reset",
-            )
-        ]
-    )
-    rows.append(
-        [
-            InlineKeyboardButton(
-                text=t("search_show_specialists_btn", language),
-                callback_data="search_professions_apply",
-            )
-        ]
-    )
+    if multiple:
+        rows.extend([
+            [InlineKeyboardButton(text=t("search_reset_directions_btn", language), callback_data="search_professions_reset")],
+            [InlineKeyboardButton(text=t("search_show_specialists_btn", language), callback_data="search_professions_apply")],
+        ])
+    else:
+        rows.append([InlineKeyboardButton(text=t("search_write_query_btn", language), callback_data="SEARCH_AI")])
     rows.append(
         [
             InlineKeyboardButton(
@@ -1437,18 +1577,6 @@ def result_card_keyboard(
                     ),
                 )
             ],
-            [
-                InlineKeyboardButton(
-                    text=t(
-                        "search_report_cabinet_btn",
-                        language,
-                    ),
-                    callback_data=(
-                        f"search_result_report:"
-                        f"{index}"
-                    ),
-                )
-            ],
         ]
     )
 
@@ -1458,6 +1586,10 @@ def results_navigation_keyboard(
     language: str,
 ) -> InlineKeyboardMarkup:
     rows = []
+    if page > 0:
+        rows.append([InlineKeyboardButton(
+            text=t("search_previous_specialists", language), callback_data=f"search_results_page:{page - 1}",
+        )])
 
     if has_next:
         rows.append(
@@ -1488,103 +1620,67 @@ def results_navigation_keyboard(
 
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
+# MARKETPLACE_SPECIALIST_SRCH_02_CARD
+def specialist_card_action(action: str, cabinet_id: UUID | None) -> str:
+    return f"{action}:{cabinet_id.hex}" if cabinet_id is not None else action
+
+
+async def allow_specialist_card_action(callback: CallbackQuery, data: dict, action: str) -> bool:
+    current_message_id = getattr(callback.message, "message_id", None)
+    live_menu = current_message_id is not None and current_message_id == data.get("last_menu_message_id")
+    cabinet_id = data.get("selected_professional_cabinet_id")
+    try:
+        current_cabinet = UUID(str(cabinet_id)) if cabinet_id else None
+    except ValueError:
+        current_cabinet = None
+
+    if live_menu and current_cabinet and callback.data == specialist_card_action(action, current_cabinet):
+        return True
+
+    language = normalize_language(data.get("user_language") or callback.from_user.language_code)
+    await show_stale_search_action(callback, language, replace_keyboard=not live_menu)
+    return False
+
+
 def card_keyboard(
-    language: str,
-    results_page: int = 0,
-    *,
-    is_saved: bool = False,
+    language: str, results_page: int = 0, *, is_saved: bool = False,
+    has_portfolio: bool = False, favorites_page: int | None = None,
+    translation_button: InlineKeyboardButton | None = None,
+    linked_card: bool = False,
+    professional_cabinet_id: UUID | None = None,
 ) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text=t(
-                        "contact",
-                        language,
-                    ),
-                    callback_data=(
-                        "search_contact_pending"
-                    ),
-                ),
-                InlineKeyboardButton(
-                    text=t(
-                        (
-                            "search_result_saved_btn"
-                            if is_saved
-                            else "search_result_save_btn"
-                        ),
-                        language,
-                    ),
-                    callback_data=(
-                        "search_favorite_pending"
-                    ),
-                ),
-            ],
-            [
-                InlineKeyboardButton(
-                    text=t(
-                        "specialist_profile_portfolio_btn",
-                        language,
-                    ),
-                    callback_data=(
-                        "search_portfolio_pending"
-                    ),
-                ),
-                InlineKeyboardButton(
-                    text=t(
-                        "specialist_profile_reviews_btn",
-                        language,
-                    ),
-                    callback_data=(
-                        "search_reviews_pending"
-                    ),
-                ),
-            ],
-            [
-                InlineKeyboardButton(
-                    text=t(
-                        "search_report_cabinet_btn",
-                        language,
-                    ),
-                    callback_data=(
-                        "search_report_pending"
-                    ),
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text=t(
-                        "search_report_user_btn",
-                        language,
-                    ),
-                    callback_data=(
-                        "search_report_user_pending"
-                    ),
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text=t(
-                        "search_back",
-                        language,
-                    ),
-                    callback_data=(
-                        f"search_results_page:"
-                        f"{results_page}"
-                    ),
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text=t(
-                        "search_menu",
-                        language,
-                    ),
-                    callback_data="search_menu",
-                )
-            ],
-        ]
-    )
+    bookmark_key = "search_result_saved_btn" if is_saved else "search_result_save_btn"
+    bookmark_callback = "search_favorite_pending"
+    back_callback = f"search_results_page:{results_page}"
+    menu_callback = "search_menu"
+    if favorites_page is not None and is_saved:
+        bookmark_key = "favorite_remove_btn"
+        bookmark_callback = "CAB_FAV_REMOVE"
+    if favorites_page is not None:
+        back_callback = f"CAB_FAVORITES:{favorites_page}"
+        menu_callback = "BILL_MENU"
+    rows = [[
+        InlineKeyboardButton(
+            text=t("search_result_message_btn", language),
+            callback_data=specialist_card_action("search_contact_pending", professional_cabinet_id),
+        ),
+    ]]
+    if has_portfolio:
+        rows.append([InlineKeyboardButton(
+            text=t("specialist_profile_portfolio_btn", language), callback_data="search_portfolio_pending",
+        )])
+    rows.append([InlineKeyboardButton(
+        text=t(bookmark_key, language),
+        callback_data=specialist_card_action(bookmark_callback, professional_cabinet_id),
+    )])
+    if translation_button is not None:
+        rows.append([translation_button])
+    rows.append([InlineKeyboardButton(text=t("search_card_more", language), callback_data="search_card_more")])
+    if not linked_card:
+        rows.append([InlineKeyboardButton(text=t("search_back", language), callback_data=back_callback)])
+    rows.append([InlineKeyboardButton(text=t("search_menu", language), callback_data=menu_callback)])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
 
 def public_portfolio_caption(view, language: str) -> str:
     is_photo = view.storage_object.file_type == "photo"
@@ -2723,6 +2819,32 @@ def contact_chat_status_text(
     )
 
 
+def format_contact_chat_header(
+    detail,
+    *,
+    counterpart_name: str,
+    viewer_role: str,
+    language: str,
+) -> list[str]:
+    lines = [f"💬 {counterpart_name}"]
+    topic = getattr(detail, "service_title", None) or detail.profession_name
+    if topic:
+        lines.append(f"💼 {topic[:200]}")
+
+    if viewer_role == "specialist":
+        identity = getattr(detail, "cabinet_label", None) or detail.profession_name
+        if identity:
+            lines.append(t("notification_reply_as", language).format(profession=identity))
+
+    return lines
+
+
+def format_empty_contact_chat(*, thread_status: str, viewer_role: str, language: str) -> str:
+    if viewer_role == "client" and thread_status in {"open", "waiting_specialist"}:
+        return t("contact_chat_first_prompt", language)
+    return t("client_thread_no_messages", language)
+
+
 def format_contact_chat_text(
     detail,
     *,
@@ -2760,13 +2882,12 @@ def format_contact_chat_text(
             f"{format_chat_message_body(item, language)}"
         )
 
-    lines = [f"💬 {counterpart_name}"]
-
-    if detail.profession_name:
-        lines.append(
-            f"💼 {detail.profession_name}"
-        )
-
+    lines = format_contact_chat_header(
+        detail,
+        counterpart_name=counterpart_name,
+        viewer_role=viewer_role,
+        language=language,
+    )
     lines.append(
         contact_chat_status_text(
             detail.thread_status,
@@ -2782,6 +2903,12 @@ def format_contact_chat_text(
                 "\n\n".join(history_lines),
             ]
         )
+    else:
+        lines.extend(("", format_empty_contact_chat(
+            thread_status=detail.thread_status,
+            viewer_role=viewer_role,
+            language=language,
+        )))
 
     return "\n".join(lines)
 
@@ -2883,6 +3010,26 @@ async def prompt_contact_attachment(
 
     await callback.answer()
 
+def notification_thread_keyboard(
+    keyboard: InlineKeyboardMarkup, data: dict, thread_id: str | None,
+) -> InlineKeyboardMarkup:
+    if thread_id and data.get("notification_thread_id") == thread_id:
+        back = "CONTACT_NOTIFICATION_BACK"
+    elif thread_id and data.get("specialist_dialog_return_thread") == thread_id:
+        back = "SPEC_DIALOGS_BACK"
+    else:
+        return keyboard
+
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            button.model_copy(update={"callback_data": back})
+            if button.callback_data in {"SPEC_DIALOGS", "CLIENT_DIALOGS"} else button
+            for button in row
+        ]
+        for row in keyboard.inline_keyboard
+    ])
+
+
 async def show_contact_chat_screen(
     *,
     message: Message,
@@ -2932,7 +3079,9 @@ async def show_contact_chat_screen(
             message=message,
             menu_message_id=current_menu_message_id,
             text=text,
-            reply_markup=reply_markup,
+            reply_markup=notification_thread_keyboard(
+                reply_markup, data, data.get("active_thread_id"),
+            ),
         )
     )
 
@@ -2956,7 +3105,10 @@ async def show_contact_chat(
     include_attachments: bool = True,
     notice: str | None = None,
     show_originals: bool = False,
-) -> None:
+    platform_user_id: int | None = None,
+    preserve_previous_screen: bool = False,
+    source_message_id: int | None = None,
+) -> bool:
     normalized_role = (
         "specialist"
         if viewer_role == "specialist"
@@ -2970,7 +3122,7 @@ async def show_contact_chat(
                     session
                 ).get_contact_chat(
                     platform_user_id=(
-                        message.from_user.id
+                        platform_user_id if platform_user_id is not None else message.from_user.id
                     ),
                     thread_id=thread_id,
                     viewer_role=(
@@ -2995,38 +3147,24 @@ async def show_contact_chat(
             thread_id,
         )
 
-        await show_contact_chat_screen(
-            message=message,
-            state=state,
-            text=t(
-                "contact_chat_error",
-                language,
-            ),
-            reply_markup=(
-                contact_thread_keyboard_for_role(
-                    language,
-                    normalized_role,
-                )
-            ),
-        )
-        return
+        if not preserve_previous_screen:
+            await show_contact_chat_screen(
+                message=message,
+                state=state,
+                text=t("contact_chat_error", language),
+                reply_markup=contact_thread_keyboard_for_role(language, normalized_role),
+            )
+        return False
 
     if not detail:
-        await show_contact_chat_screen(
-            message=message,
-            state=state,
-            text=t(
-                "contact_chat_error",
-                language,
-            ),
-            reply_markup=(
-                contact_thread_keyboard_for_role(
-                    language,
-                    normalized_role,
-                )
-            ),
-        )
-        return
+        if not preserve_previous_screen:
+            await show_contact_chat_screen(
+                message=message,
+                state=state,
+                text=t("contact_chat_error", language),
+                reply_markup=contact_thread_keyboard_for_role(language, normalized_role),
+            )
+        return False
 
     if show_originals:
         for item in detail.messages:
@@ -3049,25 +3187,24 @@ async def show_contact_chat(
         ),
         state_data.get("last_menu_message_id"),
         message.message_id,
+        source_message_id,
     ]
+    previous_ids = list(dict.fromkeys(int(message_id) for message_id in messages_to_delete if message_id))
 
-    await delete_telegram_messages(
-        bot=message.bot,
-        chat_id=message.chat.id,
-        message_ids=[
-            int(message_id)
-            for message_id in messages_to_delete
-            if message_id
-        ],
-    )
-
-    await state.update_data(
-        last_contact_chat_message_ids=[],
-        last_search_result_message_ids=[],
-        last_menu_message_id=None,
-    )
+    if not preserve_previous_screen:
+        await delete_telegram_messages(bot=message.bot, chat_id=message.chat.id, message_ids=previous_ids)
+        await state.update_data(
+            last_contact_chat_message_ids=[],
+            last_search_result_message_ids=[],
+            last_menu_message_id=None,
+        )
 
     rendered_message_ids: list[int] = []
+
+    async def track_rendered_message(message_id: int) -> None:
+        rendered_message_ids.append(message_id)
+        if preserve_previous_screen:
+            await state.update_data(last_contact_chat_message_ids=[*previous_ids, *rendered_message_ids])
 
     counterpart_name = (
         detail.client_name
@@ -3090,6 +3227,8 @@ async def show_contact_chat(
             thread_id=thread_id,
         )
     )
+    keyboard = with_dialog_order(keyboard, detail, language)
+    keyboard = notification_thread_keyboard(keyboard, state_data, thread_id)
     attachment_items = (
         [
             item
@@ -3132,9 +3271,7 @@ async def show_contact_chat(
             ),
         )
 
-        rendered_message_ids.append(
-            chat_message.message_id
-        )
+        await track_rendered_message(chat_message.message_id)
 
     for index, item in enumerate(
         attachment_items
@@ -3170,20 +3307,19 @@ async def show_contact_chat(
         )
 
         if attachment_message:
-            rendered_message_ids.append(
-                attachment_message.message_id
-            )
+            await track_rendered_message(attachment_message.message_id)
 
     await state.update_data(
-        last_contact_chat_message_ids=(
-            rendered_message_ids
-        ),
-        last_menu_message_id=(
-            rendered_message_ids[-1]
-            if rendered_message_ids
-            else None
-        ),
+        last_contact_chat_message_ids=rendered_message_ids,
+        last_search_result_message_ids=[],
+        last_menu_message_id=rendered_message_ids[-1] if rendered_message_ids else None,
     )
+    if preserve_previous_screen:
+        try:
+            await delete_telegram_messages(bot=message.bot, chat_id=message.chat.id, message_ids=previous_ids)
+        except (TelegramNetworkError, TelegramServerError) as error:
+            logger.warning("contact_previous_screen_cleanup_failed error_type=%s", type(error).__name__)
+    return True
 
 
 async def show_client_contact_chat(
@@ -3193,6 +3329,7 @@ async def show_client_contact_chat(
     thread_id: str,
     user_id: UUID,
     language: str,
+    platform_user_id: int | None = None,
 ) -> None:
     await show_contact_chat(
         message=message,
@@ -3200,6 +3337,7 @@ async def show_client_contact_chat(
         thread_id=thread_id,
         user_id=user_id,
         viewer_role="client",
+        platform_user_id=platform_user_id,
         language=language,
     )
 
@@ -3210,6 +3348,10 @@ async def open_contact_thread_from_notification(
     callback: CallbackQuery,
     state: FSMContext,
 ):
+    if not isinstance(callback.message, Message) or callback.message.chat.type != "private":
+        await callback.answer()
+        return
+
     language = await get_search_language(
         state,
         callback,
@@ -3279,6 +3421,8 @@ async def open_contact_thread_from_notification(
             context.receiver_role
         ),
         pending_contact_message=None,
+        notification_thread_id=str(context.thread_id),
+        dialog_order_form=None,
     )
     await state.set_state(
         SpecialistSearchFSM
@@ -3294,6 +3438,7 @@ async def open_contact_thread_from_notification(
             context.thread_id
         ),
         user_id=receiver_user_id,
+        platform_user_id=callback.from_user.id,
         viewer_role=context.receiver_role,
         language=language,
     )
@@ -3308,6 +3453,23 @@ def has_search_radius(data: dict) -> bool:
     )
 
 
+# MARKETPLACE_SPECIALIST_GEO_03
+def has_search_country(data: dict) -> bool:
+    return bool(data.get("country_id") and data.get("location_state") != "without" and data.get("work_format") != "remote")
+
+
+def search_country_radius_label(data: dict, language: str) -> str:
+    country = data.get("country_name")
+    if country:
+        return t("search_radius_named_country", language).format(country=country)
+    return t("search_radius_country", language)
+
+
+def search_radius_unavailable(data: dict, language: str) -> str:
+    key = "search_radius_remote" if data.get("work_format") == "remote" else "search_radius_needs_location"
+    return t(key, language)
+
+
 def format_search_filters_summary(data: dict, language: str) -> str:
     category = (
         data.get("category_name")
@@ -3319,13 +3481,17 @@ def format_search_filters_summary(data: dict, language: str) -> str:
         or t("search_filter_professions_not_selected", language)
     )
 
-    if data.get("location_state") == "without":
-        location = t("search_location_without", language)
-    else:
-        location = (
-            data.get("city_name")
-            or t("search_location_without", language)
-        )
+    has_place = data.get("location_state") != "without" and data.get("work_format") != "remote"
+    location = t("search_location_without", language)
+    if has_place:
+        names = [data.get("city_name"), data.get("country_name")]
+        location = ", ".join(dict.fromkeys(name for name in names if name)) or location
+        if data.get("location_state") == "gps" and data.get("search_active_gps_point"):
+            location = f"{t('search_geo_point_scope', language)} · {location}"
+    if data.get("country_wide") and has_search_country(data):
+        location = search_country_radius_label(data, language)
+    elif has_search_radius(data):
+        location += f" · {data.get('radius_km') or DEFAULT_RADIUS_KM} km"
 
     lines = [
         t("search_filters_title", language),
@@ -3334,12 +3500,8 @@ def format_search_filters_summary(data: dict, language: str) -> str:
         f"{t('search_filter_profession_label', language)}: {professions}",
         f"{t('search_filter_location_label', language)}: {location}",
     ]
-    if has_search_radius(data):
-        if data.get("country_wide"):
-            radius = t("search_radius_country", language)
-        else:
-            radius = f"{data.get('radius_km') or DEFAULT_RADIUS_KM} km"
-        lines.append(f"{t('search_filter_radius_label', language)}: {radius}")
+    if has_place and data.get("city_id") and not (data.get("country_wide") or has_search_radius(data)):
+        lines.append(search_radius_unavailable(data, language))
 
     sort_by = data.get("sort_by") or "distance"
     sort_text = sort_label(sort_by, language)
@@ -3349,17 +3511,103 @@ def format_search_filters_summary(data: dict, language: str) -> str:
             sort_text = sort_label("relevance", language)
         elif not has_coordinates:
             sort_text = t("search_filter_rating_label", language)
+    if data.get("service_title_query"):
+        lines.append(f"{t('search_services_label', language)}: {data['service_title_query']}")
+    if data.get("work_format"):
+        lines.append(f"{t('search_filter_work_label', language)}: {work_format_label(data['work_format'], language)}")
+    if data.get("language_code"):
+        lines.append(f"{t('search_filter_language_label', language)}: {language_filter_label(data['language_code'], language)}")
+    if data.get("verified_only"):
+        lines.append(t("search_filter_verified_label", language))
+    if data.get("available_only"):
+        lines.append(t("search_filter_available_now", language))
+    if data.get("premium_only"):
+        lines.append(t("search_filter_premium_only", language))
+    if data.get("rating_min") is not None:
+        lines.append(f"{t('search_filter_rating_label', language)} ≥ {data['rating_min']}")
     lines.append(f"{t('search_filter_sort_label', language)}: {sort_text}")
     return "\n".join(lines)
+
+
+# MARKETPLACE_SPECIALIST_SRCH_01_CATALOG
+QUICK_SEARCH_TASKS = {
+    "plumbing": ("сантехник", "сантехнік", "canalizador", "plumber"),
+    "electrical": ("электрик", "електрик", "eletricista", "electrician"),
+    "cleaning": ("уборка", "прибирання", "limpeza", "cleaning"),
+    "laminate": ("ламинат", "ламінат", "laminado", "укладчик напольных покрытий"),
+    "pest": ("дезинсек", "дезінсек", "desinsetização", "pest control"),
+}
+
+
+@search_router.callback_query(F.data == "search_quick_tasks")
+async def open_quick_search_tasks(callback: CallbackQuery, state: FSMContext):
+    language = await get_search_language(state, callback)
+    rows = [
+        [InlineKeyboardButton(text=t(f"search_quick_{key}", language), callback_data=f"search_quick_task:{key}")]
+        for key in QUICK_SEARCH_TASKS
+    ]
+    rows.extend([
+        [InlineKeyboardButton(text=t("search_write_query_btn", language), callback_data="SEARCH_AI")],
+        [InlineKeyboardButton(text=t("search_choose_category_btn", language), callback_data="search_filter_category")],
+        [InlineKeyboardButton(text=t("search_back", language), callback_data="search_return_to_start")],
+        [InlineKeyboardButton(text=t("search_menu", language), callback_data="search_menu")],
+    ])
+    menu = await show_callback_message(
+        callback, t("search_quick_tasks", language), InlineKeyboardMarkup(inline_keyboard=rows),
+    )
+    await state.update_data(search_profession_multi=False, last_menu_message_id=menu.message_id)
+    await state.set_state(SpecialistSearchFSM.choosing_quick_task)
+    await callback.answer()
+
+
+@search_router.callback_query(F.data == "search_return_to_start")
+async def return_to_search_start(callback: CallbackQuery, state: FSMContext):
+    await show_search_start(callback, state, await get_search_language(state, callback))
+    await callback.answer()
+
+
+@search_router.callback_query(F.data.startswith("search_quick_task:"))
+async def choose_quick_search_task(callback: CallbackQuery, state: FSMContext):
+    key = (callback.data or "").partition(":")[2]
+    terms = QUICK_SEARCH_TASKS.get(key)
+    if not terms or await state.get_state() != SpecialistSearchFSM.choosing_quick_task.state:
+        await callback.answer()
+        return
+    language = await get_search_language(state, callback)
+    async with get_session() as session:
+        action = await UserSearchService(session).suggest_professions(
+            platform_user_id=callback.from_user.id, terms=terms, fallback_language=language,
+        )
+    language = action.actor.language
+    if not action.result:
+        await callback.answer(t("search_professions_missing", language), show_alert=True)
+        return
+
+    choices = action.result[:5]
+    await state.update_data(
+        category_id=None, category_name=None, search_profession_multi=False,
+        profession_ids=[str(item.id) for item in choices],
+    )
+    await state.set_state(SpecialistSearchFSM.choosing_profession)
+    if len(choices) == 1:
+        await open_single_profession_result(callback, state, str(choices[0].id), None, language)
+        return
+    menu = await show_callback_message(
+        callback, t("search_choose_profession", language),
+        profession_keyboard(professions=choices, page=0, language=language),
+    )
+    await state.update_data(last_menu_message_id=menu.message_id)
+    await callback.answer()
 
 
 def search_start_keyboard(language: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
+            [InlineKeyboardButton(text=t("search_filter_location", language), callback_data="search_filter_location")],
             [
                 InlineKeyboardButton(
-                    text=t("search_choose_category_btn", language),
-                    callback_data="search_filter_category",
+                    text=t("search_quick_tasks", language),
+                    callback_data="search_quick_tasks",
                 )
             ],
             [
@@ -3376,10 +3624,6 @@ def search_start_keyboard(language: str) -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(
-                    text=t("search_back", language),
-                    callback_data="GLOBAL_MAIN_MENU",
-                ),
-                InlineKeyboardButton(
                     text=t("search_menu", language),
                     callback_data="search_menu",
                 ),
@@ -3387,6 +3631,10 @@ def search_start_keyboard(language: str) -> InlineKeyboardMarkup:
         ]
     )
 def search_filters_keyboard(data: dict, language: str) -> InlineKeyboardMarkup:
+    page = data.get("results_page")
+    back = [] if page is None else [[InlineKeyboardButton(
+        text=t("search_back_to_results", language), callback_data=f"search_results_page:{page}",
+    )]]
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
@@ -3441,6 +3689,7 @@ def search_filters_keyboard(data: dict, language: str) -> InlineKeyboardMarkup:
                     callback_data="search_reset_filters",
                 )
             ],
+            *back,
             [
                 InlineKeyboardButton(
                     text=t("search_menu", language),
@@ -3453,6 +3702,9 @@ def search_filters_keyboard(data: dict, language: str) -> InlineKeyboardMarkup:
 def search_advanced_filters_keyboard(language: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
+            [InlineKeyboardButton(
+                text=t("search_multiple_professions", language), callback_data="search_profession_multi",
+            )],
             [
                 InlineKeyboardButton(
                     text=t("search_filter_radius", language),
@@ -3510,18 +3762,24 @@ def search_advanced_filters_keyboard(language: str) -> InlineKeyboardMarkup:
         ]
     )
 
-def search_location_keyboard(language: str) -> InlineKeyboardMarkup:
+def search_location_keyboard(language: str, *, from_search_start: bool = False) -> InlineKeyboardMarkup:
+    back = InlineKeyboardButton(
+        text=t("search_back" if from_search_start else "search_back_to_filters_btn", language),
+        callback_data="search_location_back_to_start" if from_search_start else "search_filters",
+    )
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text=t("search_location_geo", language), callback_data="search_location_geo")],
             [InlineKeyboardButton(text=t("search_location_city", language), callback_data="search_location_city")],
             [InlineKeyboardButton(text=t("search_location_without", language), callback_data="search_location_without")],
-            [InlineKeyboardButton(text=t("search_back_to_filters_btn", language), callback_data="search_filters")],
+            [back],
             [InlineKeyboardButton(text=t("search_menu", language), callback_data="search_menu")],
         ]
     )
 
-def search_radius_keyboard(language: str) -> InlineKeyboardMarkup:
+def search_radius_keyboard(language: str, data: dict) -> InlineKeyboardMarkup:
+    country_option = [InlineKeyboardButton(text=search_country_radius_label(data, language),
+                                          callback_data="search_radius:country")] if data.get("country_id") else []
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
@@ -3532,7 +3790,7 @@ def search_radius_keyboard(language: str) -> InlineKeyboardMarkup:
             [
                 InlineKeyboardButton(text="50 km", callback_data="search_radius:50"),
                 InlineKeyboardButton(text="100 km", callback_data="search_radius:100"),
-                InlineKeyboardButton(text=t("search_radius_country", language), callback_data="search_radius:country"),
+                *country_option,
             ],
             [InlineKeyboardButton(text=t("search_back_to_filters_btn", language), callback_data="search_filters")],
             [InlineKeyboardButton(text=t("search_menu", language), callback_data="search_menu")],
@@ -3769,9 +4027,21 @@ def search_sort_keyboard(language: str) -> InlineKeyboardMarkup:
         ]
     )
 
-def search_history_keyboard(language: str) -> InlineKeyboardMarkup:
+# MARKETPLACE_SPECIALIST_GEO_04
+def search_history_keyboard(language: str, items=()) -> InlineKeyboardMarkup:
+    repeat_rows = [
+        [InlineKeyboardButton(
+            text=t("search_history_repeat", language).format(number=index),
+            callback_data=f"search_history_repeat:{item['id']}",
+        )]
+        for index, item in enumerate(items, start=1)
+    ]
     return InlineKeyboardMarkup(
         inline_keyboard=[
+            *([[InlineKeyboardButton(
+                text=t("search_history_resume", language), callback_data="search_history_resume",
+            )]] if repeat_rows else []),
+            *repeat_rows,
             [
                 InlineKeyboardButton(
                     text=t("search_write_query_btn", language),
@@ -3787,7 +4057,7 @@ def search_history_keyboard(language: str) -> InlineKeyboardMarkup:
             [
                 InlineKeyboardButton(
                     text=t("search_back", language),
-                    callback_data="search_start",
+                    callback_data="search_return_to_start",
                 )
             ],
             [
@@ -3801,50 +4071,43 @@ def search_history_keyboard(language: str) -> InlineKeyboardMarkup:
 
 
 def format_search_history_item(payload: dict, language: str) -> str:
-    parts = []
-
-    for key in (
-        "search_text_query",
-        "category_name",
-        "profession_name",
-        "city_name",
-    ):
-        value = payload.get(key)
-        if value:
-            parts.append(str(value))
-
-    if payload.get("location_state") == "without":
-        parts.append(t("search_location_without", language))
-
-    return " • ".join(parts) or t("search_history_generic_item", language)
-
-def search_geo_candidates_keyboard(candidates: list[dict], language: str) -> InlineKeyboardMarkup:
-    rows = []
-    for index, candidate in enumerate(candidates[:8]):
-        rows.append(
-            [
-                InlineKeyboardButton(
-                    text=geo_candidate_label(candidate, index),
-                    callback_data=f"search_geo_place:{index}",
-                )
-            ]
-        )
-
-    rows.append(
-        [
-            InlineKeyboardButton(
-                text=t("search_geo_other", language),
-                callback_data="search_geo_other",
-            ),
-            InlineKeyboardButton(
-                text=t("search_geo_retry", language),
-                callback_data="search_geo_retry",
-            ),
-        ]
+    data = payload["filters"]
+    service = (
+        data.get("service_title_query") or data["profession_name"] or data["category_name"]
+        or t("search_history_generic_item", language)
     )
-    rows.append([InlineKeyboardButton(text=t("search_back_to_filters_btn", language), callback_data="search_filters")])
+    if data["country_wide"]:
+        place = search_country_radius_label(data, language)
+    else:
+        names = (data["city_name"], data["country_name"])
+        place = ", ".join(dict.fromkeys(name for name in names if name))
+    parts = [service]
+    if place:
+        parts.append(place)
+    if data["use_city_center"] and not data["country_wide"]:
+        parts.append(f"{data['radius_km']:g} km")
+    return " · ".join(parts)
+
+
+def search_geo_candidates_keyboard(
+    candidates: list[dict], language: str, *, offset: int = 0, use_gps_point: bool = False,
+) -> InlineKeyboardMarkup:
+    end = offset + SEARCH_GEO_PAGE_SIZE
+    rows = [
+        [InlineKeyboardButton(text=geo_candidate_label(candidate), callback_data=f"search_geo_place:{index}")]
+        for index, candidate in enumerate(candidates[offset:end], start=offset)
+    ]
+    if use_gps_point:
+        rows.insert(0, [InlineKeyboardButton(text=t("search_geo_use_point", language), callback_data="search_geo_use_point")])
+    actions = []
+    if end < len(candidates):
+        actions.append(InlineKeyboardButton(text=t("search_geo_other", language), callback_data="search_geo_other"))
+    actions.append(InlineKeyboardButton(text=t("search_geo_retry", language), callback_data="search_geo_retry"))
+    rows.append(actions)
+    rows.append([InlineKeyboardButton(text=t("search_back", language), callback_data="search_filter_location")])
     rows.append([InlineKeyboardButton(text=t("search_menu", language), callback_data="search_menu")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
 
 def search_geo_empty_keyboard(language: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
@@ -3859,7 +4122,7 @@ def search_geo_empty_keyboard(language: str) -> InlineKeyboardMarkup:
                     callback_data="search_location_without",
                 ),
             ],
-            [InlineKeyboardButton(text=t("search_back_to_filters_btn", language), callback_data="search_filters")],
+            [InlineKeyboardButton(text=t("search_back", language), callback_data="search_filter_location")],
             [InlineKeyboardButton(text=t("search_menu", language), callback_data="search_menu")],
         ]
     )
@@ -3883,7 +4146,8 @@ def next_empty_radius_suggestion(data: dict) -> tuple[int | None, bool]:
 
 
 def empty_results_keyboard(data: dict, language: str) -> InlineKeyboardMarkup:
-    rows = []
+    place_key = "search_empty_change_city" if data.get("city_id") else "search_filter_location"
+    rows = [[InlineKeyboardButton(text=t(place_key, language), callback_data="search_filter_location")]]
 
     if data.get("search_text_query"):
         rows.append(
@@ -3927,11 +4191,11 @@ def empty_results_keyboard(data: dict, language: str) -> InlineKeyboardMarkup:
                     )
                 ]
             )
-        elif next_country_wide and not data.get("country_wide"):
+        elif next_country_wide and data.get("country_id") and not data.get("country_wide"):
             rows.append(
                 [
                     InlineKeyboardButton(
-                        text=t("search_empty_increase_radius_country", language),
+                        text=search_country_radius_label(data, language),
                         callback_data="search_empty_increase_radius",
                     )
                 ]
@@ -3973,11 +4237,16 @@ def empty_results_keyboard(data: dict, language: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 def format_empty_results_text(data: dict, language: str) -> str:
-    return (
-        f"{t('search_empty_summary', language)}\n\n"
-        f"{format_search_filters_summary(data, language)}"
-    )
+    title = t("search_empty_summary", language)
+    task = (data.get("service_title_query") or data.get("profession_name")
+            or ", ".join(data.get("selected_profession_names") or []))
+    city = data.get("city_name")
+    if (task and city and data.get("location_state") != "without"
+            and data.get("work_format") != "remote" and not data.get("country_wide")):
+        title = t("search_empty_task_city", language).format(task=task, city=city)
+    return f"{title}\n\n{format_search_filters_summary(data, language)}"
 
+# MARKETPLACE_SPECIALIST_SRCH_02_RESULTS
 def format_results_header(
     *,
     data: dict,
@@ -3986,15 +4255,20 @@ def format_results_header(
     visible_count: int,
     total_count: int,
 ) -> str:
-    start = page * PER_PAGE + 1 if visible_count else 0
-    end = page * PER_PAGE + visible_count
-    shown_range = f"{start}–{end}"
+    key = "search_results_header"
+    if total_count == 1 or (language in {"ru", "uk"} and total_count % 10 == 1 and total_count % 100 != 11):
+        key = "search_results_header_one"
+    elif language in {"ru", "uk"} and 2 <= total_count % 10 <= 4 and not 12 <= total_count % 100 <= 14:
+        key = "search_results_header_few"
 
-    return t("search_results_header", language).format(
-        found=total_count,
-        range=shown_range,
-        context="",
-    )
+    title = t(key, language).format(found=total_count)
+    context = "\n\n" + format_search_filters_summary(data, language) if data else ""
+    if total_count <= 1 or not visible_count:
+        return title + context
+    start = page * PER_PAGE + 1
+    end = page * PER_PAGE + visible_count
+    shown = str(start) if start == end else f"{start}–{end}"
+    return title + "\n" + t("search_results_range", language).format(range=shown) + context
 
 def search_result_badge(specialist) -> str:
     metadata = specialist.extra_metadata or {}
@@ -4020,6 +4294,12 @@ def compact_rating(specialist, language: str) -> str:
     return f"⭐{t('search_no_reviews', language)}"
 
 
+def format_approximate_distance(distance_km: float, language: str) -> str:
+    if distance_km < 1:
+        return t("search_distance_under_one_km", language)
+    return t("search_approximate_distance", language).format(distance=f"{distance_km:.0f}")
+
+
 def compact_distance(result, language: str) -> str:
     specialist = result.specialist
 
@@ -4027,7 +4307,7 @@ def compact_distance(result, language: str) -> str:
         return f"📍{work_format_label('remote', language)}"
 
     if result.distance_km is not None:
-        return f"📍{result.distance_km:.0f} км"
+        return f"📍 {format_approximate_distance(result.distance_km, language)}"
 
     return f"📍{result.city_name or t('search_filter_not_set', language)}"
 
@@ -4060,16 +4340,19 @@ def public_safe_description(text: str | None, limit: int = 300) -> str:
 
     return clean[:limit].rstrip()
 
+def public_availability_label(status: str | None, language: str) -> str:
+    keys = {
+        "busy": "spec_availability_busy",
+        "vacation": "spec_availability_vacation",
+        "temporarily_unavailable": "spec_availability_unavailable",
+    }
+    return t(keys.get(status, "search_availability_ask"), language)
+
+
 def public_moderation_label(
     moderation_status: str | None,
     language: str,
 ) -> str:
-    if moderation_status == "approved":
-        return (
-            f"✅ "
-            f"{t('search_moderation_approved_label', language)}"
-        )
-
     if moderation_status == "pending_moderation":
         return (
             f"🟡 "
@@ -4088,10 +4371,9 @@ def format_specialist_result(result, index: int, language: str) -> str:
     else:
         rating = f"⭐ {t('search_no_reviews', language)}"
 
-    is_remote = bool(
-        cabinet
-        and cabinet.work_format == "remote"
-    )
+    offer = result.published_service
+    delivery = read_service_delivery(offer.extra_metadata) if offer is not None else None
+    is_remote = delivery.formats == ("remote",) if delivery else bool(cabinet and cabinet.work_format == "remote")
     location_parts = []
 
     if is_remote:
@@ -4100,17 +4382,9 @@ def format_specialist_result(result, index: int, language: str) -> str:
         if result.city_name:
             location_parts.append(result.city_name)
         if result.distance_km is not None:
-            location_parts.append(f"{result.distance_km:.0f} км")
+            location_parts.append(format_approximate_distance(result.distance_km, language))
 
-    availability = (
-        t("search_filter_available_now", language)
-        if (
-            cabinet
-            and cabinet.availability_status
-            == "available"
-        )
-        else t("search_unavailable_now", language)
-    )
+    availability = public_availability_label(cabinet.availability_status if cabinet else None, language)
 
     languages = [
         language_filter_label(language_code, language)
@@ -4135,18 +4409,20 @@ def format_specialist_result(result, index: int, language: str) -> str:
         f"👤 {specialist.display_name}",
     ]
 
-    if moderation:
-        lines.append(moderation)
+    if result.promotion_priority > 0:
+        lines.append(t("search_promoted_profile", language))
 
-    lines.append(rating)
-
+    if result.published_service is not None:
+        lines.append(format_public_specialist_service(result.published_service, language))
+    elif profession:
+        lines.append(f"💼 {profession}")
+        lines.append(t("specialist_service_price_agreed", language))
     if location_parts:
         lines.append(f"📍 {' • '.join(location_parts)}")
-
-    lines.append(f"🟢 {availability}")
-
-    if profession:
-        lines.append(f"💼 {profession}")
+    lines.append(availability)
+    lines.append(rating)
+    if moderation:
+        lines.append(moderation)
 
     if languages:
         lines.append(f"🌍 {', '.join(languages)}")
@@ -4156,67 +4432,79 @@ def format_specialist_result(result, index: int, language: str) -> str:
 
     return "\n".join(lines)
 
-def format_public_card(card: SpecialistPublicCard, language: str) -> str:
-    labels = []
-    if card.is_verified:
-        labels.append(f"✅ {t('search_verified_label', language)}")
-    if card.is_available:
-        labels.append(t("search_filter_available_now", language))
-    if card.is_premium:
-        labels.append(t("search_premium_label", language))
-
-    label_text = f" ({', '.join(labels)})" if labels else ""
-    is_remote = card.work_format == "remote"
-    moderation = public_moderation_label(
-        card.moderation_status,
-        language,
+def format_public_service_line(title: str, delivery: ServiceDelivery | None, language: str) -> str:
+    if delivery is None:
+        return f"• {title}"
+    formats = service_formats_text(delivery.formats, language)
+    area = public_safe_description(delivery.area or "")
+    radius = (
+        t("specialist_service_coverage_label", language).format(radius=delivery.coverage_radius_km)
+        if delivery.coverage_radius_km is not None else ""
     )
-    lines = [
-        t(
-            "search_profile_photo_placeholder",
-            language,
-        ),
-        f"{card.display_name}{label_text}",
-    ]
+    coverage = " · ".join(part for part in (formats, area, radius) if part)
+    return f"• {title} — {coverage}"
 
-    if moderation:
-        lines.append(moderation)
 
-    lines.append("")
+def format_public_specialist_service(service: PublishedSpecialistService, language: str) -> str:
+    base = format_public_service_line(service.title, read_service_delivery(service.extra_metadata), language)
+    low = service.price_from
+    high = service.price_to
+    if (low is None and high is None) or not service.currency:
+        return f"{base} · {t('specialist_service_price_agreed', language)}"
 
-    if card.category_name:
-        lines.append(f"{t('search_filter_category_label', language)}: {card.category_name}")
+    if low is None:
+        amount = t("specialist_service_price_up_to", language).format(amount=f"{high:.2f}")
+    elif high is not None and high != low:
+        amount = f"{low:.2f}–{high:.2f}"
+    else:
+        amount = f"{low:.2f}"
 
-    if card.profession_name:
-        lines.append(f"{t('search_filter_profession_label', language)}: {card.profession_name}")
+    unit = (service.price_unit or "").strip()
+    if unit in {"service", "hour"}:
+        unit = t(f"specialist_service_price_unit_{unit}", language)
+    else:
+        unit = public_safe_description(unit, limit=32)
+    price = " ".join(part for part in (amount, service.currency, unit) if part)
+    return f"{base} · {price}"
 
-    if is_remote:
-        lines.append(
-            f"{t('search_filter_location_label', language)}: "
-            f"{work_format_label('remote', language)}"
-        )
-    elif card.city_name:
-        location = card.city_name
-        if card.distance_km is not None:
-            location = f"{location}\n{t('search_distance', language)}: {card.distance_km:.1f} km"
-        lines.append(f"{t('search_filter_location_label', language)}: {location}")
 
-    work_format = work_format_label(card.work_format, language)
-    if work_format:
-        lines.append(f"{t('search_filter_work_label', language)}: {work_format}")
+def format_public_card(
+    card: SpecialistPublicCard, language: str, *, description: str | None = None,
+) -> str:
+    lines = [card.display_name]
+    if card.is_promoted:
+        lines.append(t("search_promoted_profile", language))
+    if card.published_services:
+        lines.append(t("search_services_label", language))
+        lines.extend(format_public_specialist_service(service, language) for service in card.published_services)
+    elif card.service_deliveries:
+        lines.append(t("search_services_label", language))
+        described_titles = set()
+        for title, delivery in card.service_deliveries:
+            described_titles.add(title)
+            lines.append(format_public_service_line(title, delivery, language))
+        lines.extend(f"• {title}" for title in card.service_titles if title not in described_titles)
+    elif card.service_titles:
+        lines.append(f"{t('search_services_label', language)}: {', '.join(card.service_titles)}")
+    if card.profession_name or card.category_name:
+        lines.append(f"💼 {card.profession_name or card.category_name}")
 
+    if card.work_format == "remote" and not card.service_deliveries:
+        lines.append(f"📍 {work_format_label('remote', language)}")
+    else:
+        place = ", ".join(part for part in (card.city_name, card.country_name) if part)
+        work_format = work_format_label(card.work_format, language) if card.work_format and not card.service_deliveries else None
+        location = " · ".join(part for part in (place, work_format) if part)
+        if location:
+            lines.append(f"📍 {location}")
+        if card.distance_km is not None and card.work_format != "remote":
+            lines.append(f"📍 {format_approximate_distance(card.distance_km, language)}")
+
+    lines.append(public_availability_label(card.availability_status, language))
+    if not card.published_services:
+        lines.append(t("specialist_service_price_agreed", language))
     if card.experience_years is not None:
-        lines.append(
-            t("search_experience_years", language).format(
-                years=card.experience_years
-            )
-        )
-
-    if card.service_titles:
-        lines.append(
-            f"{t('search_services_label', language)}: "
-            f"{', '.join(card.service_titles)}"
-        )
+        lines.append(t("search_experience_years", language).format(years=card.experience_years))
     if card.skill_names:
         lines.append(
             f"{t('search_skills_label', language)}: "
@@ -4235,22 +4523,69 @@ def format_public_card(card: SpecialistPublicCard, language: str) -> str:
         rating = t("search_no_reviews", language)
     lines.append(f"{t('search_rating', language)}: {rating}")
 
-    description = public_safe_description(card.short_description)
+    description = public_safe_description(card.short_description if description is None else description)
 
     if description:
         lines.extend(["", description])
 
     return "\n".join(lines)
 
+async def public_card_view(
+    card: SpecialistPublicCard,
+    language: str,
+    results_page: int = 0,
+    *,
+    is_saved: bool = False,
+    favorites_page: int | None = None,
+    show_original: bool = False,
+    linked_card: bool = False,
+) -> tuple[str, InlineKeyboardMarkup]:
+    original = public_safe_description(card.short_description)
+    description = original
+    notice = ""
+    button = None
+    if original and show_original:
+        button = InlineKeyboardButton(
+            text=t("contact_show_translation_btn", language), callback_data="search_card_translate",
+        )
+    elif original:
+        translated = public_safe_description(await translate_public_profile_description(original, language))
+        if not translated:
+            notice = t("search_card_translation_unavailable", language)
+            button = InlineKeyboardButton(
+                text=t("search_geo_retry", language), callback_data="search_card_translate",
+            )
+        elif translated != original:
+            description = translated
+            button = InlineKeyboardButton(
+                text=t("contact_show_original_btn", language), callback_data="search_card_original",
+            )
+
+    text = format_public_card(card, language, description=description)
+    if notice:
+        text += "\n\n" + notice
+    keyboard = card_keyboard(
+        language, results_page, is_saved=is_saved, has_portfolio=card.has_portfolio,
+        favorites_page=favorites_page, translation_button=button, linked_card=linked_card,
+        professional_cabinet_id=card.professional_cabinet_id,
+    )
+    return text, keyboard
+
+
 async def show_filters(callback: CallbackQuery, state: FSMContext):
+    previous = await state.get_data()
+    message = callback.message
+    if message is not None and message.message_id in (previous.get("last_search_result_message_ids") or []):
+        await collapse_search_results_to_callback_message(callback=callback, state=state)
     await state.update_data(
         search_category_source="filters",
+        search_profession_multi=False,
     )
     data = await state.get_data()
     language = await get_search_language(state, callback)
 
-    await show_callback_message(
-        callback,
+    await show_tracked_search_menu(
+        callback, state,
         format_search_filters_summary(data, language),
         search_filters_keyboard(data, language),
     )
@@ -4266,64 +4601,21 @@ async def render_results(
 ):
     search_state = await state.get_state()
     data = await state.get_data()
-    language = await get_search_language(
-        state,
-        event,
-    )
-
-    platform_user_id = (
-        event.from_user.id
-        if event.from_user
-        else None
-    )
-
-    if platform_user_id is None:
-        if isinstance(event, CallbackQuery):
-            await event.answer(
-                t(
-                    "auth_required_start",
-                    language,
-                ),
-                show_alert=True,
-            )
-        else:
-            await event.answer(
-                t(
-                    "auth_required_start",
-                    language,
-                )
-            )
-        return
-
-    requester_user_id, tenant_id = (
-        await get_requester_context(
-            platform_user_id
-        )
-    )
-
-    if not requester_user_id or not tenant_id:
-        if isinstance(event, CallbackQuery):
-            await event.answer(
-                t(
-                    "auth_required_start",
-                    language,
-                ),
-                show_alert=True,
-            )
-        else:
-            await event.answer(
-                t(
-                    "auth_required_start",
-                    language,
-                )
-            )
-        return
-
     from_button = isinstance(event, CallbackQuery)
     source_message = event.message if from_button else event
+    platform_user_id = event.from_user.id if event.from_user else None
+    language = normalize_language(data.get("user_language") or getattr(event.from_user, "language_code", None))
+    if platform_user_id is None:
+        text = t("auth_required_start", language)
+        if from_button:
+            await event.answer(text, show_alert=True)
+        else:
+            await event.answer(text)
+        return
+
     processing_message = None
     if from_button:
-        await event.answer()
+        await event.answer(t("search_searching_specialists", language))
         if source_message is None:
             return
     else:
@@ -4338,6 +4630,10 @@ async def render_results(
         int(message_id) for message_id in messages_to_delete if message_id
     ))
 
+    search_data = data
+    gps_point = data.get("search_active_gps_point")
+    if data.get("location_state") == "gps" and gps_point and not data.get("country_wide"):
+        search_data = {**data, "latitude": gps_point[0], "longitude": gps_point[1]}
     error_key = None
     try:
         async with get_session() as session:
@@ -4348,12 +4644,13 @@ async def render_results(
                     platform_user_id=(
                         platform_user_id
                     ),
-                    data=data,
+                    data=search_data,
                     page=page,
                     fallback_language=(
                         language
                     ),
                     page_size=PER_PAGE,
+                    include_published_service=True,
                     default_radius_km=(
                         DEFAULT_RADIUS_KM
                     ),
@@ -4423,6 +4720,13 @@ async def render_results(
 
     await state.update_data(
         results_page=page,
+        result_service_title_query=getattr(filters, "service_title_query", None),
+        selected_service_title_query=None,
+        selected_specialist_id=None,
+        selected_professional_cabinet_id=None,
+        selected_profession_id=None,
+        selected_card_has_portfolio=False,
+        selected_card_favorites_page=None,
         result_specialist_ids=[
             str(item.specialist.id)
             for item in visible_results
@@ -4495,6 +4799,7 @@ async def render_results(
         await delete_telegram_messages(
             bot=source_message.bot, chat_id=source_message.chat.id,
             message_ids=[message_id for message_id in messages_to_delete if message_id not in keep_ids],
+            clear_keyboard_on_failure=True,
         )
         await state.update_data(
             last_menu_message_id=None, last_search_result_message_ids=[empty_message.message_id],
@@ -4504,6 +4809,7 @@ async def render_results(
     await delete_telegram_messages(
         bot=source_message.bot, chat_id=source_message.chat.id,
         message_ids=messages_to_delete,
+        clear_keyboard_on_failure=True,
     )
     await state.update_data(last_menu_message_id=None, last_search_result_message_ids=[])
 
@@ -4527,8 +4833,10 @@ async def render_results(
         )
         rendered_message_ids.append(card_message.message_id)
 
+    page_count = max(1, (total_count + PER_PAGE - 1) // PER_PAGE)
     navigation_message = await source_message.answer(
-        t("search_results_navigation", language), reply_markup=keyboard,
+        t("search_results_page_label", language).format(page=page + 1, total=page_count),
+        reply_markup=keyboard,
     )
     rendered_message_ids.append(navigation_message.message_id)
     await state.update_data(last_search_result_message_ids=rendered_message_ids)
@@ -4551,7 +4859,12 @@ async def start_search(
                 )
                 return
 
+        await callback.answer()
+        previous = await state.get_data()
         await state.clear()
+        saved_marketplace_searches = previous.get(MARKETPLACE_SEARCH_HISTORY)
+        if saved_marketplace_searches:
+            await state.update_data(**{MARKETPLACE_SEARCH_HISTORY: saved_marketplace_searches})
 
         async with get_session() as session:
             actor = await UserSearchService(
@@ -4590,16 +4903,25 @@ async def start_search(
         )
 
         await show_search_start(callback, state, language)
-        await callback.answer()
 
 
 async def show_search_start(
     callback: CallbackQuery, state: FSMContext, language: str,
 ) -> Message:
-    menu_message = await show_callback_message(
-        callback, t("search_start_screen", language), search_start_keyboard(language),
-    )
-    await state.update_data(last_menu_message_id=menu_message.message_id)
+    data = await state.get_data()
+    text = t("search_start_screen", language)
+    location = ", ".join(part for part in (data.get("city_name"), data.get("country_name")) if part)
+    if data.get("location_state") == "without":
+        location = t("search_location_without", language)
+    elif location and data.get("location_state") == "gps" and data.get("search_active_gps_point"):
+        location = f"{t('search_geo_point_scope', language)} · {location}"
+    if location:
+        text += "\n\n" + t("search_filter_location", language) + " " + location
+    menu_message = await show_callback_message(callback, text, search_start_keyboard(language))
+    updates = {"last_menu_message_id": menu_message.message_id}
+    if data.get("search_location_from_start"):
+        updates["search_location_from_start"] = False
+    await state.update_data(**updates)
     await state.set_state(SpecialistSearchFSM.entering_text_query)
     return menu_message
 
@@ -4640,94 +4962,84 @@ async def ask_text_search_query(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
 
 @search_router.callback_query(F.data == "SEARCH_HISTORY")
-async def show_search_history(
-    callback: CallbackQuery,
-    state: FSMContext,
-):
-    fallback_language = (
-        await get_search_language(
-            state,
-            callback,
-        )
-    )
-
+async def show_search_history(callback: CallbackQuery, state: FSMContext):
+    fallback_language = await get_search_language(state, callback)
     async with get_session() as session:
-        action = await UserSearchService(
-            session
-        ).list_history(
-            platform_user_id=(
-                callback.from_user.id
-            ),
-            fallback_language=(
-                fallback_language
-            ),
-            limit=5,
+        action = await UserSearchService(session).list_history(
+            platform_user_id=callback.from_user.id, fallback_language=fallback_language, limit=5,
         )
-
     language = action.actor.language
     history_items = action.result
+    lines = [t("search_history_title", language)]
+    for index, item in enumerate(history_items, start=1):
+        lines.extend(["", t("search_history_item", language).format(
+            number=index, query=format_search_history_item(item, language),
+        )])
+        if item.get("source"):
+            source = " ".join(item["source"].split())[:160]
+            lines.append(t("search_history_source", language).format(query=source))
+    text = "\n".join(lines) if history_items else t("search_history_empty", language)
+    await callback.answer()
+    menu = await show_callback_message(callback, text, search_history_keyboard(language, history_items))
+    await state.update_data(last_menu_message_id=menu.message_id)
+    await state.set_state(SpecialistSearchFSM.viewing_history)
 
-    if not history_items:
-        await callback.answer()
 
-        menu_message = await show_callback_message(
-            callback,
-            t(
-                "search_history_empty",
-                language,
-            ),
-            search_history_keyboard(
-                language
-            ),
-        )
-
+@search_router.callback_query(F.data.startswith("search_history_repeat:"))
+async def repeat_search_history(callback: CallbackQuery, state: FSMContext):
+    language = await get_search_language(state, callback)
+    if await state.get_state() != SpecialistSearchFSM.viewing_history.state:
+        await callback.answer(t("search_history_unavailable", language), show_alert=True)
+        return
+    try:
+        event_id = UUID((callback.data or "").partition(":")[2])
+        async with get_session() as session:
+            action = await UserSearchService(session).restore_history(
+                platform_user_id=callback.from_user.id, event_id=event_id, fallback_language=language,
+            )
+    except (ValueError, UserSearchAccessError):
+        await callback.answer(t("search_history_unavailable", language), show_alert=True)
+        return
+    async with main_menu_transition_lock(state):
+        if await state.get_state() != SpecialistSearchFSM.viewing_history.state:
+            await callback.answer(t("search_history_unavailable", language), show_alert=True)
+            return
         await state.update_data(
-            last_menu_message_id=(
-                menu_message.message_id
-            ),
+            **{key: value for key, value in action.result.items() if key != 'resume_page'},
+            user_language=action.actor.language,
+            search_geo_candidates=[], search_pending_gps_point=None, search_active_gps_point=None, page=0,
         )
+        await state.set_state(SpecialistSearchFSM.choosing_filters)
+    await render_results(event=callback, state=state, page=0)
+
+
+# MARKETPLACE_SPECIALIST_SRCH_01_TEXT
+# MARKETPLACE_SPECIALIST_NAV_02
+@search_router.callback_query(F.data == "search_history_resume")
+async def resume_last_search(callback: CallbackQuery, state: FSMContext, *, open_start_if_missing: bool = False):
+    language = await get_search_language(state, callback)
+    try:
+        async with get_session() as session:
+            action = await UserSearchService(session).restore_history(
+                platform_user_id=callback.from_user.id, event_id=None, fallback_language=language,
+            )
+    except (UserSearchSelectionError, UserSearchAccessError):
+        if open_start_if_missing:
+            await start_search(callback, state)
+        else:
+            await callback.answer(t("search_history_unavailable", language), show_alert=True)
         return
 
-    lines = [
-        t(
-            "search_history_title",
-            language,
-        ),
-        "",
-    ]
-
-    for index, payload in enumerate(
-        history_items,
-        start=1,
-    ):
-        lines.append(
-            t(
-                "search_history_item",
-                language,
-            ).format(
-                number=index,
-                query=format_search_history_item(
-                    payload,
-                    language,
-                ),
-            )
-        )
-
-    await callback.answer()
-
-    menu_message = await show_callback_message(
-        callback,
-        "\n".join(lines),
-        search_history_keyboard(
-            language
-        ),
-    )
-
+    filters = dict(action.result)
+    page = filters.pop("resume_page", 0)
     await state.update_data(
-        last_menu_message_id=(
-            menu_message.message_id
-        ),
+        **filters, user_language=action.actor.language, search_geo_candidates=[],
+        search_pending_gps_point=None, search_active_gps_point=None,
+        search_profession_multi=False, page=page,
     )
+    await state.set_state(SpecialistSearchFSM.choosing_filters)
+    await render_results(event=callback, state=state, page=page)
+
 
 @search_router.message(SpecialistSearchFSM.entering_text_query)
 async def receive_text_search_query(
@@ -4797,9 +5109,53 @@ async def receive_text_search_query(
     search_result = action.result
     parsed_query = search_result.parsed_query
     query = parsed_query.original_query
-    professions = list(
-        search_result.professions
+    professions = list(search_result.professions[:PER_PAGE])
+    service_title_query = getattr(search_result, "service_title_query", None)
+
+    location = {}
+    if (parsed_query.city_id or parsed_query.country_id or parsed_query.unresolved_city
+            or not data.get("location_state")):
+        location = dict(
+            city_id=str(parsed_query.city_id) if parsed_query.city_id else None,
+            city_name=parsed_query.city_name,
+            country_id=str(parsed_query.country_id) if parsed_query.country_id else None,
+            country_name=parsed_query.country_name,
+            latitude=parsed_query.latitude,
+            longitude=parsed_query.longitude,
+            country_wide=False,
+            search_active_gps_point=None,
+            location_state="city" if parsed_query.city_id else "without",
+        )
+
+    await state.update_data(
+        search_text_query=query,
+        service_title_query=service_title_query,
+        profession_ids=[
+            str(profession.id)
+            for profession in professions
+        ],
+        selected_profession_ids=[],
+        selected_profession_names=[],
+        **location,
+        profession_page=0,
+        search_profession_multi=False,
+        category_id=None, category_name=None, profession_id=None, profession_name=None,
     )
+
+    if service_title_query:
+        if parsed_query.unresolved_city and service_title_query != query:
+            menu = await edit_or_replace_tracked_menu_message(
+                message=message, menu_message_id=data.get("last_menu_message_id"),
+                delete_source_message=True,
+                text=t("search_task_city_unresolved", language).format(city=parsed_query.unresolved_city)
+                + "\n\n" + t("search_location_city_prompt", language),
+                reply_markup=search_city_input_keyboard(language),
+            )
+            await state.update_data(last_menu_message_id=menu, search_geo_candidates=[], search_geo_candidate_offset=0)
+            await state.set_state(SpecialistSearchFSM.entering_location_query)
+        else:
+            await render_results(event=message, state=state, page=0)
+        return
 
     if not professions:
         await delete_telegram_messages(
@@ -4864,35 +5220,33 @@ async def receive_text_search_query(
         )
         return
 
-    await state.update_data(
-        search_text_query=query,
-        profession_ids=[
-            str(profession.id)
-            for profession in professions
-        ],
-        selected_profession_ids=[],
-        selected_profession_names=[],
-        city_id=(
-            str(parsed_query.city_id)
-            if parsed_query.city_id
-            else None
-        ),
-        city_name=parsed_query.city_name,
-        country_id=(
-            str(parsed_query.country_id)
-            if parsed_query.country_id
-            else None
-        ),
-        country_name=(
-            parsed_query.country_name
-        ),
-        location_state=(
-            "city"
-            if parsed_query.city_id
-            else "without"
-        ),
-        profession_page=0,
-    )
+    task_code = search_result.task_code
+    if task_code or parsed_query.unresolved_city:
+        visible = professions[:5]
+        if task_code:
+            task = t(f"search_task_{task_code}", language)
+            key = "search_task_confirm_at" if parsed_query.city_name else "search_task_confirm"
+            prompt = t(key, language).format(task=task, city=parsed_query.city_name or "")
+        else:
+            prompt = t("search_text_query_matches", language).format(query=parsed_query.profession_query)
+        if parsed_query.unresolved_city:
+            prompt += "\n\n" + t("search_task_city_unresolved", language).format(city=parsed_query.unresolved_city)
+        rows = [
+            [InlineKeyboardButton(text=item_name(profession, language), callback_data=f"search_profession:{index}")]
+            for index, profession in enumerate(visible)
+        ]
+        rows.extend([
+            [InlineKeyboardButton(text=t("search_choose_category_btn", language), callback_data="search_filter_category")],
+            [InlineKeyboardButton(text=t("search_write_query_btn", language), callback_data="SEARCH_AI")],
+            [InlineKeyboardButton(text=t("search_menu", language), callback_data="search_menu")],
+        ])
+        menu = await edit_or_replace_tracked_menu_message(
+            message=message, menu_message_id=data.get("last_menu_message_id"),
+            delete_source_message=True, text=prompt, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+        )
+        await state.update_data(last_menu_message_id=menu, profession_ids=[str(item.id) for item in visible])
+        await state.set_state(SpecialistSearchFSM.choosing_profession)
+        return
 
     if len(professions) == 1:
         profession = professions[0]
@@ -4917,11 +5271,6 @@ async def receive_text_search_query(
                     language,
                 )
             ],
-            location_state=(
-                "city"
-                if parsed_query.city_id
-                else "without"
-            ),
             page=0,
         )
         await render_results(
@@ -4977,8 +5326,8 @@ async def back_to_search_filters(callback: CallbackQuery, state: FSMContext):
 async def open_advanced_search_filters(callback: CallbackQuery, state: FSMContext):
     language = await get_search_language(state, callback)
 
-    await show_callback_message(
-        callback,
+    await show_tracked_search_menu(
+        callback, state,
         t("search_advanced_filters", language),
         search_advanced_filters_keyboard(language),
     )
@@ -5009,8 +5358,8 @@ async def open_category_filter(callback: CallbackQuery, state: FSMContext):
     if not categories:
         await callback.answer()
 
-        menu_message = await show_callback_message(
-            callback,
+        menu_message = await show_tracked_search_menu(
+            callback, state,
             t(
                 "search_categories_missing",
                 language,
@@ -5041,8 +5390,8 @@ async def open_category_filter(callback: CallbackQuery, state: FSMContext):
         category_page=0,
     )
 
-    await show_callback_message(
-        callback,
+    await show_tracked_search_menu(
+        callback, state,
         category_selection_text(
             language,
             selected_names,
@@ -5057,7 +5406,7 @@ async def open_category_filter(callback: CallbackQuery, state: FSMContext):
                 "search_filters"
                 if data.get("search_category_source")
                 == "filters"
-                else "search_start"
+                else "search_return_to_start"
             ),
             back_text_key=(
                 "search_back_to_filters_btn"
@@ -5121,8 +5470,8 @@ async def paginate_categories(
         category_page=page,
     )
 
-    await show_callback_message(
-        callback,
+    await show_tracked_search_menu(
+        callback, state,
         category_selection_text(
             language,
             selected_names,
@@ -5137,7 +5486,7 @@ async def paginate_categories(
                 "search_filters"
                 if data.get("search_category_source")
                 == "filters"
-                else "search_start"
+                else "search_return_to_start"
             ),
             back_text_key=(
                 "search_back_to_filters_btn"
@@ -5197,25 +5546,34 @@ async def choose_category(callback: CallbackQuery, state: FSMContext):
         )
         return
 
+    same_category = data.get("category_id") == str(selection.category_id)
     await state.update_data(
+        selected_profession_ids=data.get("selected_profession_ids", []) if same_category else [],
+        selected_profession_names=data.get("selected_profession_names", []) if same_category else [],
         category_id=str(selection.category_id),
         category_name=selection.category_name,
         profession_id=None,
         profession_name=None,
-        location_state="without",
+        service_title_query=None,
         page=0,
     )
 
-    await open_profession_filter(callback, state)
+    await show_profession_picker(callback, state)
 
 
-@search_router.callback_query(
-    F.data == "search_filter_profession"
-)
-async def open_profession_filter(
-    callback: CallbackQuery,
-    state: FSMContext,
-):
+@search_router.callback_query(F.data == "search_filter_profession")
+async def open_profession_filter(callback: CallbackQuery, state: FSMContext):
+    await state.update_data(search_profession_multi=False)
+    await show_profession_picker(callback, state)
+
+
+@search_router.callback_query(F.data == "search_profession_multi")
+async def open_multiple_professions(callback: CallbackQuery, state: FSMContext):
+    await state.update_data(search_profession_multi=True)
+    await show_profession_picker(callback, state)
+
+
+async def show_profession_picker(callback: CallbackQuery, state: FSMContext):
     data = await state.get_data()
     language = await get_search_language(
         state,
@@ -5261,13 +5619,12 @@ async def open_profession_filter(
         profession_page=0,
     )
 
-    await show_callback_message(
-        callback,
-        profession_selection_text(
-            language,
-            selected_ids,
-        ),
+    await show_tracked_search_menu(
+        callback, state,
+        profession_selection_text(language, selected_ids) if data.get("search_profession_multi")
+        else t("search_choose_profession", language),
         profession_keyboard(
+            multiple=bool(data.get("search_profession_multi")),
             professions=professions,
             page=0,
             language=language,
@@ -5287,7 +5644,7 @@ async def open_profession_filter(
 @search_router.callback_query(F.data.startswith("search_professions_page:"))
 async def paginate_professions(callback: CallbackQuery, state: FSMContext):
     page = callback_index(callback)
-    if page is None:
+    if page is None or page < 0 or await state.get_state() != SpecialistSearchFSM.choosing_profession.state:
         await callback.answer()
         return
 
@@ -5301,18 +5658,20 @@ async def paginate_professions(callback: CallbackQuery, state: FSMContext):
             language=language,
         )
     )
+    if page * PER_PAGE >= len(professions):
+        await callback.answer()
+        return
     await state.update_data(
         profession_ids=[str(item.id) for item in professions],
         profession_page=page,
     )
 
-    await show_callback_message(
-        callback,
-        profession_selection_text(
-            language,
-            data.get("selected_profession_ids") or [],
-        ),
+    await show_tracked_search_menu(
+        callback, state,
+        profession_selection_text(language, data.get("selected_profession_ids"))
+        if data.get("search_profession_multi") else t("search_choose_profession", language),
         profession_keyboard(
+            multiple=bool(data.get("search_profession_multi")),
             professions=professions,
             page=page,
             language=language,
@@ -5336,6 +5695,9 @@ async def select_all_professions(
     state: FSMContext,
 ):
     data = await state.get_data()
+    if not data.get("search_profession_multi") or await state.get_state() != SpecialistSearchFSM.choosing_profession.state:
+        await callback.answer()
+        return
     language = await get_search_language(
         state,
         callback,
@@ -5363,7 +5725,8 @@ async def select_all_professions(
         data.get("selected_profession_names") or []
     )
 
-    for profession in professions:
+    start = page * PER_PAGE
+    for profession in professions[start:start + PER_PAGE]:
         profession_id = str(profession.id)
 
         if profession_id in selected_ids:
@@ -5387,13 +5750,14 @@ async def select_all_professions(
         profession_page=page,
     )
 
-    await show_callback_message(
-        callback,
+    await show_tracked_search_menu(
+        callback, state,
         profession_selection_text(
             language,
             selected_ids,
         ),
         profession_keyboard(
+            multiple=True,
             professions=professions,
             page=page,
             language=language,
@@ -5410,6 +5774,9 @@ async def select_all_professions(
 async def toggle_profession(callback: CallbackQuery, state: FSMContext):
     index = callback_index(callback)
     data = await state.get_data()
+    if not data.get("search_profession_multi") or await state.get_state() != SpecialistSearchFSM.choosing_profession.state:
+        await callback.answer()
+        return
     language = await get_search_language(state, callback)
     profession_ids = data.get("profession_ids") or []
 
@@ -5485,10 +5852,12 @@ async def toggle_profession(callback: CallbackQuery, state: FSMContext):
         )
     )
 
-    await show_callback_message(
-        callback,
+    await state.update_data(profession_ids=[str(item.id) for item in professions])
+    await show_tracked_search_menu(
+        callback, state,
         profession_selection_text(language, selected_ids),
         profession_keyboard(
+            multiple=True,
             professions=professions,
             page=page,
             language=language,
@@ -5505,6 +5874,9 @@ async def toggle_profession(callback: CallbackQuery, state: FSMContext):
 @search_router.callback_query(F.data == "search_professions_reset")
 async def reset_selected_professions(callback: CallbackQuery, state: FSMContext):
     data = await state.get_data()
+    if not data.get("search_profession_multi") or await state.get_state() != SpecialistSearchFSM.choosing_profession.state:
+        await callback.answer()
+        return
     language = await get_search_language(state, callback)
     category_id = UUID(data["category_id"]) if data.get("category_id") else None
     page = int(data.get("profession_page") or 0)
@@ -5523,10 +5895,12 @@ async def reset_selected_professions(callback: CallbackQuery, state: FSMContext)
         )
     )
 
-    await show_callback_message(
-        callback,
+    await state.update_data(profession_ids=[str(item.id) for item in professions])
+    await show_tracked_search_menu(
+        callback, state,
         profession_selection_text(language, []),
         profession_keyboard(
+            multiple=True,
             professions=professions,
             page=page,
             language=language,
@@ -5559,7 +5933,6 @@ async def apply_selected_professions(callback: CallbackQuery, state: FSMContext)
         profession_name=", ".join(selected_names),
         selected_profession_ids=selected_ids,
         selected_profession_names=selected_names,
-        location_state="without",
         page=0,
     )
     await render_results(event=callback, state=state, page=0)
@@ -5570,6 +5943,9 @@ async def choose_profession(callback: CallbackQuery, state: FSMContext):
     data = await state.get_data()
     language = await get_search_language(state, callback)
     profession_ids = data.get("profession_ids") or []
+    if data.get("search_profession_multi") or await state.get_state() != SpecialistSearchFSM.choosing_profession.state:
+        await callback.answer()
+        return
 
     if (
         index is None
@@ -5579,10 +5955,10 @@ async def choose_profession(callback: CallbackQuery, state: FSMContext):
         await callback.answer()
         return
 
-    category_id = data.get(
-        "category_id"
-    )
+    await open_single_profession_result(callback, state, profession_ids[index], data.get("category_id"), language)
 
+
+async def open_single_profession_result(callback, state, profession_id, category_id, language):
     try:
         async with get_session() as session:
             action = await UserSearchService(
@@ -5591,9 +5967,7 @@ async def choose_profession(callback: CallbackQuery, state: FSMContext):
                 platform_user_id=(
                     callback.from_user.id
                 ),
-                profession_id=(
-                    profession_ids[index]
-                ),
+                profession_id=profession_id,
                 category_id=category_id,
                 fallback_language=language,
             )
@@ -5616,7 +5990,11 @@ async def choose_profession(callback: CallbackQuery, state: FSMContext):
     await state.update_data(
         profession_id=str(selection.profession_id),
         profession_name=selection.profession_name,
-        location_state="without",
+        category_id=str(selection.category_id),
+        search_profession_multi=False,
+        selected_profession_ids=[str(selection.profession_id)],
+        selected_profession_names=[selection.profession_name],
+        service_title_query=None,
         page=0,
     )
     await render_results(event=callback, state=state, page=0)
@@ -5627,6 +6005,7 @@ async def open_location_filter(
     callback: CallbackQuery,
     state: FSMContext,
 ):
+    await callback.answer()
     fallback_language = (
         await get_search_language(
             state,
@@ -5648,33 +6027,43 @@ async def open_location_filter(
         )
 
     language = actor.language
-
-    await show_callback_message(
-        callback,
-        t(
-            "search_location_prompt",
-            language,
-        ),
-        search_location_keyboard(
-            language
-        ),
+    data = await state.get_data()
+    from_search_start = bool(data.get("search_location_from_start")) or (
+        await state.get_state() == SpecialistSearchFSM.entering_text_query.state
     )
+    await state.update_data(search_location_from_start=from_search_start, search_pending_gps_point=None)
+    await state.set_state(SpecialistSearchFSM.choosing_filters)
+    await show_tracked_search_menu(
+        callback, state, t("search_location_prompt", language),
+        search_location_keyboard(language, from_search_start=from_search_start),
+    )
+
+
+@search_router.callback_query(F.data == "search_location_back_to_start")
+async def back_from_location_to_search_start(callback: CallbackQuery, state: FSMContext):
+    language = await get_search_language(state, callback)
     await callback.answer()
+    await show_search_start(callback, state, language)
+
+
+def search_city_input_keyboard(language: str, *, back_to_location: bool = True) -> InlineKeyboardMarkup:
+    key = "search_back" if back_to_location else "search_back_to_filters_btn"
+    route = "search_filter_location" if back_to_location else "search_filters"
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=t(key, language), callback_data=route)],
+        [InlineKeyboardButton(text=t("search_menu", language), callback_data="search_menu")],
+    ])
+
 
 @search_router.callback_query(F.data == "search_location_city")
 async def start_location_city_search(callback: CallbackQuery, state: FSMContext):
-    data = await state.get_data()
     language = await get_search_language(state, callback)
-
-    await show_callback_message(
-        callback,
-        t("search_location_city_prompt", language),
-        InlineKeyboardMarkup(
-            inline_keyboard=[
-                [InlineKeyboardButton(text=t("search_back_to_filters_btn", language), callback_data="search_filters")],
-                [InlineKeyboardButton(text=t("search_menu", language), callback_data="search_menu")],
-            ]
-        ),
+    menu = await show_callback_message(
+        callback, t("search_location_city_prompt", language), search_city_input_keyboard(language),
+    )
+    await state.update_data(
+        last_menu_message_id=menu.message_id, search_geo_candidates=[], search_geo_candidate_offset=0,
+        search_pending_gps_point=None,
     )
     await state.set_state(SpecialistSearchFSM.entering_location_query)
     await callback.answer()
@@ -5682,18 +6071,26 @@ async def start_location_city_search(callback: CallbackQuery, state: FSMContext)
 @search_router.callback_query(F.data == "search_location_without")
 async def choose_search_without_location(callback: CallbackQuery, state: FSMContext):
     language = await get_search_language(state, callback)
+    data = await state.get_data()
 
     await state.update_data(
         location_state="without",
         country_id=None,
+        country_name=None,
         city_id=None,
         city_name=None,
         latitude=None,
         longitude=None,
         country_wide=False,
+        search_pending_gps_point=None,
+        search_active_gps_point=None,
         page=0,
     )
 
+    if data.get("search_location_from_start"):
+        await callback.answer()
+        await show_search_start(callback, state, language)
+        return
     await render_results(event=callback, state=state, page=0)
 
 @search_router.message(SpecialistSearchFSM.entering_location_query)
@@ -5701,6 +6098,12 @@ async def receive_location_query(
     message: Message,
     state: FSMContext,
 ):
+    if message.location is not None:
+        await delete_telegram_messages(
+            bot=message.bot, chat_id=message.chat.id, message_ids=[message.message_id],
+        )
+        return
+
     data = await state.get_data()
     fallback_language = (
         await get_search_language(
@@ -5750,35 +6153,7 @@ async def receive_location_query(
                     ),
                     fallback_language,
                 ),
-                reply_markup=InlineKeyboardMarkup(
-                    inline_keyboard=[
-                        [
-                            InlineKeyboardButton(
-                                text=t(
-                                    (
-                                        "search_back_to_"
-                                        "filters_btn"
-                                    ),
-                                    fallback_language,
-                                ),
-                                callback_data=(
-                                    "search_filters"
-                                ),
-                            )
-                        ],
-                        [
-                            InlineKeyboardButton(
-                                text=t(
-                                    "search_menu",
-                                    fallback_language,
-                                ),
-                                callback_data=(
-                                    "search_menu"
-                                ),
-                            )
-                        ],
-                    ]
-                ),
+                reply_markup=search_city_input_keyboard(fallback_language),
             )
         )
 
@@ -5927,6 +6302,7 @@ async def receive_location_query(
 
     await state.update_data(
         search_geo_candidates=candidate_state,
+        search_geo_candidate_offset=0,
         last_menu_message_id=(
             menu_message_id
         ),
@@ -5934,374 +6310,186 @@ async def receive_location_query(
     await state.set_state(
         SpecialistSearchFSM.choosing_geo_place
     )
+
+
+def search_gps_wait_keyboard(language: str) -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text=t("search_send_geo_btn", language), request_location=True)],
+            [KeyboardButton(text=t("search_location_city", language)), KeyboardButton(text=t("cancel", language))],
+        ],
+        resize_keyboard=True,
+    )
+
+
+async def replace_search_gps_prompt(
+    message: Message,
+    state: FSMContext,
+    *,
+    text: str,
+    keyboard: InlineKeyboardMarkup | None = None,
+    delete_input: bool = True,
+):
+    data = await state.get_data()
+    menu_id = await edit_or_replace_tracked_menu_message(
+        message=message, menu_message_id=data.get("last_menu_message_id"),
+        delete_source_message=delete_input, text=text, reply_markup=ReplyKeyboardRemove(),
+    )
+    await state.update_data(last_menu_message_id=menu_id)
+    if keyboard is not None:
+        menu_id = await edit_or_replace_tracked_menu_message(
+            message=message, menu_message_id=menu_id, text=text, reply_markup=keyboard,
+        )
+        await state.update_data(last_menu_message_id=menu_id)
 
 
 @search_router.callback_query(F.data == "search_location_geo")
 async def start_location_geo_search(callback: CallbackQuery, state: FSMContext):
-    language = await get_search_language(
-        state,
-        callback,
-    )
+    language = await get_search_language(state, callback)
     await callback.answer()
-
-    menu_message = await replace_callback_menu_message(
-        callback=callback,
-        text=t(
-            "search_geo_prompt",
-            language,
-        ),
-        reply_markup=ReplyKeyboardMarkup(
-            keyboard=[
-                [
-                    KeyboardButton(
-                        text=t(
-                            "search_send_geo_btn",
-                            language,
-                        ),
-                        request_location=True,
-                    )
-                ]
-            ],
-            resize_keyboard=True,
-            one_time_keyboard=True,
-        ),
-    )
-
-    await state.set_state(
-        SpecialistSearchFSM.waiting_geo
-    )
-    await state.update_data(
-        last_menu_message_id=(
-            menu_message.message_id
-        ),
-    )
+    async with main_menu_transition_lock(state):
+        menu = await replace_callback_menu_message(
+            callback=callback, text=t("search_geo_prompt", language),
+            reply_markup=search_gps_wait_keyboard(language),
+        )
+        await state.update_data(last_menu_message_id=menu.message_id, search_pending_gps_point=None)
+        await state.set_state(SpecialistSearchFSM.waiting_geo)
 
 
 @search_router.message(SpecialistSearchFSM.waiting_geo)
-async def receive_geo(
-    message: Message,
-    state: FSMContext,
-):
-    data = await state.get_data()
-    fallback_language = (
-        await get_search_language(
-            state,
-            message,
-        )
-    )
+async def receive_geo(message: Message, state: FSMContext):
+    language = await get_search_language(state, message)
+    location = message.location
+    async with main_menu_transition_lock(state):
+        if await state.get_state() != SpecialistSearchFSM.waiting_geo.state:
+            if location is not None:
+                await delete_telegram_messages(
+                    bot=message.bot, chat_id=message.chat.id, message_ids=[message.message_id],
+                )
+            return
+        data = await state.get_data()
+        gps_menu_id = data.get("last_menu_message_id")
+        if location is None:
+            query = (message.text or "").strip()
+            if query == t("cancel", language):
+                await state.set_state(SpecialistSearchFSM.choosing_filters)
+                await replace_search_gps_prompt(
+                    message, state, text=t("search_location_prompt", language),
+                    keyboard=search_location_keyboard(language, from_search_start=bool(data.get("search_location_from_start"))),
+                )
+                return
+            if not query:
+                menu_id = await edit_or_replace_tracked_menu_message(
+                    message=message, menu_message_id=gps_menu_id, delete_source_message=True,
+                    text=t("search_geo_prompt", language), reply_markup=search_gps_wait_keyboard(language),
+                )
+                await state.update_data(last_menu_message_id=menu_id)
+                return
 
-    if not message.location:
-        await delete_telegram_messages(
-            bot=message.bot,
-            chat_id=message.chat.id,
-            message_ids=[
-                message.message_id
-            ],
-        )
-
-        menu_message_id = (
-            await edit_or_replace_tracked_menu_message(
-                message=message,
-                menu_message_id=data.get(
-                    "last_menu_message_id"
-                ),
-                text=t(
-                    "search_geo_required",
-                    fallback_language,
-                ),
-                reply_markup=ReplyKeyboardMarkup(
-                    keyboard=[
-                        [
-                            KeyboardButton(
-                                text=t(
-                                    (
-                                        "search_send_"
-                                        "geo_btn"
-                                    ),
-                                    fallback_language,
-                                ),
-                                request_location=True,
-                            )
-                        ]
-                    ],
-                    resize_keyboard=True,
-                    one_time_keyboard=True,
-                ),
+            await state.set_state(SpecialistSearchFSM.entering_location_query)
+            manual_button = query == t("search_location_city", language)
+            await replace_search_gps_prompt(
+                message, state, text=t("search_location_city_prompt", language),
+                keyboard=search_city_input_keyboard(language) if manual_button else None,
+                delete_input=manual_button,
             )
-        )
+            if manual_button:
+                return
 
-        await state.update_data(
-            last_menu_message_id=(
-                menu_message_id
-            ),
-        )
+    if location is None:
+        await receive_location_query(message, state)
         return
 
+    failure_key = None
+    candidates = []
     try:
         async with get_session() as session:
-            action = await (
-                UserSearchLocationService(
-                    session
-                ).nearby_places(
-                    platform_user_id=(
-                        message.from_user.id
-                        if message.from_user
-                        else None
-                    ),
-                    latitude=(
-                        message.location.latitude
-                    ),
-                    longitude=(
-                        message.location.longitude
-                    ),
-                    fallback_language=(
-                        fallback_language
-                    ),
-                    limit=4,
-                )
+            action = await UserSearchLocationService(session).nearby_places(
+                platform_user_id=message.from_user.id if message.from_user else None,
+                latitude=location.latitude, longitude=location.longitude,
+                fallback_language=language, limit=4,
             )
-    except (
-        GeoServiceError,
-        UserSearchLocationError,
-    ) as exc:
+    except (GeoServiceError, UserSearchLocationError) as exc:
         logger.warning(
-            (
-                "search_geo_nearby_failed "
-                "telegram_id=%s error=%s"
-            ),
-            (
-                message.from_user.id
-                if message.from_user
-                else None
-            ),
-            exc,
+            "search_geo_nearby_failed telegram_id=%s error_type=%s",
+            message.from_user.id if message.from_user else None, type(exc).__name__,
         )
-
-        await delete_telegram_messages(
-            bot=message.bot,
-            chat_id=message.chat.id,
-            message_ids=[
-                message.message_id
-            ],
+        failure_key = "search_geo_provider_error"
+    else:
+        language = action.actor.language
+        candidates = dedupe_geo_candidate_states(
+            [candidate.to_state() for candidate in action.result], limit=4,
         )
-
-        error_text = (
-            f"{t(
-                'search_geo_provider_error',
-                fallback_language,
-            )}"
-            "\n\n"
-            f"{t(
-                'search_location_prompt',
-                fallback_language,
-            )}"
+        logger.info(
+            "search_geo_nearby_completed telegram_id=%s candidates=%s",
+            message.from_user.id if message.from_user else None, len(action.result),
         )
+        if not candidates:
+            failure_key = "search_geo_candidates_not_found"
 
-        menu_message_id = (
-            await edit_or_replace_tracked_menu_message(
-                message=message,
-                menu_message_id=data.get(
-                    "last_menu_message_id"
-                ),
-                text=error_text,
-                reply_markup=(
-                    ReplyKeyboardRemove()
-                ),
+    async with main_menu_transition_lock(state):
+        current = await state.get_data()
+        if (
+            await state.get_state() != SpecialistSearchFSM.waiting_geo.state
+            or current.get("last_menu_message_id") != gps_menu_id
+        ):
+            await delete_telegram_messages(
+                bot=message.bot, chat_id=message.chat.id, message_ids=[message.message_id],
             )
-        )
+            return
 
-        menu_message_id = (
-            await edit_or_replace_tracked_menu_message(
-                message=message,
-                menu_message_id=menu_message_id,
-                text=error_text,
-                reply_markup=(
-                    search_geo_empty_keyboard(
-                        fallback_language
-                    )
-                ),
+        if failure_key:
+            await state.set_state(SpecialistSearchFSM.entering_location_query)
+            await replace_search_gps_prompt(
+                message, state,
+                text=t(failure_key, language) + "\n\n" + t("search_location_city_prompt", language),
+                keyboard=search_city_input_keyboard(language),
             )
-        )
+            return
 
+        await replace_search_gps_prompt(
+            message, state,
+            text=t("search_geo_candidates_prompt", language) + "\n\n" + t("search_geo_nearby_prompt", language),
+            keyboard=search_geo_candidates_keyboard(candidates, language, use_gps_point=True),
+        )
         await state.update_data(
-            last_menu_message_id=(
-                menu_message_id
-            ),
+            search_geo_candidates=candidates, search_geo_candidate_offset=0,
+            search_pending_gps_point=(location.latitude, location.longitude),
         )
-        return
+        await state.set_state(SpecialistSearchFSM.choosing_geo_place)
 
-    language = action.actor.language
-    candidates = action.result
-
-    logger.info(
-        (
-            "search_geo_nearby_completed "
-            "telegram_id=%s candidates=%s"
-        ),
-        (
-            message.from_user.id
-            if message.from_user
-            else None
-        ),
-        len(candidates),
-    )
-
-    candidate_state = (
-        dedupe_geo_candidate_states(
-            [
-                candidate.to_state()
-                for candidate in candidates
-            ],
-            limit=4,
-        )
-    )
-
-    if not candidate_state:
-        await delete_telegram_messages(
-            bot=message.bot,
-            chat_id=message.chat.id,
-            message_ids=[
-                message.message_id
-            ],
-        )
-
-        empty_text = (
-            f"{t(
-                'search_geo_candidates_not_found',
-                language,
-            )}"
-            "\n\n"
-            f"{t(
-                'search_location_prompt',
-                language,
-            )}"
-        )
-
-        menu_message_id = (
-            await edit_or_replace_tracked_menu_message(
-                message=message,
-                menu_message_id=data.get(
-                    "last_menu_message_id"
-                ),
-                text=empty_text,
-                reply_markup=(
-                    ReplyKeyboardRemove()
-                ),
-            )
-        )
-
-        menu_message_id = (
-            await edit_or_replace_tracked_menu_message(
-                message=message,
-                menu_message_id=menu_message_id,
-                text=empty_text,
-                reply_markup=(
-                    search_geo_empty_keyboard(
-                        language
-                    )
-                ),
-            )
-        )
-
-        await state.update_data(
-            last_menu_message_id=(
-                menu_message_id
-            ),
-        )
-        return
-
-    await delete_telegram_messages(
-        bot=message.bot,
-        chat_id=message.chat.id,
-        message_ids=[
-            message.message_id
-        ],
-    )
-
-    candidates_text = (
-        f"{t(
-            'search_geo_candidates_prompt',
-            language,
-        )}"
-        "\n\n"
-        f"{t(
-            'search_geo_nearby_prompt',
-            language,
-        )}"
-    )
-
-    menu_message_id = (
-        await edit_or_replace_tracked_menu_message(
-            message=message,
-            menu_message_id=data.get(
-                "last_menu_message_id"
-            ),
-            text=candidates_text,
-            reply_markup=ReplyKeyboardRemove(),
-        )
-    )
-
-    menu_message_id = (
-        await edit_or_replace_tracked_menu_message(
-            message=message,
-            menu_message_id=menu_message_id,
-            text=candidates_text,
-            reply_markup=(
-                search_geo_candidates_keyboard(
-                    candidate_state,
-                    language,
-                )
-            ),
-        )
-    )
-
-    await state.update_data(
-        search_geo_candidates=candidate_state,
-        last_menu_message_id=(
-            menu_message_id
-        ),
-    )
-    await state.set_state(
-        SpecialistSearchFSM.choosing_geo_place
-    )
 
 @search_router.callback_query(F.data == "search_geo_other")
 async def search_geo_other_options(callback: CallbackQuery, state: FSMContext):
-    language = await get_search_language(state, callback)
-
-    await show_callback_message(
-        callback,
-        t("search_location_city_prompt", language),
-        InlineKeyboardMarkup(
-            inline_keyboard=[
-                [InlineKeyboardButton(text=t("search_back_to_filters_btn", language), callback_data="search_filters")],
-                [InlineKeyboardButton(text=t("search_menu", language), callback_data="search_menu")],
-            ]
-        ),
-    )
-    await state.set_state(SpecialistSearchFSM.entering_location_query)
+    data = await state.get_data()
+    candidates = data.get("search_geo_candidates") or []
+    offset = data.get("search_geo_candidate_offset", 0) + SEARCH_GEO_PAGE_SIZE
+    if await state.get_state() == SpecialistSearchFSM.choosing_geo_place.state and offset < len(candidates):
+        language = await get_search_language(state, callback)
+        menu = await show_callback_message(
+            callback, t("search_geo_candidates_prompt", language),
+            search_geo_candidates_keyboard(
+                candidates, language, offset=offset, use_gps_point=bool(data.get("search_pending_gps_point")),
+            ),
+        )
+        await state.update_data(search_geo_candidate_offset=offset, last_menu_message_id=menu.message_id)
     await callback.answer()
 
 
 @search_router.callback_query(F.data == "search_geo_retry")
 async def search_geo_retry(callback: CallbackQuery, state: FSMContext):
-    language = await get_search_language(state, callback)
+    await start_location_city_search(callback, state)
 
-    await show_callback_message(
-        callback,
-        t("search_location_prompt", language),
-        search_location_keyboard(language),
-    )
-    await state.set_state(SpecialistSearchFSM.choosing_filters)
-    await callback.answer()
-
+@search_router.callback_query(F.data == "search_geo_use_point")
 @search_router.callback_query(F.data.startswith("search_geo_place:"))
 async def choose_search_geo_place(
     callback: CallbackQuery,
     state: FSMContext,
 ):
-    index = callback_index(callback)
+    use_gps_point = callback.data == "search_geo_use_point"
     data = await state.get_data()
+    gps_point = data.get("search_pending_gps_point") if use_gps_point else None
+    index = (0 if gps_point else None) if use_gps_point else callback_index(callback)
     fallback_language = (
         await get_search_language(
             state,
@@ -6398,11 +6586,16 @@ async def choose_search_geo_place(
 
     await state.update_data(
         country_id=str(place.country_id),
+        country_name=place.country_name,
+        country_wide=bool(not gps_point and data.get("country_wide")
+                          and data.get("country_id") == str(place.country_id)),
         city_id=str(place.city_id),
         city_name=place.city_name,
         latitude=place.latitude,
         longitude=place.longitude,
-        location_state="selected",
+        location_state="gps" if gps_point else "selected",
+        search_active_gps_point=gps_point,
+        search_pending_gps_point=None,
         radius_km=(
             data.get("radius_km")
             or DEFAULT_RADIUS_KM
@@ -6410,6 +6603,10 @@ async def choose_search_geo_place(
         search_geo_candidates=[],
         page=0,
     )
+    if data.get("search_location_from_start"):
+        await callback.answer()
+        await show_search_start(callback, state, language)
+        return
     await render_results(
         event=callback,
         state=state,
@@ -6446,13 +6643,30 @@ async def log_search_filters_changed(
 async def open_radius_filter(callback: CallbackQuery, state: FSMContext):
     data = await state.get_data()
     language = await get_search_language(state, callback)
-    await show_callback_message(callback, t("search_radius_prompt", language), search_radius_keyboard(language))
+    if has_search_radius(data):
+        await show_tracked_search_menu(callback, state, t("search_radius_prompt", language), search_radius_keyboard(language, data))
+    else:
+        keyboard = search_city_input_keyboard(language, back_to_location=False)
+        if data.get("work_format") != "remote":
+            keyboard.inline_keyboard.insert(0, [
+                InlineKeyboardButton(text=t("search_filter_location", language), callback_data="search_filter_location"),
+            ])
+        if has_search_country(data):
+            keyboard.inline_keyboard.insert(0, [
+                InlineKeyboardButton(text=search_country_radius_label(data, language), callback_data="search_radius:country"),
+            ])
+        await show_tracked_search_menu(callback, state, search_radius_unavailable(data, language), keyboard)
     await callback.answer()
 
 
 @search_router.callback_query(F.data.startswith("search_radius:"))
 async def choose_radius(callback: CallbackQuery, state: FSMContext):
-    value = (callback.data or "").split(":", 1)[1]
+    value = (callback.data or "").partition(":")[2]
+    data = await state.get_data()
+    applicable = has_search_country(data) if value == "country" else has_search_radius(data)
+    if not applicable:
+        await open_radius_filter(callback, state)
+        return
 
     if value == "country":
         await state.update_data(country_wide=True, page=0)
@@ -6482,7 +6696,7 @@ async def choose_radius(callback: CallbackQuery, state: FSMContext):
 async def open_work_format_filter(callback: CallbackQuery, state: FSMContext):
     data = await state.get_data()
     language = await get_search_language(state, callback)
-    await show_callback_message(callback, t("search_work_prompt", language), search_work_format_keyboard(language))
+    await show_tracked_search_menu(callback, state, t("search_work_prompt", language), search_work_format_keyboard(language))
     await callback.answer()
 
 
@@ -6505,6 +6719,8 @@ async def choose_work_format_filter(callback: CallbackQuery, state: FSMContext):
             city_name=None,
             latitude=None,
             longitude=None,
+            search_pending_gps_point=None,
+            search_active_gps_point=None,
             radius_km=None,
             country_wide=False,
             page=0,
@@ -6526,7 +6742,7 @@ async def choose_work_format_filter(callback: CallbackQuery, state: FSMContext):
 async def open_language_filter(callback: CallbackQuery, state: FSMContext):
     data = await state.get_data()
     language = await get_search_language(state, callback)
-    await show_callback_message(callback, t("search_language_prompt", language), search_language_keyboard(language))
+    await show_tracked_search_menu(callback, state, t("search_language_prompt", language), search_language_keyboard(language))
     await callback.answer()
 
 
@@ -6585,8 +6801,8 @@ async def choose_language_filter(
 @search_router.callback_query(F.data == "search_filter_availability")
 async def open_availability_filter(callback: CallbackQuery, state: FSMContext):
     language = await get_search_language(state, callback)
-    await show_callback_message(
-        callback,
+    await show_tracked_search_menu(
+        callback, state,
         t("search_availability_prompt", language),
         search_availability_keyboard(language),
     )
@@ -6617,8 +6833,8 @@ async def choose_availability_filter(callback: CallbackQuery, state: FSMContext)
 @search_router.callback_query(F.data == "search_filter_verified")
 async def open_verified_filter(callback: CallbackQuery, state: FSMContext):
     language = await get_search_language(state, callback)
-    await show_callback_message(
-        callback,
+    await show_tracked_search_menu(
+        callback, state,
         t("search_verified_prompt", language),
         search_verified_keyboard(language),
     )
@@ -6649,8 +6865,8 @@ async def choose_verified_filter(callback: CallbackQuery, state: FSMContext):
 @search_router.callback_query(F.data == "search_filter_rating")
 async def open_rating_filter(callback: CallbackQuery, state: FSMContext):
     language = await get_search_language(state, callback)
-    await show_callback_message(
-        callback,
+    await show_tracked_search_menu(
+        callback, state,
         t("search_rating_prompt", language),
         search_rating_keyboard(language),
     )
@@ -6681,7 +6897,7 @@ async def choose_rating_filter(callback: CallbackQuery, state: FSMContext):
 async def open_sort_filter(callback: CallbackQuery, state: FSMContext):
     data = await state.get_data()
     language = await get_search_language(state, callback)
-    await show_callback_message(callback, t("search_sort_prompt", language), search_sort_keyboard(language))
+    await show_tracked_search_menu(callback, state, t("search_sort_prompt", language), search_sort_keyboard(language))
     await callback.answer()
 
 
@@ -6721,9 +6937,11 @@ async def reset_search_filters(callback: CallbackQuery, state: FSMContext):
     for key in (
         "category_id", "category_ids", "category_name", "category_page",
         "profession_id", "profession_ids", "profession_name", "profession_page",
-        "selected_profession_ids", "selected_profession_names", "search_text_query",
+        "selected_profession_ids", "selected_profession_names", "search_text_query", "search_profession_multi",
+        "service_title_query",
         "country_id", "country_name", "country_wide", "city_id", "city_name",
         "latitude", "longitude", "location_state", "radius_km", "search_geo_candidates",
+        "search_pending_gps_point", "search_active_gps_point", "search_location_from_start",
         "work_format", "language_code", "verified_only", "premium_only",
         "available_only", "rating_min", "results_page", "result_distances",
         "result_specialist_ids", "result_professional_cabinet_ids", "result_profession_ids",
@@ -6758,7 +6976,7 @@ async def empty_increase_radius(callback: CallbackQuery, state: FSMContext):
             country_wide=False,
             page=0,
         )
-    elif next_country_wide and not data.get("country_wide"):
+    elif next_country_wide and data.get("country_id") and not data.get("country_wide"):
         await state.update_data(
             country_wide=True,
             page=0,
@@ -6796,7 +7014,7 @@ async def show_filtered_results(callback: CallbackQuery, state: FSMContext):
 @search_router.callback_query(F.data.startswith("search_results_page:"))
 async def paginate_results(callback: CallbackQuery, state: FSMContext):
     page = callback_index(callback)
-    if page is None:
+    if page is None or page < 0:
         await callback.answer()
         return
     await render_results(event=callback, state=state, page=page)
@@ -6845,6 +7063,7 @@ async def contact_from_result(callback: CallbackQuery, state: FSMContext):
         selected_profession_id=(
             profession_ids[index]
         ),
+        selected_service_title_query=result_service_title(data, callback),
         selected_specialist_distance=distance_km,
         selected_result_index=index,
     )
@@ -6895,6 +7114,7 @@ async def favorite_from_result(callback: CallbackQuery, state: FSMContext):
         selected_profession_id=(
             profession_ids[index]
         ),
+        selected_service_title_query=result_service_title(data, callback),
         selected_specialist_distance=(
             distance_km
         ),
@@ -6948,6 +7168,7 @@ async def report_from_result(callback: CallbackQuery, state: FSMContext):
         selected_profession_id=(
             profession_ids[index]
         ),
+        selected_service_title_query=result_service_title(data, callback),
         selected_specialist_distance=distance_km,
         selected_result_index=index,
     )
@@ -7059,10 +7280,15 @@ async def show_specialist_card(
         selected_profession_id=(
             profession_ids[index]
         ),
+        selected_service_title_query=result_service_title(data, callback),
         selected_specialist_distance=(
             distance_km
         ),
         selected_result_index=index,
+        selected_specialist_is_saved=action.is_saved,
+        selected_card_has_portfolio=card.has_portfolio,
+        selected_card_favorites_page=None,
+        selected_card_from_link=False,
     )
 
     await collapse_search_results_to_callback_message(
@@ -7070,23 +7296,118 @@ async def show_specialist_card(
         state=state,
     )
 
-    menu_message = await show_callback_message(
-        callback,
-        format_public_card(
-            card,
-            language,
-        ),
-        card_keyboard(
-            language,
-            results_page,
-        ),
-    )
+    text, keyboard = await public_card_view(card, language, results_page, is_saved=action.is_saved)
+    menu_message = await show_callback_message(callback, text, keyboard)
 
     await state.update_data(
         last_menu_message_id=(
             menu_message.message_id
         ),
     )
+
+
+def specialist_card_link_payload(specialist_id: UUID, cabinet_id: UUID) -> str:
+    token = urlsafe_b64encode(specialist_id.bytes + cabinet_id.bytes).decode("ascii").rstrip("=")
+    return "spec_" + token
+
+
+def specialist_card_link_ids(payload: str) -> tuple[UUID, UUID] | None:
+    if not payload.startswith("spec_") or len(payload) != 48:
+        return None
+    try:
+        data = b64decode(payload[5:] + "=", altchars=b"-_", validate=True)
+        ids = (UUID(bytes=data[:16]), UUID(bytes=data[16:]))
+    except ValueError:
+        return None
+    return ids if specialist_card_link_payload(*ids) == payload else None
+
+
+async def open_linked_specialist_card(
+    message: Message, state: FSMContext, payload: str, language: str,
+) -> None:
+    if message.chat.type != "private" or message.from_user is None:
+        return
+
+    ids = specialist_card_link_ids(payload)
+    action = None
+    if ids is not None:
+        try:
+            async with get_session() as session:
+                action = await UserSearchService(session).open_result_card(
+                    platform_user_id=message.from_user.id,
+                    specialist_id=ids[0], professional_cabinet_id=ids[1],
+                    results_page=0, result_index=0, fallback_language=language, source="profile_link",
+                )
+        except (UserSearchAccessError, UserSearchSelectionError):
+            pass
+
+    if action is None or action.result is None:
+        await replace_main_menu_message(
+            message=message, state=state, user_id=message.from_user.id,
+            language=language, text=t("search_profile_link_unavailable", language),
+        )
+        return
+
+    card = action.result
+    language = action.actor.language
+    text, keyboard = await public_card_view(card, language, is_saved=action.is_saved, linked_card=True)
+    async with main_menu_transition_lock(state):
+        data = await state.get_data()
+        menu_id = await edit_or_replace_tracked_menu_message(
+            message=message, menu_message_id=data.get("last_menu_message_id"), text=text, reply_markup=keyboard,
+        )
+        old_results = [
+            item for item in data.get("last_search_result_message_ids") or [] if item != menu_id
+        ]
+        if old_results:
+            await delete_telegram_messages(
+                bot=message.bot, chat_id=message.chat.id, message_ids=old_results,
+                clear_keyboard_on_failure=True,
+            )
+        await state.update_data(
+            user_language=language, last_menu_message_id=menu_id, last_search_result_message_ids=[],
+            selected_specialist_id=str(card.specialist_id),
+            selected_professional_cabinet_id=str(card.professional_cabinet_id),
+            selected_profession_id=str(card.profession_id) if card.profession_id else None,
+            selected_specialist_distance=None, selected_service_title_query=None,
+            selected_result_index=None, selected_specialist_is_saved=action.is_saved,
+            selected_card_has_portfolio=card.has_portfolio, selected_card_favorites_page=None,
+            selected_card_from_link=True, results_page=None,
+        )
+        await state.set_state(SpecialistSearchFSM.viewing_results)
+
+
+@search_router.callback_query(F.data == "search_card_more")
+async def open_specialist_card_actions(callback: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    if not data.get("selected_professional_cabinet_id"):
+        await callback.answer()
+        return
+    language = await get_search_language(state, callback)
+    await callback.answer()
+    page = int(data.get("results_page") or 0)
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=t("specialist_profile_reviews_btn", language), callback_data="search_reviews_pending")],
+        [InlineKeyboardButton(text=t("search_card_report", language), callback_data="search_report_pending")],
+        [InlineKeyboardButton(text=t("search_back", language), callback_data=f"search_result_back_to_card:{page}")],
+        [InlineKeyboardButton(text=t("search_menu", language), callback_data="search_menu")],
+    ])
+    try:
+        payload = specialist_card_link_payload(
+            UUID(data.get("selected_specialist_id") or ""), UUID(data["selected_professional_cabinet_id"]),
+        )
+        bot_user = await callback.bot.me()
+    except (ValueError, TelegramNetworkError, TelegramServerError):
+        bot_user = None
+    if bot_user and bot_user.username:
+        card_url = f"https://t.me/{bot_user.username}?start={payload}"
+        share_url = "https://t.me/share/url?" + urlencode({"url": card_url})
+        keyboard.inline_keyboard.insert(0, [InlineKeyboardButton(
+            text=t("search_share_profile_link", language), url=share_url,
+        )])
+    menu = await show_callback_message(callback, t("search_card_more", language), keyboard)
+    await state.update_data(last_menu_message_id=menu.message_id)
+
 
 @search_router.callback_query(F.data == "search_portfolio_pending")
 async def show_selected_specialist_portfolio(callback: CallbackQuery, state: FSMContext):
@@ -7313,9 +7634,8 @@ async def report_public_review(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
 
 @search_router.callback_query(
-    F.data.startswith(
-        "search_result_back_to_card:"
-    )
+    F.data.startswith("search_result_back_to_card:")
+    | F.data.in_({"search_card_original", "search_card_translate"})
 )
 async def back_to_selected_specialist_card(
     callback: CallbackQuery,
@@ -7328,6 +7648,13 @@ async def back_to_selected_specialist_card(
             callback,
         )
     )
+
+    if callback.data in {"search_card_original", "search_card_translate"} and (
+        getattr(callback.message, "message_id", None) != data.get("last_menu_message_id")
+        or data.get("last_menu_message_id") is None
+    ):
+        await callback.answer(t("marketplace_use_recovery_button", fallback_language))
+        return
 
     specialist_id = data.get(
         "selected_specialist_id"
@@ -7410,33 +7737,42 @@ async def back_to_selected_specialist_card(
             data.get("results_page") or 0
         )
 
-    await show_callback_message(
-        callback,
-        format_public_card(
-            card,
-            language,
-        ),
-        card_keyboard(
-            language,
-            results_page,
-        ),
-    )
     await callback.answer()
+    if card.distance_km is None:
+        card = replace(card, distance_km=data.get("selected_specialist_distance"))
+    text, keyboard = await public_card_view(
+        card, language, results_page, is_saved=action.is_saved,
+        favorites_page=data.get("selected_card_favorites_page"),
+        show_original=callback.data == "search_card_original",
+        linked_card=bool(data.get("selected_card_from_link")),
+    )
+    if callback.data in {"search_card_original", "search_card_translate"}:
+        current = await state.get_data()
+        if (current.get("last_menu_message_id") != data.get("last_menu_message_id")
+                or current.get("selected_professional_cabinet_id") != professional_cabinet_id):
+            return
+    menu = await show_callback_message(callback, text, keyboard)
+    await state.update_data(last_menu_message_id=menu.message_id, selected_card_has_portfolio=card.has_portfolio,
+                            selected_specialist_is_saved=action.is_saved)
 
 @search_router.callback_query(
-    F.data == "search_contact_pending"
+    (F.data == "search_contact_pending") | F.data.startswith("search_contact_pending:")
 )
 async def contact_start(
     callback: CallbackQuery,
     state: FSMContext,
 ):
     data = await state.get_data()
+    if (callback.data or "").partition(":")[0] == "search_contact_pending":
+        if not await allow_specialist_card_action(callback, data, "search_contact_pending"):
+            return
     language = await get_search_language(state, callback)
     specialist_id = data.get("selected_specialist_id")
-    profession_id = (
-        data.get("selected_profession_id")
-        or data.get("profession_id")
-    )
+    professional_cabinet_id = data.get("selected_professional_cabinet_id")
+    profession_id = data.get("selected_profession_id")
+    if not profession_id and not professional_cabinet_id:
+        profession_id = data.get("profession_id")
+    service_title_query = data.get("selected_service_title_query")
 
     if not specialist_id:
         await callback.answer(
@@ -7458,11 +7794,9 @@ async def contact_start(
                         specialist_id
                     ),
                     profession_id=profession_id,
-                    system_message=t(
-                        "contact_chat_first_prompt",
-                        language,
-                    ),
                     original_language=language,
+                    professional_cabinet_id=professional_cabinet_id,
+                    **({"service_title_query": service_title_query} if service_title_query else {}),
                 )
             )
 
@@ -7537,6 +7871,7 @@ async def contact_start(
             chat.contact_request_id
         ),
         active_thread_id=str(chat.thread_id),
+        notification_thread_id=None,
         active_thread_role="client",
         pending_contact_message=None,
     )
@@ -7550,6 +7885,7 @@ async def contact_start(
         thread_id=str(chat.thread_id),
         user_id=requester_user_id,
         language=language,
+        platform_user_id=callback.from_user.id,
     )
 
 
@@ -7644,22 +7980,85 @@ async def send_contact_notification(
     except (
         TelegramBadRequest,
         TelegramForbiddenError,
+        TelegramNetworkError,
+        TelegramServerError,
     ) as exc:
         logger.warning(
-            (
-                "contact_notification_delivery_failed "
-                "chat_id=%s attachment_type=%s "
-                "error=%s"
-            ),
-            chat_id,
-            (
-                attachment.get("type")
-                if attachment
-                else None
-            ),
-            exc,
+            "contact_notification_delivery_failed error_type=%s",
+            type(exc).__name__,
         )
         return False
+
+
+async def render_saved_contact_message(
+    *, message: Message, state: FSMContext, platform_user_id: int,
+    source_message_id: int, result: dict | None = None,
+) -> None:
+    async with main_menu_transition_lock(state):
+        data = await state.get_data()
+        if result is None:
+            result = data.get("pending_contact_render")
+        if (
+            not result
+            or result["source_message_id"] != source_message_id
+            or result["platform_user_id"] != platform_user_id
+            or result["thread_id"] != data.get("active_thread_id")
+        ):
+            return
+
+        try:
+            shown = await show_contact_chat(
+                message=message, state=state, thread_id=result["thread_id"],
+                user_id=UUID(result["user_id"]), viewer_role=result["viewer_role"],
+                language=result["language"], include_attachments=result["include_attachments"],
+                notice=result["notice"], platform_user_id=platform_user_id,
+                preserve_previous_screen=True, source_message_id=source_message_id,
+            )
+        except (TelegramNetworkError, TelegramServerError) as error:
+            logger.warning("saved_contact_screen_failed error_type=%s", type(error).__name__)
+            shown = False
+
+        if shown is not False:
+            await state.update_data(pending_contact_render=None)
+            return
+
+        await state.update_data(pending_contact_render=result)
+        if result.get("recovery_message_id"):
+            return
+        try:
+            recovery = await message.answer(
+                t("contact_chat_saved_refresh_prompt", result["language"]),
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                    InlineKeyboardButton(
+                        text=t("contact_chat_refresh_btn", result["language"]),
+                        callback_data=f"CONTACT_CHAT_REFRESH:{source_message_id}",
+                    ),
+                ]]),
+            )
+        except (TelegramNetworkError, TelegramServerError) as error:
+            logger.warning("saved_contact_recovery_screen_failed error_type=%s", type(error).__name__)
+            return
+        await state.update_data(
+            pending_contact_render={**result, "recovery_message_id": recovery.message_id},
+            last_menu_message_id=recovery.message_id,
+        )
+
+
+@search_router.callback_query(F.data.regexp(r"^CONTACT_CHAT_REFRESH:[0-9]{1,20}$"))
+async def refresh_saved_contact_message(callback: CallbackQuery, state: FSMContext) -> None:
+    message = callback.message
+    if not isinstance(message, Message) or message.chat.type != "private":
+        await callback.answer()
+        return
+    try:
+        await callback.answer()
+    except (TelegramNetworkError, TelegramServerError) as error:
+        logger.warning("saved_contact_refresh_ack_failed error_type=%s", type(error).__name__)
+
+    await render_saved_contact_message(
+        message=message, state=state, platform_user_id=callback.from_user.id,
+        source_message_id=int(callback.data.split(":", 1)[1]),
+    )
 
 
 @search_router.message(SpecialistSearchFSM.entering_thread_message)
@@ -7750,6 +8149,9 @@ async def receive_thread_message(message: Message, state: FSMContext):
                     text=message_text,
                     original_language=language,
                     attachment=attachment,
+                    telegram_message_id=telegram_message_identity(
+                        getattr(message.bot, "id", None), message.chat.id, message.message_id,
+                    ),
                 )
             )
 
@@ -7781,6 +8183,26 @@ async def receive_thread_message(message: Message, state: FSMContext):
             .receiver_translation_status
         )
 
+    except ContactChatMessageReplay:
+        if data.get("pending_contact_render"):
+            await render_saved_contact_message(
+                message=message, state=state, platform_user_id=message.from_user.id,
+                source_message_id=message.message_id,
+            )
+        return
+    except ContactChatThreadNotFoundError:
+        back = "SPEC_DIALOGS" if data.get("active_thread_role") == "specialist" else "CLIENT_DIALOGS"
+        keyboard = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text=t("contact_chat_back_btn", language), callback_data=back),
+        ]])
+        await state.update_data(active_thread_id=None, active_contact_request_id=None)
+        await state.set_state(None)
+        menu = await message.answer(
+            t("contact_chat_reply_unavailable", language),
+            reply_markup=notification_thread_keyboard(keyboard, data, thread_id),
+        )
+        await state.update_data(last_menu_message_id=menu.message_id)
+        return
     except UserDialogsAccessError:
         await show_contact_chat_screen(
             message=message,
@@ -7947,6 +8369,10 @@ async def receive_thread_message(message: Message, state: FSMContext):
             "contact_thread_translation_failed_notification"
         )
 
+    notices = []
+    if result.message_masked:
+        notices.append(t("contact_detection_warning", language))
+
     if receiver_chat_id:
         receiver_notification_text = t(
             receiver_notification_key,
@@ -7965,7 +8391,7 @@ async def receive_thread_message(message: Message, state: FSMContext):
             )
         )
 
-        await send_contact_notification(
+        notification_confirmed = await send_contact_notification(
             bot=message.bot,
             chat_id=receiver_chat_id,
             text=receiver_notification_text,
@@ -7973,6 +8399,8 @@ async def receive_thread_message(message: Message, state: FSMContext):
             reply_markup=receiver_keyboard,
             attachment=attachment,
         )
+        if not notification_confirmed:
+            notices.append(t("contact_chat_saved_notification_unconfirmed", language))
 
     await state.update_data(
         active_thread_id=str(result.thread_id)
@@ -7981,37 +8409,32 @@ async def receive_thread_message(message: Message, state: FSMContext):
         SpecialistSearchFSM.entering_thread_message,
     )
 
-    await show_contact_chat(
-        message=message,
-        state=state,
-        thread_id=str(result.thread_id),
-        user_id=sender_user_id,
-        viewer_role=(
-            data.get("active_thread_role")
-            or "client"
-        ),
-        language=language,
-        include_attachments=(
-            attachment is not None
-        ),
-        notice=(
-            t(
-                "contact_detection_warning",
-                language,
-            )
-            if result.message_masked
-            else None
-        ),
+    await render_saved_contact_message(
+        message=message, state=state, platform_user_id=message.from_user.id,
+        source_message_id=message.message_id,
+        result={
+            "thread_id": str(result.thread_id),
+            "source_message_id": message.message_id,
+            "platform_user_id": message.from_user.id,
+            "user_id": str(sender_user_id),
+            "viewer_role": data.get("active_thread_role") or "client",
+            "language": language,
+            "include_attachments": attachment is not None,
+            "notice": "\n\n".join(notices) or None,
+        },
     )
 
 @search_router.callback_query(
-    F.data == "search_favorite_pending"
+    (F.data == "search_favorite_pending") | F.data.startswith("search_favorite_pending:")
 )
 async def favorite_pending(
     callback: CallbackQuery,
     state: FSMContext,
 ):
     data = await state.get_data()
+    from_card = (callback.data or "").partition(":")[0] == "search_favorite_pending"
+    if from_card and not await allow_specialist_card_action(callback, data, "search_favorite_pending"):
+        return
     fallback_language = (
         await get_search_language(
             state,
@@ -8136,24 +8559,19 @@ async def favorite_pending(
     )
 
     try:
-        if (
-            callback.data
-            == "search_favorite_pending"
-        ):
-            results_page = int(
-                data.get("results_page") or 0
-            )
-
-            await (
-                callback.message
-                .edit_reply_markup(
-                    reply_markup=card_keyboard(
-                        language,
-                        results_page,
-                        is_saved=is_saved,
-                    )
-                )
-            )
+        if from_card:
+            markup = callback.message.reply_markup
+            if markup is not None:
+                key = "search_result_saved_btn" if is_saved else "search_result_save_btn"
+                rows = [
+                    [
+                        button.model_copy(update={"text": t(key, language)})
+                        if button.callback_data == callback.data else button
+                        for button in row
+                    ]
+                    for row in markup.inline_keyboard
+                ]
+                await callback.message.edit_reply_markup(reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
         else:
             result_index = data.get(
                 "selected_result_index"
@@ -8971,6 +9389,7 @@ async def show_original_messages(
         viewer_role=viewer_role,
         language=language,
         show_originals=True,
+        platform_user_id=callback.from_user.id,
     )
 
 
@@ -9036,6 +9455,7 @@ async def show_translated_messages(
         viewer_role=viewer_role,
         language=language,
         show_originals=False,
+        platform_user_id=callback.from_user.id,
     )
 
 
@@ -9411,3 +9831,5 @@ async def create_review_from_state(
         text=result_text,
         reply_markup=result_keyboard,
     )
+
+# MARKETPLACE_SPECIALIST_GEO_01_V1

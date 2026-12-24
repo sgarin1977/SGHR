@@ -132,6 +132,7 @@ async def delete_telegram_messages(
     bot: Bot,
     chat_id: int,
     message_ids: Iterable[int],
+    clear_keyboard_on_failure: bool = False,
 ) -> None:
     unique_message_ids = {
         message_id
@@ -146,7 +147,11 @@ async def delete_telegram_messages(
                 message_id=message_id,
             )
         except (TelegramBadRequest, TelegramForbiddenError):
-            continue
+            if clear_keyboard_on_failure:
+                try:
+                    await bot.edit_message_reply_markup(chat_id=chat_id, message_id=message_id, reply_markup=None)
+                except (TelegramBadRequest, TelegramForbiddenError):
+                    pass
 
 def split_telegram_text(
     text: str,

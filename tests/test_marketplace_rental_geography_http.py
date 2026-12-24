@@ -164,3 +164,53 @@ def test_english_country_translation_uses_requested_language(language, stored_na
         assert localized_country_options(
             rows, language=language, query=query, offset=0, limit=10,
         ) == [{"id": identifier(12), "name": expected}]
+
+
+@pytest.mark.asyncio
+async def test_city_alternatives_return_only_exact_active_matches_outside_the_selected_country(app):
+    from api.routes.marketplace_rental_listings import require_rental_bot_principal
+
+    app.dependency_overrides[require_rental_bot_principal] = lambda: ApiPlatformPrincipal(identifier(9))
+    route = "/api/v1/platform/bot/marketplace/rental-listings/city-alternatives"
+    params = {"country_id": str(identifier(2)), "language": "uk"}
+    response = await get(app, route, **params, query="Lisbon")
+    assert response.status_code == 200, response.text
+    assert response.json()["data"] == [{
+        "country": {"id": str(identifier(1)), "name": "Португалія"},
+        "city": {"id": str(identifier(4)), "name": "Лісабон"},
+    }]
+    alias = await get(app, route, **params, query="Oporto")
+    assert alias.status_code == 200, alias.text
+    assert alias.json()["data"][0]["city"]["name"] == "Порту"
+    for query in ("Lis", "Hidden", "Hidden country", "Excluded city"):
+        missing = await get(app, route, **params, query=query)
+        assert missing.status_code == 200, missing.text
+        assert missing.json()["data"] == []
+
+# MARKETPLACE_CITY_COUNTRY_ALTERNATIVES_V1
+
+
+@pytest.mark.asyncio
+async def test_vacancy_phrase_finds_translated_city_and_preserves_ambiguity(app):
+    from api.routes.marketplace_job_vacancies import require_marketplace_bot_principal
+
+    app.dependency_overrides[require_marketplace_bot_principal] = lambda: ApiPlatformPrincipal(identifier(9))
+    route = "/api/v1/platform/bot/marketplace/job-vacancies/search-place"
+    response = await get(app, route, language="uk", query="електрик у Лісабоні")
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    assert data["role_query"] == "електрик"
+    assert data["places"] == [{
+        "city": {"id": str(identifier(4)), "name": "Лісабон"},
+        "country": {"id": str(identifier(1)), "name": "Португалія"},
+    }]
+    response = await get(app, route, language="uk", query="eletricista Lisbon")
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    assert data["role_query"] == "eletricista"
+    assert {item["country"]["id"] for item in data["places"]} == {str(identifier(1)), str(identifier(2))}
+    response = await get(app, route, language="uk", query="ремонт кавомашин")
+    assert response.status_code == 200, response.text
+    assert response.json()["data"] is None
+
+# MARKETPLACE_JOB_CITY_PHRASE_V1

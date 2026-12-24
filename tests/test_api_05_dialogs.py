@@ -71,6 +71,66 @@ async def test_dialog_repository_list_uses_actor_scope():
     )
 
 
+@pytest.mark.parametrize("service_state", ["generic", "published", "unavailable"])
+@pytest.mark.asyncio
+async def test_opening_chat_stores_only_the_verified_topic(service_state):
+    from unittest.mock import AsyncMock
+    from database.models import ContactRequest, ConversationParticipant, ConversationThread, EventLog
+    from database.repositories.contact import ContactChatRepository
+
+    objects = []
+
+    def assign_ids():
+        for obj in objects:
+            if isinstance(obj, (ContactRequest, ConversationThread)) and obj.id is None:
+                obj.id = uuid4()
+
+    session = AsyncMock()
+    session.add = objects.append
+    session.add_all = objects.extend
+    session.flush.side_effect = assign_ids
+
+    from sqlalchemy.dialects import postgresql
+    from services.contact_chat import thread_service_title
+
+    tenant_id, specialist_id, cabinet_id = uuid4(), uuid4(), uuid4()
+    verified_title = "Door Finish Repair" if service_state == "published" else None
+    session.scalar.return_value = verified_title
+    request, thread = await ContactChatRepository(session).create_empty_contact_thread(
+        tenant_id=tenant_id,
+        from_user_id=uuid4(),
+        specialist_id=specialist_id,
+        profession_id=uuid4(),
+        professional_cabinet_id=cabinet_id,
+        specialist_user_id=uuid4(),
+        original_language="uk",
+        service_title_query=None if service_state == "generic" else "door finish repair",
+    )
+    assert thread_service_title(thread) == verified_title
+    if service_state == "generic":
+        session.scalar.assert_not_awaited()
+    else:
+        session.scalar.assert_awaited_once()
+        sql = str(session.scalar.await_args.args[0].compile(
+            dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True},
+        ))
+        assert f"specialist_services.tenant_id = '{tenant_id}'" in sql
+        assert f"specialist_services.specialist_id = '{specialist_id}'" in sql
+        assert f"specialist_services.professional_cabinet_id = '{cabinet_id}'" in sql
+        assert "specialist_services.status = 'active'" in sql
+        assert "lower('door finish repair')" in sql
+    assert request.message == ""
+    assert thread.status == "open"
+    assert thread.context_id == request.id
+    assert all(isinstance(obj, (ContactRequest, ConversationThread, ConversationParticipant, EventLog))
+               for obj in objects)
+    participants = [obj for obj in objects if isinstance(obj, ConversationParticipant)]
+    assert sorted((obj.participant_role, obj.unread_count) for obj in participants) == [
+        ("client", 0), ("specialist", 0),
+    ]
+    session.commit.assert_awaited_once()
+
+
 @pytest.mark.asyncio
 async def test_dialog_unread_count_uses_actor_scope():
     from sqlalchemy.dialects import postgresql
@@ -572,6 +632,8 @@ async def test_dialog_repository_detail_uses_actor_scope():
             in sql
         )
     )
+    assert "professional_cabinets.id = conversation_threads.professional_cabinet_id" in sql
+    assert "professional_cabinets.tenant_id = conversation_threads.tenant_id" in sql
 
 
 @pytest.mark.asyncio

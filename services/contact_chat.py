@@ -25,6 +25,10 @@ class ContactChatError(Exception):
     pass
 
 
+class ContactChatMessageReplay(ContactChatError):
+    pass
+
+
 class ContactChatRateLimitError(
     ContactChatError
 ):
@@ -174,6 +178,16 @@ class ContactThreadListItem:
     last_message_at: datetime | None
     unread_count: int
     status: str
+    cabinet_label: str | None = None
+    service_title: str | None = None
+
+def thread_service_title(thread) -> str | None:
+    metadata = getattr(thread, "extra_metadata", None)
+    title = metadata.get("service_title") if isinstance(metadata, dict) else None
+    if isinstance(title, str):
+        return title.strip() or None
+    return None
+
 
 @dataclass
 class ContactThreadMessageItem:
@@ -200,6 +214,8 @@ class ContactThreadDetail:
     active_order_created_by: UUID | None
     show_original_button: bool
     messages: list[ContactThreadMessageItem]
+    cabinet_label: str | None = None
+    service_title: str | None = None
 
 @dataclass(frozen=True)
 class ContactThreadNotificationContext:
@@ -359,6 +375,7 @@ class ContactChatService:
         from_user_id: UUID,
         specialist_id: UUID,
         profession_id: UUID | None,
+        professional_cabinet_id: UUID | None = None,
     ) -> ContactCabinetContext:
         specialist = (
             await self.repository
@@ -384,6 +401,7 @@ class ContactChatService:
                 tenant_id=tenant_id,
                 specialist_id=specialist.id,
                 requested_profession_id=profession_id,
+                **({"professional_cabinet_id": professional_cabinet_id} if professional_cabinet_id else {}),
             )
         )
 
@@ -612,12 +630,14 @@ class ContactChatService:
         from_user_id: UUID,
         specialist_id: UUID,
         profession_id: UUID | None = None,
+        professional_cabinet_id: UUID | None = None,
     ) -> ExistingContactChat | None:
         context = await self._get_contact_cabinet_context(
             tenant_id=tenant_id,
             from_user_id=from_user_id,
             specialist_id=specialist_id,
             profession_id=profession_id,
+            **({"professional_cabinet_id": professional_cabinet_id} if professional_cabinet_id else {}),
         )
 
         contact_request = (
@@ -651,21 +671,20 @@ class ContactChatService:
         from_user_id: UUID,
         specialist_id: UUID,
         profession_id: UUID | None = None,
-        system_message: str,
         original_language: str | None = None,
+        service_title_query: str | None = None,
+        professional_cabinet_id: UUID | None = None,
     ) -> ExistingContactChat:
+        cabinet_scope = {"professional_cabinet_id": professional_cabinet_id} if professional_cabinet_id else {}
         existing_chat = await self.find_existing_contact_chat(
             tenant_id=tenant_id,
             from_user_id=from_user_id,
             specialist_id=specialist_id,
             profession_id=profession_id,
+            **cabinet_scope,
         )
         if existing_chat:
             return existing_chat
-
-        normalized_system_message = (
-            self._validate_thread_message(system_message)
-        )
 
         if self.rate_limit_service is not None:
             try:
@@ -686,11 +705,12 @@ class ContactChatService:
             from_user_id=from_user_id,
             specialist_id=specialist_id,
             profession_id=profession_id,
+            **cabinet_scope,
         )
 
-        contact_request, thread, _ = await (
+        contact_request, thread = await (
             self.repository
-            .create_contact_thread_with_system_message(
+            .create_empty_contact_thread(
                 tenant_id=tenant_id,
                 from_user_id=from_user_id,
                 specialist_id=context.specialist_id,
@@ -701,10 +721,10 @@ class ContactChatService:
                 specialist_user_id=(
                     context.specialist_user_id
                 ),
-                system_message=normalized_system_message,
                 original_language=self._normalize_language(
                     original_language,
                 ),
+                **({"service_title_query": service_title_query} if service_title_query else {}),
             )
         )
 
@@ -1531,6 +1551,7 @@ class ContactChatService:
         language: str = "ru",
         limit: int = 10,
         offset: int = 0,
+        client_only: bool = False,
     ) -> list[ServiceOrderListItem]:
         rows = await self.repository.list_service_orders_for_user(
             tenant_id=tenant_id,
@@ -1538,6 +1559,7 @@ class ContactChatService:
             language=language,
             limit=limit,
             offset=offset,
+            client_only=client_only,
         )
 
         items: list[ServiceOrderListItem] = []
@@ -1636,6 +1658,7 @@ class ContactChatService:
             active_order_id,
             active_order_status,
             active_order_created_by,
+            cabinet_label,
             messages,
         ) = row
 
@@ -1697,13 +1720,19 @@ class ContactChatService:
                 )
             )
 
+        request_text = contact_request.message if contact_request else None
+        if contact_request and (getattr(contact_request, "extra_metadata", None) or {}).get(
+            "initial_message_type"
+        ) == "system":
+            request_text = None
+
         return ContactThreadDetail(
             thread_id=thread.id,
             contact_request_id=contact_request.id if contact_request else None,
             specialist_name=specialist_name,
             client_name=client_name or "Client",
             profession_name=profession_name,
-            request_text=contact_request.message if contact_request else None,
+            request_text=request_text or None,
             request_status=contact_request.status if contact_request else None,
             thread_status=thread.status,
             active_order_id=active_order_id,
@@ -1718,7 +1747,17 @@ class ContactChatService:
                 )
             ),
             messages=message_items,
+            cabinet_label=cabinet_label,
+            service_title=thread_service_title(thread),
         )
+
+    async def _require_active_thread_cabinet(self, thread, tenant_id: UUID) -> None:
+        cabinet = await SpecialistRepository(self.repository.session).get_professional_cabinet(
+            tenant_id=tenant_id, specialist_id=thread.specialist_id,
+            professional_cabinet_id=thread.professional_cabinet_id,
+        )
+        if not cabinet or not cabinet[0].is_active:
+            raise ContactChatError("Conversation thread not found.")
 
     async def get_thread_notification_context(
         self,
@@ -1726,6 +1765,7 @@ class ContactChatService:
         thread_id: UUID,
         receiver_user_id: UUID,
         language: str = "ru",
+        tenant_id: UUID | None = None,
     ) -> ContactThreadNotificationContext:
         if self.repository is None:
             raise ContactChatError(
@@ -1736,10 +1776,11 @@ class ContactChatService:
             thread_id=thread_id,
             user_id=receiver_user_id,
         )
-        if not thread:
-            raise ContactChatError(
-                "Conversation thread not found."
-            )
+        if not thread or (tenant_id is not None and thread.tenant_id != tenant_id):
+            raise ContactChatError("Conversation thread not found.")
+
+        if tenant_id is not None and thread.client_user_id != receiver_user_id:
+            await self._require_active_thread_cabinet(thread, tenant_id)
 
         detail = await self.get_thread_detail(
             thread_id=thread_id,
@@ -1795,6 +1836,7 @@ class ContactChatService:
         language: str = "ru",
         tenant_id: UUID | None = None,
         platform: str = "telegram",
+        require_active_cabinet: bool = False,
     ) -> ContactThreadDetail:
         thread = await self.repository.get_thread_for_user(
             thread_id=thread_id,
@@ -1813,6 +1855,8 @@ class ContactChatService:
             )
 
         effective_tenant_id = thread.tenant_id
+        if require_active_cabinet and participant_role == "specialist":
+            await self._require_active_thread_cabinet(thread, effective_tenant_id)
 
         if participant_role not in {
             "client",
@@ -1888,6 +1932,7 @@ class ContactChatService:
         attachment: dict | None = None,
         platform: str = "telegram",
         commit: bool = True,
+        telegram_message_id: UUID | None = None,
     ) -> ContactThreadMessageResult:
         normalized_attachment = (
             self._validate_chat_attachment(attachment)
@@ -1907,6 +1952,12 @@ class ContactChatService:
             raise ContactChatError(
                 "Message cannot be empty."
             )
+
+        if telegram_message_id is not None:
+            if platform != "telegram":
+                raise ContactChatError("Invalid Telegram message identity.")
+            if await self.repository.telegram_message_already_received(telegram_message_id):
+                raise ContactChatMessageReplay("Telegram message was already received.")
 
         if self.rate_limit_service is not None:
             try:
@@ -1953,8 +2004,10 @@ class ContactChatService:
                 ),
                 "platform": platform,
             }
-            if not commit:
+            if not commit or telegram_message_id is not None:
                 message_kwargs["commit"] = False
+            if telegram_message_id is not None:
+                message_kwargs["message_id"] = telegram_message_id
 
             thread, message, notification = (
                 await self.repository
@@ -1970,9 +2023,13 @@ class ContactChatService:
             raise ContactChatError(
                 str(exc)
             ) from exc
-        detection_result = await ContactDetectionService(
-            ContactDetectionRepository(self.repository.session)
-        ).process_message(message.id)
+        detection = ContactDetectionService(ContactDetectionRepository(self.repository.session))
+        if telegram_message_id is not None:
+            detection_result = await detection.process_message(message.id, commit=False)
+            if commit:
+                await self.repository.session.commit()
+        else:
+            detection_result = await detection.process_message(message.id)
         return ContactThreadMessageResult(
             thread_id=thread.id,
             message_id=message.id,
@@ -2042,6 +2099,7 @@ class ContactChatService:
         currency: str = "EUR",
         platform: str = "telegram",
         commit: bool = True,
+        dialog_cabinet: bool = False,
     ) -> ServiceOrderDraftResult:
         try:
             create_kwargs = {
@@ -2056,6 +2114,8 @@ class ContactChatService:
                 "currency": currency,
                 "platform": platform,
             }
+            if dialog_cabinet:
+                create_kwargs["dialog_cabinet"] = True
             if (
                 not commit
                 or self.webhook_publisher is not None
@@ -2165,6 +2225,7 @@ class ContactChatService:
         tenant_id: UUID,
         platform: str = "telegram",
         commit: bool = True,
+        dialog_cabinet: bool = False,
     ) -> ServiceOrderStatusResult:
         repository_kwargs = {
             "order_id": order_id,
@@ -2172,6 +2233,8 @@ class ContactChatService:
             "tenant_id": tenant_id,
             "platform": platform,
         }
+        if dialog_cabinet:
+            repository_kwargs["dialog_cabinet"] = True
         if (
             not commit
             or self.webhook_publisher is not None
@@ -2498,6 +2561,7 @@ class ContactChatService:
                 profession_name=profession_name,
                 last_message_text=last_message_text,
                 last_message_at=last_message_at,
+                service_title=thread_service_title(thread),
                 unread_count=int(participant.unread_count or 0),
                 status=thread.status,
             )
@@ -2522,15 +2586,16 @@ class ContactChatService:
         language: str = "ru",
         search_query: str | None = None,
         professional_cabinet_id: UUID | None = None,
+        all_cabinets: bool = False,
     ) -> list[ContactThreadListItem]:
-        if professional_cabinet_id is None:
+        if professional_cabinet_id is None and not all_cabinets:
             professional_cabinet_id = await (
                 self._get_active_specialist_cabinet_id(
                     user_id=user_id,
                 )
             )
 
-        if not professional_cabinet_id:
+        if not professional_cabinet_id and not all_cabinets:
             return []
 
         (
@@ -2556,6 +2621,7 @@ class ContactChatService:
             professional_cabinet_id=(
                 professional_cabinet_id
             ),
+            **({"all_specialist_cabinets": True} if all_cabinets else {}),
         )
 
         return [
@@ -2565,10 +2631,12 @@ class ContactChatService:
                 profession_name=profession_name,
                 last_message_text=last_message_text,
                 last_message_at=last_message_at,
+                service_title=thread_service_title(thread),
                 unread_count=int(
                     participant.unread_count or 0
                 ),
                 status=thread.status,
+                cabinet_label=cabinet_labels[0] if cabinet_labels else None,
             )
             for (
                 thread,
@@ -2577,6 +2645,7 @@ class ContactChatService:
                 profession_name,
                 last_message_text,
                 last_message_at,
+                *cabinet_labels,
             ) in rows
         ]
 
@@ -2586,10 +2655,11 @@ class ContactChatService:
         tenant_id: UUID,
         user_id: UUID,
         participant_role: str,
+        all_cabinets: bool = False,
     ) -> int:
         professional_cabinet_id = None
 
-        if participant_role == "specialist":
+        if participant_role == "specialist" and not all_cabinets:
             professional_cabinet_id = (
                 await self
                 ._get_active_specialist_cabinet_id(
@@ -2609,6 +2679,7 @@ class ContactChatService:
                 professional_cabinet_id=(
                     professional_cabinet_id
                 ),
+                **({"all_specialist_cabinets": True} if all_cabinets and participant_role == "specialist" else {}),
             )
         )
     

@@ -812,16 +812,45 @@ class MarketplaceJobVacancy(Base):
             name="marketplace_job_vacancy_description_ck",
         ),
         CheckConstraint(
+            "company_name IS NULL OR (char_length(company_name) <= 160 "
+            "AND company_name ~ '[^[:space:]]' AND company_name !~ '[[:cntrl:]]')",
+            name="marketplace_job_vacancy_company_name_ck",
+        ),
+        CheckConstraint(
             "salary_text IS NULL OR (char_length(salary_text) <= 120 AND salary_text ~ '[^[:space:]]')",
             name="marketplace_job_vacancy_salary_ck",
+        ),
+        CheckConstraint(
+            "(salary_min_amount IS NULL AND salary_currency IS NULL AND salary_period IS NULL "
+            "AND salary_filter_source IS NULL) OR "
+            "(salary_min_amount IS NOT NULL AND salary_min_amount >= 0 "
+            "AND salary_min_amount::text NOT IN ('NaN', 'Infinity', '-Infinity') "
+            "AND salary_currency IS NOT NULL AND salary_currency ~ '^[A-Z]{3}$' "
+            "AND salary_period IS NOT NULL AND salary_period IN ('hour', 'day', 'week', 'month', 'year') "
+            "AND salary_filter_source IS NOT NULL AND char_length(salary_filter_source) <= 120 "
+            "AND salary_filter_source ~ '[^[:space:]]')",
+            name="marketplace_job_vacancy_salary_filter_ck",
         ),
         CheckConstraint(
             "work_schedule IS NULL OR (char_length(work_schedule) <= 300 AND work_schedule ~ '[^[:space:]]')",
             name="marketplace_job_vacancy_schedule_ck",
         ),
         CheckConstraint(
+            "work_schedule_code IN ('full_time', 'part_time')",
+            name="marketplace_job_vacancy_schedule_code_ck",
+        ),
+        CheckConstraint(
             "experience_years IS NULL OR experience_years >= 0",
             name="marketplace_job_vacancy_experience_ck",
+        ),
+        CheckConstraint(
+            "CASE WHEN work_mode IS NULL THEN remote_scope IS NULL AND remote_country_id IS NULL "
+            "WHEN work_mode IN ('office', 'hybrid') THEN "
+            "city_id IS NOT NULL AND remote_scope IS NULL AND remote_country_id IS NULL "
+            "WHEN work_mode = 'remote' THEN city_id IS NULL AND CASE remote_scope "
+            "WHEN 'any_country' THEN remote_country_id IS NULL "
+            "WHEN 'country' THEN remote_country_id IS NOT NULL ELSE FALSE END ELSE FALSE END",
+            name="marketplace_job_vacancy_work_arrangement_ck",
         ),
         CheckConstraint("status IN ('published', 'withdrawn')", name="marketplace_job_vacancy_status_ck"),
         CheckConstraint("row_version > 0", name="marketplace_job_vacancy_version_ck"),
@@ -843,11 +872,22 @@ class MarketplaceJobVacancy(Base):
     owner_user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
     city_id: Mapped[Optional[uuid.UUID]] = mapped_column(ForeignKey("cities.id", ondelete="RESTRICT"))
     profession_id: Mapped[Optional[uuid.UUID]] = mapped_column(ForeignKey("professions.id", ondelete="RESTRICT"))
+    work_mode: Mapped[Optional[str]] = mapped_column(Text)
+    remote_scope: Mapped[Optional[str]] = mapped_column(Text)
+    remote_country_id: Mapped[Optional[uuid.UUID]] = mapped_column(ForeignKey(
+        "countries.id", name="marketplace_job_vacancy_remote_country_fk", ondelete="RESTRICT",
+    ))
     profession_text: Mapped[Optional[str]] = mapped_column(Text)
     title: Mapped[str] = mapped_column(Text)
     description: Mapped[str] = mapped_column(Text)
+    company_name: Mapped[Optional[str]] = mapped_column(Text)
     salary_text: Mapped[Optional[str]] = mapped_column(Text)
+    salary_min_amount: Mapped[Optional[Decimal]] = mapped_column(Numeric)
+    salary_currency: Mapped[Optional[str]] = mapped_column(String(3))
+    salary_period: Mapped[Optional[str]] = mapped_column(Text)
+    salary_filter_source: Mapped[Optional[str]] = mapped_column(Text)
     work_schedule: Mapped[Optional[str]] = mapped_column(Text)
+    work_schedule_code: Mapped[Optional[str]] = mapped_column(Text)
     experience_years: Mapped[Optional[int]] = mapped_column(Integer)
     status: Mapped[str] = mapped_column(Text)
     row_version: Mapped[int] = mapped_column(BigInteger, server_default=text("1"))
@@ -906,6 +946,31 @@ class MarketplaceRentalListing(Base):
         ),
         CheckConstraint("description IS NULL OR btrim(description) <> ''"),
         CheckConstraint("public_contact IS NULL OR btrim(public_contact) <> ''"),
+        CheckConstraint(
+            "(price_amount IS NULL AND price_currency IS NULL AND price_period IS NULL) OR "
+            "(price_amount IS NOT NULL AND price_amount >= 0 "
+            "AND price_amount::text NOT IN ('NaN', 'Infinity', '-Infinity') "
+            "AND price_currency IS NOT NULL AND price_currency ~ '^[A-Z]{3}$' "
+            "AND price_period IS NOT NULL AND price_period IN ('day', 'month'))",
+            name="marketplace_rental_listings_structured_price_check",
+        ),
+        CheckConstraint(
+            "district IS NULL OR (char_length(district) <= 120 "
+            "AND district ~ '[^[:space:]]' AND district !~ '[[:cntrl:]]')",
+            name="marketplace_rental_listings_district_ck",
+        ),
+        CheckConstraint(
+            "room_count IS NULL OR room_count >= 0", name="marketplace_rental_listings_room_count_ck",
+        ),
+        CheckConstraint(
+            "area_m2 IS NULL OR (area_m2 > 0 AND area_m2::text NOT IN ('NaN', 'Infinity', '-Infinity'))",
+            name="marketplace_rental_listings_area_m2_ck",
+        ),
+        CheckConstraint(
+            "photo_storage_path IS NULL OR photo_storage_path ~ "
+            "('^marketplace/rental-listings/' || id::text || '/[0-9a-f]{32}[.](jpg|png|webp)$')",
+            name="marketplace_rental_listings_photo_storage_path_ck",
+        ),
         CheckConstraint("status IN ('published', 'withdrawn')"),
         CheckConstraint("row_version > 0"),
         CheckConstraint("isfinite(created_at) AND isfinite(updated_at) AND updated_at >= created_at"),
@@ -928,6 +993,13 @@ class MarketplaceRentalListing(Base):
     description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     public_contact: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     price_text: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    district: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    room_count: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    area_m2: Mapped[Optional[Decimal]] = mapped_column(Numeric, nullable=True)
+    photo_storage_path: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    price_amount: Mapped[Optional[Decimal]] = mapped_column(Numeric, nullable=True)
+    price_currency: Mapped[Optional[str]] = mapped_column(String(3), nullable=True)
+    price_period: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     status: Mapped[str] = mapped_column(Text, nullable=False)
     row_version: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default=text("1"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=text("now()"))
@@ -7728,3 +7800,17 @@ class PlatformModuleUsage(Base):
     __mapper_args__ = {"eager_defaults": True}
 
 # CON_039A_VERSIONED_TEMPLATE_PHASE_V1
+
+# MARKETPLACE_RENTAL_BUDGET_BACKEND_V1
+
+# MARKETPLACE_JOB_ARRANGEMENT_BACKEND_V1
+
+# MARKETPLACE_JOB_COMPANY_V1
+
+# MARKETPLACE_RENTAL_LISTING_CHARACTERISTICS_V1
+
+# MARKETPLACE_RENTAL_PHOTO_API_V1
+
+# MARKETPLACE_JOB_SALARY_FILTER_API_V1
+
+# MARKETPLACE_JOB_SCHEDULE_CHOICE_API_V1

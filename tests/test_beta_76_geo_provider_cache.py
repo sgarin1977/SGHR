@@ -94,6 +94,36 @@ async def test_identical_geo_queries_share_cache(
 
 
 @pytest.mark.asyncio
+async def test_gps_requests_skip_cache_and_keep_coordinates_out_of_http_logs(caplog):
+    import httpx
+
+    geo_provider.clear_geo_response_cache()
+    requests = []
+
+    def respond(request):
+        requests.append(request.url)
+        if request.url.path == "/reverse":
+            return httpx.Response(503)
+        return httpx.Response(200, json=[])
+
+    caplog.set_level("INFO", logger="httpx")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        provider = geo_provider.NominatimGeoProvider(base_url="https://cache.test", client=client)
+        for _ in range(2):
+            assert await provider.search_nearby(latitude=38.123456, longitude=-9.654321) == []
+        with pytest.raises(geo_provider.GeoProviderError) as error:
+            await provider.reverse(latitude=38.123456, longitude=-9.654321)
+        assert "38.123456" not in str(error.value)
+        assert not [record for record in caplog.records if record.name == "httpx"]
+        assert len(requests) == 3
+
+        assert await provider.search(query="Cascais") == []
+        assert any(record.name == "httpx" for record in caplog.records)
+
+    geo_provider.clear_geo_response_cache()
+
+
+@pytest.mark.asyncio
 async def test_geo_cache_is_bounded(
     monkeypatch,
 ):

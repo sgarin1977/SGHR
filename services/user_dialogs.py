@@ -495,6 +495,11 @@ class UserDialogsService:
             result=result,
         )
 
+    async def _require_specialist_list_access(self, actor: UserDialogsActor) -> None:
+        roles = await self.user_repository.list_active_roles(actor.user_id, tenant_id=actor.tenant_id)
+        if "specialist" not in roles:
+            raise UserDialogsAccessError("Specialist dialog access is not available.")
+
     async def list_specialist_dialogs(
         self,
         *,
@@ -503,10 +508,13 @@ class UserDialogsService:
         page: int = 0,
         page_size: int = 5,
         search_query: str | None = None,
+        all_cabinets: bool = False,
     ) -> UserDialogsPage:
         actor = await self.require_actor(
             platform_user_id=platform_user_id,
         )
+        if all_cabinets:
+            await self._require_specialist_list_access(actor)
         normalized_page = max(0, int(page))
         normalized_size = max(1, int(page_size))
 
@@ -521,6 +529,7 @@ class UserDialogsService:
             ),
             language=actor.language,
             search_query=search_query,
+            **({"all_cabinets": True} if all_cabinets else {}),
         )
         unread_messages = (
             await self.chats
@@ -528,6 +537,7 @@ class UserDialogsService:
                 tenant_id=actor.tenant_id,
                 user_id=actor.user_id,
                 participant_role="specialist",
+                **({"all_cabinets": True} if all_cabinets else {}),
             )
         )
         await self.chats.record_messages_opened(
@@ -621,10 +631,13 @@ class UserDialogsService:
         *,
         platform_user_id: int | str,
         thread_id: UUID | str,
+        verify_cabinet: bool = False,
     ) -> UserDialogDetail:
         actor = await self.require_actor(
             platform_user_id=platform_user_id,
         )
+        if verify_cabinet:
+            await self._require_specialist_list_access(actor)
         parsed_thread_id = self.parse_thread_id(
             thread_id
         )
@@ -637,6 +650,7 @@ class UserDialogsService:
                 user_id=actor.user_id,
                 participant_role="specialist",
                 language=actor.language,
+                **({"require_active_cabinet": True} if verify_cabinet else {}),
             )
         )
         await self.chats.mark_thread_read(
@@ -786,6 +800,7 @@ class UserDialogsService:
         view: str,
         search_query: str,
         page_size: int = 5,
+        all_cabinets: bool = False,
     ) -> UserDialogsSearchResult:
         actor = await self.require_actor(
             platform_user_id=(
@@ -809,6 +824,9 @@ class UserDialogsService:
             int(page_size),
         )
 
+        all_cabinets = all_cabinets and normalized_role == "specialist"
+        if all_cabinets:
+            await self._require_specialist_list_access(actor)
         if normalized_role == "client":
             items = (
                 await self.chats
@@ -833,6 +851,7 @@ class UserDialogsService:
                     offset=0,
                     language=actor.language,
                     search_query=normalized_query,
+                    **({"all_cabinets": True} if all_cabinets else {}),
                 )
             )
 
@@ -844,6 +863,7 @@ class UserDialogsService:
                 participant_role=(
                     normalized_role
                 ),
+                **({"all_cabinets": True} if all_cabinets else {}),
             )
         )
 
@@ -1165,8 +1185,9 @@ class UserDialogsService:
         platform_user_id: int | str,
         specialist_id: UUID | str,
         profession_id: UUID | str | None,
-        system_message: str,
         original_language: str,
+        service_title_query: str | None = None,
+        professional_cabinet_id: UUID | str | None = None,
     ) -> UserDialogContact:
         actor = await self.require_actor(
             platform_user_id=(
@@ -1174,6 +1195,7 @@ class UserDialogsService:
             ),
         )
 
+        cabinet_id = self.parse_optional_entity_id(professional_cabinet_id, field="professional cabinet")
         chat = await self.chats.open_contact_chat(
             tenant_id=actor.tenant_id,
             from_user_id=actor.user_id,
@@ -1189,10 +1211,11 @@ class UserDialogsService:
                     field="profession",
                 )
             ),
-            system_message=system_message,
             original_language=(
                 original_language
             ),
+            **({"service_title_query": service_title_query} if service_title_query else {}),
+            **({"professional_cabinet_id": cabinet_id} if cabinet_id else {}),
         )
 
         return UserDialogContact(
@@ -1272,29 +1295,13 @@ class UserDialogsService:
                     actor.user_id
                 ),
                 language=actor.language,
+                tenant_id=actor.tenant_id,
             )
         )
 
-        if context.receiver_role == "specialist":
-            await (
-                self.specialists
-                .switch_active_professional_cabinet(
-                    tenant_id=actor.tenant_id,
-                    user_id=actor.user_id,
-                    specialist_id=(
-                        context.specialist_id
-                    ),
-                    professional_cabinet_id=(
-                        context
-                        .professional_cabinet_id
-                    ),
-                )
-            )
-
-        await self.users.switch_active_role(
-            platform_user_id,
-            context.receiver_role,
-        )
+        roles = await self.user_repository.list_active_roles(actor.user_id, tenant_id=actor.tenant_id)
+        if context.receiver_role not in roles:
+            raise UserDialogsAccessError("Conversation role is not available.")
 
         return UserDialogNotification(
             actor=actor,
@@ -1309,6 +1316,7 @@ class UserDialogsService:
         text: str,
         original_language: str,
         attachment: dict | None = None,
+        telegram_message_id: UUID | None = None,
     ) -> UserDialogMessageAction:
         actor = await self.require_actor(
             platform_user_id=(
@@ -1331,6 +1339,7 @@ class UserDialogsService:
                     original_language
                 ),
                 attachment=attachment,
+                **({"telegram_message_id": telegram_message_id} if telegram_message_id is not None else {}),
             )
         )
 

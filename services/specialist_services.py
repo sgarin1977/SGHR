@@ -14,6 +14,7 @@ from services.specialist import (
     SpecialistService,
     SpecialistServiceItemData,
 )
+from services.specialist_service_delivery import ServiceDelivery
 from services.translation import TranslationService
 from services.user import UserService
 
@@ -275,6 +276,8 @@ class SpecialistServicesService:
         fallback_language: str | None,
         page: int,
         page_size: int,
+        remember_cabinet: bool = False,
+        group_by_status: bool = False,
     ) -> SpecialistServicesPage:
         actor = await self.require_actor(
             platform_user_id=platform_user_id,
@@ -289,6 +292,8 @@ class SpecialistServicesService:
                 specialist_id=actor.specialist_id,
                 page=max(0, page),
                 page_size=max(1, page_size),
+                **({"remember_cabinet": True} if remember_cabinet else {}),
+                **({"group_by_status": True} if group_by_status else {}),
             )
         )
 
@@ -324,6 +329,14 @@ class SpecialistServicesService:
             item=item,
         )
 
+    async def get_active_form_cabinet(self, actor: SpecialistServicesActor) -> UUID:
+        cabinet = await self.repository.get_active_professional_cabinet(
+            tenant_id=actor.tenant_id, specialist_id=actor.specialist_id,
+        )
+        if cabinet is None:
+            raise SpecialistRegistrationError("Active professional cabinet not found.")
+        return cabinet.id
+
     async def save_service(
         self,
         *,
@@ -337,6 +350,10 @@ class SpecialistServicesService:
         price_from: float | None,
         price_to: float | None,
         currency: str,
+        status: str | None = None,
+        expected_cabinet_id: UUID | None = None,
+        new_service_id: UUID | None = None,
+        delivery: ServiceDelivery | None = None,
     ) -> SpecialistServicesAction:
         actor = await self.require_actor(
             platform_user_id=platform_user_id,
@@ -359,6 +376,10 @@ class SpecialistServicesService:
                     price_from=price_from,
                     price_to=price_to,
                     currency=currency,
+                    status=status,
+                    expected_cabinet_id=expected_cabinet_id,
+                    new_service_id=new_service_id,
+                    delivery=delivery,
                 )
             )
         )
@@ -374,6 +395,8 @@ class SpecialistServicesService:
         platform_user_id: int | str,
         fallback_language: str | None,
         service_id: UUID,
+        publish_draft: bool = False,
+        target_status: str | None = None,
     ) -> SpecialistServicesAction:
         actor = await self.require_actor(
             platform_user_id=platform_user_id,
@@ -389,6 +412,8 @@ class SpecialistServicesService:
                     actor.specialist_id
                 ),
                 service_id=service_id,
+                **({"publish_draft": True} if publish_draft else {}),
+                **({"target_status": target_status} if target_status is not None else {}),
             )
         )
 

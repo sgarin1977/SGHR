@@ -992,3 +992,257 @@ def test_main_cabinet_callback_has_single_owner():
         "open_current_role_cabinet"
         not in imported_from_start
     )
+
+
+@pytest.mark.asyncio
+async def test_my_cabinet_opens_current_role_without_picker(monkeypatch):
+    from contextlib import asynccontextmanager
+    from unittest.mock import AsyncMock
+    from aiogram.fsm.context import FSMContext
+    from aiogram.fsm.storage.base import StorageKey
+    from aiogram.fsm.storage.memory import MemoryStorage
+    from handlers import start
+
+    actor = SimpleNamespace(role_context=SimpleNamespace(active_role="client"))
+    context = AsyncMock(return_value=actor)
+    opened = AsyncMock()
+    picker = AsyncMock()
+
+    @asynccontextmanager
+    async def session():
+        yield object()
+
+    monkeypatch.setattr(start, "get_session", session)
+    monkeypatch.setattr(start, "UserStartService", lambda _: SimpleNamespace(get_context=context))
+    monkeypatch.setattr(start, "delete_telegram_messages", AsyncMock())
+    monkeypatch.setattr(start, "open_active_role_cabinet", opened)
+    monkeypatch.setattr(start, "show_role_switch", picker)
+    state = FSMContext(MemoryStorage(), StorageKey(bot_id=1, chat_id=2, user_id=2))
+    callback = SimpleNamespace(
+        from_user=SimpleNamespace(id=2, language_code="uk"), answer=AsyncMock(),
+        message=SimpleNamespace(bot=object(), chat=SimpleNamespace(id=2), message_id=11),
+    )
+
+    await start.open_current_role_cabinet(callback, state)
+
+    context.assert_awaited_once_with(platform_user_id=2, fallback_language="uk")
+    opened.assert_awaited_once_with(callback, state, "client", callback_answered=True)
+    picker.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["selected", "single", "multiple", "empty", "no_profile"])
+async def test_my_services_resolves_owned_professional_cabinet(monkeypatch, case):
+    from contextlib import asynccontextmanager
+    from unittest.mock import AsyncMock
+    from aiogram.fsm.context import FSMContext
+    from aiogram.fsm.storage.base import StorageKey
+    from aiogram.fsm.storage.memory import MemoryStorage
+    from handlers import specialist_cabinets as cabins, specialist_services
+
+    first = SimpleNamespace(id=uuid4(), is_selected=case == "selected", profession_name="Сантехнік")
+    second = SimpleNamespace(id=uuid4(), is_selected=False, profession_name="Електрик")
+    options = {
+        "selected": (first, second), "single": (first,), "multiple": (first, second), "empty": (), "no_profile": (),
+    }[case]
+    actor = SimpleNamespace(language="uk")
+    list_cabinets = AsyncMock(return_value=SimpleNamespace(actor=actor, result=options))
+    if case == "no_profile":
+        list_cabinets.side_effect = cabins.SpecialistCabinetsProfileNotFoundError("No profile")
+    switch = AsyncMock()
+    show_services, show_home, show_picker = AsyncMock(), AsyncMock(), AsyncMock()
+
+    @asynccontextmanager
+    async def session():
+        yield object()
+
+    monkeypatch.setattr(cabins, "get_session", session)
+    monkeypatch.setattr(cabins, "SpecialistCabinetsService",
+                        lambda _: SimpleNamespace(list_cabinets=list_cabinets, switch_cabinet=switch))
+    monkeypatch.setattr(specialist_services, "specialist_services_entry", show_services)
+    monkeypatch.setattr(cabins, "show_specialist_cabinet", show_home)
+    monkeypatch.setattr(cabins, "replace_billing_callback_screen", show_picker)
+    state = FSMContext(MemoryStorage(), StorageKey(bot_id=1, chat_id=2, user_id=2))
+    callback = SimpleNamespace(from_user=SimpleNamespace(id=2, language_code="uk"), answer=AsyncMock())
+
+    await cabins.open_professional_destination(callback, state, services=True)
+
+    callback.answer.assert_awaited_once()
+    if case == "single":
+        switch.assert_awaited_once_with(platform_user_id=2, professional_cabinet_id=first.id)
+    else:
+        switch.assert_not_awaited()
+
+    if case in {"selected", "single"}:
+        show_services.assert_awaited_once_with(callback, state, callback_answered=True)
+        show_picker.assert_not_awaited()
+    elif case == "no_profile":
+        show_home.assert_awaited_once_with(callback, state, callback_answered=True)
+        show_services.assert_not_awaited()
+    else:
+        show_picker.assert_awaited_once()
+        buttons = {b.callback_data: b.text for row in show_picker.await_args.kwargs["reply_markup"].inline_keyboard for b in row}
+        if case == "multiple":
+            assert f"SPEC_SERVICES_CABINET:{first.id}" in buttons
+            assert f"SPEC_SERVICES_CABINET:{second.id}" in buttons
+        else:
+            assert buttons["SPEC_PRO_CABINET_ADD"] == cabins.t("menu_offer_services", "uk")
+        show_services.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_cabinet_navigation_preserves_saved_marketplace_filters():
+    from aiogram.fsm.context import FSMContext
+    from aiogram.fsm.storage.base import StorageKey
+    from aiogram.fsm.storage.memory import MemoryStorage
+    from handlers import start
+
+    state = FSMContext(MemoryStorage(), StorageKey(bot_id=1, chat_id=2, user_id=2))
+    history = {"jobs": {"query": "електрик"}, "rental": {"budget": 700}}
+    await state.set_state("OldScreen:step")
+    await state.set_data({start.MARKETPLACE_SEARCH_HISTORY: history, "old_screen_menu": 12})
+
+    await start.clear_cabinet_navigation(state)
+
+    assert await state.get_state() is None
+    assert await state.get_data() == {start.MARKETPLACE_SEARCH_HISTORY: history}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("case", "expected", "notice", "switched"), [
+    ("first_start", None, False, False),
+    ("personal", "client", False, False),
+    ("exact", "specialist", False, False),
+    ("reselect_exact", "specialist", False, True),
+    ("archived_one_open", "specialist", True, True),
+    ("archived_many_open", "client", True, False),
+    ("role_removed", "client", True, False),
+])
+async def test_return_resolves_only_owned_live_cabinets(monkeypatch, case, expected, notice, switched):
+    from unittest.mock import AsyncMock
+    from services import user_start as module
+
+    last, replacement, other = uuid4(), uuid4(), uuid4()
+    preference = None if case == "first_start" else "client" if case == "personal" else str(last)
+    user = SimpleNamespace(status="active", extra_metadata={module.TELEGRAM_LAST_CABINET: preference})
+    users = SimpleNamespace(get_user_by_telegram_id=AsyncMock(return_value=user))
+    roles = ["client"] if case == "role_removed" else ["client", "specialist"]
+    context = module.UserStartContext("uk", SimpleNamespace(available_roles=roles))
+    option = lambda id, selected=False: SimpleNamespace(id=id, is_selected=selected)
+    options = {
+        "exact": (option(last, True), option(other)),
+        "reselect_exact": (option(last), option(other, True)),
+        "archived_one_open": (option(replacement),),
+        "archived_many_open": (option(replacement), option(other, True)),
+    }.get(case, ())
+    list_cabinets = AsyncMock(return_value=SimpleNamespace(result=options))
+    switch = AsyncMock()
+    monkeypatch.setattr(module, "SpecialistCabinetsService",
+                        lambda _: SimpleNamespace(list_cabinets=list_cabinets, switch_cabinet=switch))
+
+    service = module.UserStartService(object(), users=users)
+    result = await service.get_cabinet_return(platform_user_id=42, context=context)
+    assert (result.role, result.previous_unavailable) == (expected, notice)
+    if switched:
+        switch.assert_awaited_once_with(
+            platform_user_id=42, professional_cabinet_id=last if case == "reselect_exact" else replacement,
+        )
+    else:
+        switch.assert_not_awaited()
+    if case in {"first_start", "personal", "role_removed"}:
+        list_cabinets.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("test_build", ["", "test-a123"])
+async def test_start_returns_to_specialist_home_after_empty_fsm(monkeypatch, test_build):
+    from contextlib import asynccontextmanager
+    from unittest.mock import AsyncMock
+
+    from aiogram.fsm.context import FSMContext
+    from aiogram.fsm.storage.base import StorageKey
+    from aiogram.fsm.storage.memory import MemoryStorage
+
+    from handlers import specialist_cabinet_common, start
+    from services.user_start import TelegramCabinetReturn
+
+    @asynccontextmanager
+    async def session():
+        yield object()
+
+    resolve = AsyncMock(return_value=TelegramCabinetReturn("specialist"))
+    payload = AsyncMock(return_value=("uk", "Штукатур", object()))
+    display = AsyncMock(return_value=91)
+    monkeypatch.setattr(start, "get_session", session)
+    monkeypatch.setattr(start, "UserStartService", lambda _: SimpleNamespace(get_cabinet_return=resolve))
+    monkeypatch.setattr(specialist_cabinet_common, "build_specialist_cabinet_payload", payload)
+    monkeypatch.setattr(start, "edit_or_replace_tracked_menu_message", display)
+    monkeypatch.setattr(start, "TELEGRAM_TEST_BUILD", test_build)
+
+    state = FSMContext(MemoryStorage(), StorageKey(bot_id=1, chat_id=42, user_id=42))
+    message = SimpleNamespace(chat=SimpleNamespace(type="private"), from_user=SimpleNamespace(id=42), text="/start")
+    context = SimpleNamespace(language="uk")
+
+    assert await start.restore_start_cabinet(message, state, context)
+    resolve.assert_awaited_once_with(platform_user_id=42, context=context)
+    expected = f"ТЕСТ · збірка {test_build}\n\nШтукатур" if test_build else "Штукатур"
+    assert display.await_args.kwargs["text"] == expected
+    assert (await state.get_data())["last_menu_message_id"] == 91
+
+    message.text = "/start link_payload"
+    assert not await start.restore_start_cabinet(message, state, context)
+    resolve.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_last_cabinet_write_merges_only_the_authenticated_user_preference():
+    from unittest.mock import AsyncMock
+    from sqlalchemy.dialects import postgresql
+    from database.repositories.user import TELEGRAM_LAST_CABINET, UserRepository
+
+    user_id, tenant_id, cabinet_id = uuid4(), uuid4(), uuid4()
+    session = SimpleNamespace(execute=AsyncMock())
+    await UserRepository(session).remember_telegram_cabinet(
+        user_id=user_id, tenant_id=tenant_id, cabinet_id=cabinet_id,
+    )
+
+    statement = session.execute.await_args.args[0].compile(dialect=postgresql.dialect())
+    sql = str(statement)
+    assert "users.id =" in sql and "users.tenant_id =" in sql and "users.status =" in sql
+    assert " || " in sql and "IS DISTINCT FROM" in sql
+    assert statement.params["cabinet_preference"] == {TELEGRAM_LAST_CABINET: str(cabinet_id)}
+    assert user_id in statement.params.values() and tenant_id in statement.params.values()
+
+
+@pytest.mark.asyncio
+async def test_notification_back_opens_the_remembered_cabinet(monkeypatch):
+    from contextlib import asynccontextmanager
+    from unittest.mock import AsyncMock
+    from aiogram.fsm.context import FSMContext
+    from aiogram.fsm.storage.base import StorageKey
+    from aiogram.fsm.storage.memory import MemoryStorage
+    from handlers import start
+    from services.user_start import TelegramCabinetReturn
+
+    @asynccontextmanager
+    async def session():
+        yield object()
+
+    context = SimpleNamespace(role_context=SimpleNamespace(active_role="client"))
+    resolve = AsyncMock(return_value=TelegramCabinetReturn("specialist"))
+    opened = AsyncMock()
+    monkeypatch.setattr(start, "get_session", session)
+    monkeypatch.setattr(start, "delete_telegram_messages", AsyncMock())
+    monkeypatch.setattr(start, "open_active_role_cabinet", opened)
+    monkeypatch.setattr(start, "UserStartService", lambda _: SimpleNamespace(
+        get_context=AsyncMock(return_value=context), get_cabinet_return=resolve,
+    ))
+    callback = SimpleNamespace(
+        from_user=SimpleNamespace(id=42, language_code="uk"), answer=AsyncMock(),
+        message=SimpleNamespace(bot=object(), chat=SimpleNamespace(id=42), message_id=11),
+    )
+    state = FSMContext(MemoryStorage(), StorageKey(bot_id=1, chat_id=42, user_id=42))
+    await start.return_to_notification_cabinet(callback, state)
+
+    resolve.assert_awaited_once_with(platform_user_id=42, context=context)
+    opened.assert_awaited_once_with(callback, state, "specialist", callback_answered=True)

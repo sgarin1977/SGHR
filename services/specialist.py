@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+import re
 from uuid import UUID
 
 from database.repositories.legal import LegalRepository
@@ -9,6 +10,7 @@ from database.repositories.geo_repository import (
 from database.repositories.rate_limit import RateLimitRepository
 from database.repositories.specialist import SpecialistRepository
 from database.repositories.reviews import ReviewRepository
+from database.repositories.search import PublishedSpecialistService
 from services.legal import LegalService, MissingLegalDocumentError
 from services.rate_limit import RateLimitError, RateLimitService
 from services.geo_service import (
@@ -16,7 +18,9 @@ from services.geo_service import (
     SavedGeoPlace,
 )
 from services.geo_provider import GeoPlaceCandidate
+from database.repositories.user import UserRepository
 from services.user import UserService
+from services.specialist_service_delivery import DELIVERY_KEY, ServiceDelivery, read_service_delivery
 from database.repositories.contact import (
     ContactChatRepository,
 )
@@ -39,6 +43,9 @@ class SpecialistTextSearchQuery:
     city_name: str | None = None
     country_id: UUID | None = None
     country_name: str | None = None
+    latitude: float | None = None
+    longitude: float | None = None
+    unresolved_city: str | None = None
 
 @dataclass(frozen=True)
 class SearchCategorySelectionResult:
@@ -66,6 +73,8 @@ class SearchProfessionOption:
 class SpecialistTextSearchResult:
     parsed_query: SpecialistTextSearchQuery
     professions: tuple[SearchProfessionOption, ...]
+    task_code: str | None = None
+    service_title_query: str | None = None
 
 
 @dataclass
@@ -131,6 +140,7 @@ class SpecialistActiveCabinetProfile:
     work_format: str
     rating: float
     reviews_count: int
+    published_services: tuple[PublishedSpecialistService, ...] = ()
 
 @dataclass(frozen=True)
 class ProfessionalCabinetOption:
@@ -153,6 +163,10 @@ class SpecialistServiceItemData:
     category_id: UUID | None = None
     profession_id: UUID | None = None
     service_id: UUID | None = None
+    status: str | None = None
+    expected_cabinet_id: UUID | None = None
+    new_service_id: UUID | None = None
+    delivery: ServiceDelivery | None = None
 
 @dataclass(frozen=True)
 class SpecialistServiceEditData:
@@ -164,6 +178,9 @@ class SpecialistServiceEditData:
     price_from: float | None
     price_to: float | None
     currency: str
+    professional_cabinet_id: UUID | None = None
+    status: str = "active"
+    delivery: ServiceDelivery | None = None
 
 @dataclass(frozen=True)
 class SpecialistSkillOption:
@@ -179,6 +196,39 @@ class SpecialistSkillsEditData:
     ]
     selected_ids: tuple[UUID, ...]
 
+TEXT_CITY_ALIASES = {
+    "кашкайше": ("cascais", "кашкайш"),
+    "кашкаїші": ("cascais", "кашкайш", "кашкаїш"),
+    "кашкайші": ("cascais", "кашкайш"),
+    "сезимбре": ("sesimbra", "сезимбра", "сезімбра"),
+    "сезімбрі": ("sesimbra", "сезимбра", "сезімбра"),
+    "сезимбра": ("sesimbra", "сезимбра", "сезімбра"),
+    "сезімбра": ("sesimbra", "сезимбра", "сезімбра"),
+}
+TEXT_CITY_MARKER = re.compile(r"\s+(?:в|во|у|in|em|no|na)\s+", re.IGNORECASE)
+TEXT_TASKS = (
+    (
+        "laminate",
+        re.compile(r"\b(?:ламинат\w*|ламінат\w*|laminad[oa]s?)\b", re.IGNORECASE),
+        ("ламинат", "ламінат", "laminado", "укладчик напольных покрытий", "укладання підлогових покриттів"),
+    ),
+    (
+        "pest",
+        re.compile(r"\b(?:таракан\w*|тарган\w*|baratas?|desinsetiza\w*)\b", re.IGNORECASE),
+        ("дезинсек", "дезінсек", "desinsetização", "baratas"),
+    ),
+)
+
+
+def specialist_city_names(city: str) -> tuple[str, ...]:
+    normalized = city.strip().casefold()
+    aliases = TEXT_CITY_ALIASES.get(normalized, ())
+    if re.fullmatch(r"[а-яёіїєґ -]+", normalized) and normalized[-1:] in {"е", "і", "и"}:
+        stem = normalized[:-1]
+        return (normalized, *aliases, stem, stem + "а", stem + "я", stem + "ь", stem + "й")
+    return (normalized, *aliases)
+
+
 class SpecialistSearchTextService:
     def __init__(self, repository: SpecialistRepository):
         self.repository = repository
@@ -192,9 +242,18 @@ class SpecialistSearchTextService:
         original_query = (query or "").strip()
         profession_query = original_query
 
-        city = await self.repository.find_active_city_in_text(original_query)
+        place_markers = list(TEXT_CITY_MARKER.finditer(original_query))
+        place = place_markers[-1] if place_markers else None
+        if place:
+            city_query = original_query[place.end():].strip(" ,.;:!?")
+            city = await self.repository.find_active_city_in_text(
+                city_query, exact_names=specialist_city_names(city_query),
+            )
+            profession_query = original_query[:place.start()].strip()
+        else:
+            city = await self.repository.find_active_city_in_text(original_query)
+
         if city:
-            profession_query = self._strip_location_tail(profession_query)
 
             city_names = [
                 city.name,
@@ -214,19 +273,23 @@ class SpecialistSearchTextService:
                     )
 
             profession_query = self._cleanup_profession_query(profession_query)
+            country = await self.repository.get_active_country(city.country_id)
 
             return SpecialistTextSearchQuery(
                 original_query=original_query,
-                profession_query=profession_query or original_query,
+                profession_query=profession_query,
                 city_id=city.id,
                 city_name=_localized_model_name(city, language),
                 country_id=city.country_id,
-                country_name=None,
+                country_name=_localized_model_name(country, language) if country else None,
+                latitude=float(city.latitude) if city.latitude is not None else None,
+                longitude=float(city.longitude) if city.longitude is not None else None,
             )
 
         return SpecialistTextSearchQuery(
             original_query=original_query,
             profession_query=profession_query,
+            unresolved_city=city_query if place else None,
         )
 
     async def search(
@@ -240,11 +303,22 @@ class SpecialistSearchTextService:
             query,
             language=language,
         )
+        task = next((task for task in TEXT_TASKS if task[1].search(parsed_query.profession_query)), None)
+        lookup = parsed_query.original_query if parsed_query.unresolved_city else parsed_query.profession_query
+        professions = await self.search_profession_options(lookup, language=language, limit=limit)
+        if parsed_query.unresolved_city and not professions and lookup != parsed_query.profession_query:
+            professions = await self.search_profession_options(
+                parsed_query.profession_query, language=language, limit=limit,
+            )
+        if task and not professions:
+            for term in task[2]:
+                professions = await self.search_profession_options(term, language=language, limit=limit)
+                if professions:
+                    break
         return SpecialistTextSearchResult(
             parsed_query=parsed_query,
-            professions=await self.search_profession_options(
-                parsed_query.profession_query, language=language, limit=limit,
-            ),
+            professions=professions,
+            task_code=task[0] if task and professions else None,
         )
 
     async def search_profession_options(
@@ -258,17 +332,6 @@ class SpecialistSearchTextService:
             )
             for profession in professions
         )
-
-    def _strip_location_tail(self, query: str) -> str:
-        normalized = (query or "").strip()
-        lowered = normalized.lower()
-
-        for marker in (" в ", " во ", " у ", " in ", " em "):
-            marker_index = lowered.rfind(marker)
-            if marker_index > 0:
-                return normalized[:marker_index].strip()
-
-        return normalized
 
     def _remove_city_from_query(self, query: str, city_name: str) -> str:
         normalized = query
@@ -495,6 +558,9 @@ class SpecialistCabinetContext:
     unread_count: int
     show_role_switch: bool
     show_moderation: bool
+    availability_status: str | None = None
+    other_unread_count: int = 0
+    active_order_count: int = 0
 
 class SpecialistService:
     def __init__(
@@ -977,6 +1043,9 @@ class SpecialistService:
         unread_count: int,
     ) -> None:
         try:
+            await UserRepository(self.repository.session).remember_telegram_cabinet(
+                user_id=user_id, tenant_id=tenant_id, cabinet_id=professional_cabinet_id,
+            )
             await EventRepository(
                 self.repository.session
             ).create_event(
@@ -1078,12 +1147,11 @@ class SpecialistService:
                 ),
                 show_moderation=False,
             )
-        unread_count = await ContactChatRepository(
-            self.repository.session
-        ).count_unread_messages_for_user(
+        chats = ContactChatRepository(self.repository.session)
+        unread_count, other_unread_count = await chats.count_specialist_cabinet_unread(
             tenant_id=user_context.tenant_id,
             user_id=user_context.user.id,
-            participant_role="specialist",
+            specialist_id=specialist.id,
             professional_cabinet_id=cabinet.id,
         )
         profession = (
@@ -1132,6 +1200,14 @@ class SpecialistService:
             show_moderation=(
                 cabinet.moderation_status
                 != "approved"
+            ),
+            availability_status=cabinet.availability_status,
+            other_unread_count=other_unread_count,
+            active_order_count=await chats.count_active_service_orders_for_specialist_cabinet(
+                tenant_id=user_context.tenant_id,
+                specialist_user_id=user_context.user.id,
+                specialist_id=specialist.id,
+                professional_cabinet_id=cabinet.id,
             ),
         )
 
@@ -1251,6 +1327,8 @@ class SpecialistService:
         specialist_id: UUID,
         page: int,
         page_size: int,
+        remember_cabinet: bool = False,
+        group_by_status: bool = False,
     ) -> tuple[int, list]:
         specialist = await self.repository.get_by_user_id(
             user_id
@@ -1284,6 +1362,7 @@ class SpecialistService:
                 specialist_id=specialist_id,
                 professional_cabinet_id=cabinet.id,
                 limit=normalized_page_size,
+                **({"group_by_status": True} if group_by_status else {}),
                 offset=(
                     normalized_page
                     * normalized_page_size
@@ -1292,6 +1371,10 @@ class SpecialistService:
         )
 
         try:
+            if remember_cabinet:
+                await UserRepository(self.repository.session).remember_telegram_cabinet(
+                    user_id=user_id, tenant_id=tenant_id, cabinet_id=cabinet.id,
+                )
             await EventRepository(
                 self.repository.session
             ).create_event(
@@ -2121,6 +2204,9 @@ class SpecialistService:
                 else None
             ),
             currency=service.currency or "EUR",
+            professional_cabinet_id=service.professional_cabinet_id,
+            status=service.status,
+            delivery=read_service_delivery(getattr(service, "extra_metadata", None)),
         )
 
     async def save_service_item(
@@ -2143,12 +2229,27 @@ class SpecialistService:
             .get_active_professional_cabinet(
                 tenant_id=data.tenant_id,
                 specialist_id=data.specialist_id,
+                **({"for_update": True} if data.new_service_id is not None else {}),
             )
         )
         if not cabinet:
             raise SpecialistRegistrationError(
                 "Active professional cabinet not found."
             )
+
+        if data.expected_cabinet_id is not None and cabinet.id != data.expected_cabinet_id:
+            raise SpecialistRegistrationError("Service form belongs to another cabinet.")
+        if data.status not in {None, "draft", "active"}:
+            raise SpecialistRegistrationError("Invalid service status.")
+
+        if data.new_service_id is not None and data.service_id is None:
+            existing = await self.repository.get_owned_service_item(
+                specialist_id=data.specialist_id, user_id=data.user_id, service_id=data.new_service_id,
+            )
+            if existing is not None:
+                if existing.tenant_id != data.tenant_id or existing.professional_cabinet_id != cabinet.id:
+                    raise SpecialistRegistrationError("Service does not belong to the active cabinet.")
+                return existing, "replay"
 
         title = data.title.strip()
         description = data.description.strip()
@@ -2204,6 +2305,7 @@ class SpecialistService:
                         ),
                         user_id=data.user_id,
                         service_id=data.service_id,
+                        **({"for_update": True} if data.status is not None or data.delivery is not None else {}),
                     )
                 )
 
@@ -2218,6 +2320,8 @@ class SpecialistService:
                     raise SpecialistRegistrationError(
                         "Service does not belong to the active cabinet."
                     )
+                if data.status is not None and existing_service.status != "draft":
+                    raise SpecialistRegistrationError("Service draft is no longer available.")
                 before_payload = {
                     "title": existing_service.title,
                     "description": (
@@ -2257,6 +2361,10 @@ class SpecialistService:
                     category_id=cabinet.category_id,
                     profession_id=cabinet.profession_id,
                 )
+                if data.status is not None:
+                    service.status = data.status
+                if data.delivery is not None:
+                    service.extra_metadata = {**(service.extra_metadata or {}), DELIVERY_KEY: data.delivery.as_metadata()}
                 mode = "edit"
 
                 event_payload = {
@@ -2296,7 +2404,11 @@ class SpecialistService:
                     price_from=data.price_from,
                     price_to=data.price_to,
                     currency=currency,
+                    **({"status": data.status} if data.status is not None else {}),
+                    **({"new_service_id": data.new_service_id} if data.new_service_id is not None else {}),
                 )
+                if data.delivery is not None:
+                    service.extra_metadata = {**(service.extra_metadata or {}), DELIVERY_KEY: data.delivery.as_metadata()}
                 mode = "create"
 
                 event_payload = {
@@ -2345,6 +2457,8 @@ class SpecialistService:
         user_id: UUID,
         specialist_id: UUID,
         service_id: UUID,
+        publish_draft: bool = False,
+        target_status: str | None = None,
     ):
         specialist = await self.repository.get_by_user_id(
             user_id
@@ -2363,6 +2477,7 @@ class SpecialistService:
                 specialist_id=specialist_id,
                 user_id=user_id,
                 service_id=service_id,
+                **({"for_update": True} if publish_draft or target_status is not None else {}),
             )
         )
 
@@ -2370,13 +2485,33 @@ class SpecialistService:
             raise SpecialistRegistrationError(
                 "Service not found."
             )
+        if publish_draft or target_status is not None:
+            if service.tenant_id != tenant_id:
+                raise SpecialistRegistrationError("Service not found.")
+            cabinet = await self.repository.get_active_professional_cabinet(
+                tenant_id=tenant_id, specialist_id=specialist_id,
+            )
+            if cabinet is None or service.professional_cabinet_id != cabinet.id:
+                raise SpecialistRegistrationError("Service does not belong to the active cabinet.")
 
         before_status = service.status or "active"
-        after_status = (
-            "paused"
-            if before_status == "active"
-            else "active"
-        )
+        if publish_draft:
+            if service.tenant_id != tenant_id:
+                raise SpecialistRegistrationError("Service not found.")
+            if before_status == "active":
+                return service, before_status, before_status
+            if before_status != "draft":
+                raise SpecialistRegistrationError("Service draft is no longer available.")
+        elif before_status == "draft":
+            raise SpecialistRegistrationError("Use the draft preview to publish this service.")
+        if target_status is not None:
+            if target_status not in {"active", "paused"} or before_status not in {"active", "paused"}:
+                raise SpecialistRegistrationError("Invalid service status transition.")
+            if target_status == before_status:
+                return service, before_status, before_status
+            after_status = target_status
+        else:
+            after_status = "paused" if before_status == "active" else "active"
 
         try:
             service = (

@@ -388,6 +388,8 @@ class UserService:
         )
 
         try:
+            if user.tenant_id and "client" in available_roles:
+                await self.repository.remember_telegram_cabinet(user_id=user.id, tenant_id=user.tenant_id)
             await self.events.create_event(
                 event_type="client_menu_opened",
                 tenant_id=user.tenant_id,

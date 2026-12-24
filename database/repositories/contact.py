@@ -1,7 +1,7 @@
 import secrets
 from uuid import UUID
 
-from sqlalchemy import and_, case, func, literal, or_, select
+from sqlalchemy import BigInteger, and_, case, func, literal, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from datetime import UTC, datetime
 from database.models import (
@@ -31,6 +31,7 @@ from database.repositories.translation import (
 )
 from database.repositories.search import (
     PUBLIC_CABINET_MODERATION_STATUSES,
+    SpecialistSearchRepository,
 )
 class ContactThreadNotFoundError(
     ValueError
@@ -44,9 +45,25 @@ class ServiceOrderNotFoundError(
     pass
 
 
+def current_order_proposer(order: ServiceOrder) -> UUID:
+    value = (getattr(order, "extra_metadata", None) or {}).get("terms_proposed_by")
+    if value is not None:
+        for participant in (order.client_user_id, order.specialist_user_id):
+            if value == str(participant):
+                return participant
+    return order.created_by
+
+
 class ContactChatRepository:
     def __init__(self, session: AsyncSession):
         self.session = session
+
+    @staticmethod
+    def _visible_dialog_message():
+        return or_(
+            Message.is_system.is_(False),
+            Message.extra_metadata["message_type"].astext.is_distinct_from("chat_prompt"),
+        )
 
     @staticmethod
     def _last_message_display_expression(
@@ -236,6 +253,7 @@ class ContactChatRepository:
         tenant_id: UUID,
         specialist_id: UUID,
         requested_profession_id: UUID | None = None,
+        professional_cabinet_id: UUID | None = None,
     ) -> ProfessionalCabinet | None:
         query = select(
             ProfessionalCabinet
@@ -257,7 +275,9 @@ class ContactChatRepository:
                 ProfessionalCabinet.profession_id
                 == requested_profession_id,
             )
-        else:
+        if professional_cabinet_id is not None:
+            query = query.where(ProfessionalCabinet.id == professional_cabinet_id)
+        elif requested_profession_id is None:
             specialist = await self.session.get(
                 Specialist,
                 specialist_id,
@@ -986,7 +1006,7 @@ class ContactChatRepository:
         await self.session.flush()
         return contact_request, thread
 
-    async def create_contact_thread_with_system_message(
+    async def create_empty_contact_thread(
         self,
         *,
         tenant_id: UUID,
@@ -995,14 +1015,19 @@ class ContactChatRepository:
         profession_id: UUID,
         professional_cabinet_id: UUID,
         specialist_user_id: UUID,
-        system_message: str,
         original_language: str,
         platform: str = "telegram",
-    ) -> tuple[
-        ContactRequest,
-        ConversationThread,
-        Message,
-    ]:
+        service_title_query: str | None = None,
+    ) -> tuple[ContactRequest, ConversationThread]:
+        topic = {}
+        if service_title_query:
+            title = await SpecialistSearchRepository(self.session).get_published_service_title(
+                tenant_id=tenant_id, specialist_id=specialist_id,
+                cabinet_id=professional_cabinet_id, title=service_title_query.strip(),
+            )
+            if title:
+                topic["service_title"] = title.strip()
+
         contact_token = secrets.token_urlsafe(9)
 
         contact_request = ContactRequest(
@@ -1011,12 +1036,12 @@ class ContactChatRepository:
             specialist_id=specialist_id,
             profession_id=profession_id,
             professional_cabinet_id=professional_cabinet_id,
-            message=system_message,
+            message="",
             original_language=original_language,
             status="new",
             extra_metadata={
                 "contact_token": contact_token,
-                "initial_message_type": "system",
+                "initial_message_type": "none",
             },
         )
         self.session.add(contact_request)
@@ -1029,7 +1054,8 @@ class ContactChatRepository:
             client_user_id=from_user_id,
             specialist_id=specialist_id,
             professional_cabinet_id=professional_cabinet_id,
-            status="waiting_specialist",
+            status="open",
+            extra_metadata=topic,
         )
         self.session.add(thread)
         await self.session.flush()
@@ -1052,23 +1078,6 @@ class ContactChatRepository:
                 specialist_participant,
             ]
         )
-
-        system_message_row = Message(
-            tenant_id=tenant_id,
-            thread_id=thread.id,
-            sender_user_id=from_user_id,
-            receiver_user_id=specialist_user_id,
-            original_text=system_message,
-            original_language=original_language,
-            translation_status="not_needed",
-            is_system=True,
-            is_masked=False,
-            extra_metadata={
-                "message_type": "chat_prompt",
-            },
-        )
-        self.session.add(system_message_row)
-        await self.session.flush()
 
         self.session.add_all(
             [
@@ -1097,7 +1106,7 @@ class ContactChatRepository:
                             contact_request.id
                         ),
                         "specialist_id": str(specialist_id),
-                        "initial_message_type": "system",
+                        "initial_message_type": "none",
                     },
                 ),
             ]
@@ -1105,11 +1114,7 @@ class ContactChatRepository:
 
         await self.session.commit()
 
-        return (
-            contact_request,
-            thread,
-            system_message_row,
-        )
+        return contact_request, thread
 
     async def create_contact_request_with_thread(
         self,
@@ -1272,9 +1277,10 @@ class ContactChatRepository:
         *,
         thread_id: UUID,
         user_id: UUID,
+        tenant_id: UUID | None = None,
+        for_update: bool = False,
     ) -> ConversationThread | None:
-        result = await self.session.execute(
-            select(ConversationThread).where(
+        statement = select(ConversationThread).where(
                 ConversationThread.id == thread_id,
                 (
                     (ConversationThread.client_user_id == user_id)
@@ -1285,7 +1291,11 @@ class ContactChatRepository:
                     )
                 ),
             )
-        )
+        if tenant_id is not None:
+            statement = statement.where(ConversationThread.tenant_id == tenant_id)
+        if for_update:
+            statement = statement.with_for_update().execution_options(populate_existing=True)
+        result = await self.session.execute(statement)
         return result.scalar_one_or_none()
 
     async def _get_conversation_participant(
@@ -1302,6 +1312,16 @@ class ContactChatRepository:
         )
         return result.scalar_one_or_none()
 
+    @staticmethod
+    def _active_owned_dialog_cabinet(tenant_id: UUID, user_id: UUID):
+        return and_(
+            ProfessionalCabinet.tenant_id == tenant_id,
+            ProfessionalCabinet.specialist_id == Specialist.id,
+            ProfessionalCabinet.is_active.is_(True),
+            Specialist.tenant_id == tenant_id,
+            Specialist.user_id == user_id,
+        )
+
     async def list_threads_for_user(
         self,
         *,
@@ -1316,6 +1336,7 @@ class ContactChatRepository:
         message_language: str = "ru",
         search_query: str | None = None,
         professional_cabinet_id: UUID | None = None,
+        all_specialist_cabinets: bool = False,
     ) -> list[tuple]:
         localized_profession_name = {
             "ru": Profession.name_ru,
@@ -1337,12 +1358,13 @@ class ContactChatRepository:
                 message_language=message_language,
             )
         )
+        dialog_messages = (
+            Message.thread_id == ConversationThread.id,
+            self._visible_dialog_message(),
+        )
         last_message_text = (
             select(last_message_display)
-            .where(
-                Message.thread_id
-                == ConversationThread.id
-            )
+            .where(*dialog_messages)
             .order_by(
                 Message.created_at.desc()
             )
@@ -1351,7 +1373,7 @@ class ContactChatRepository:
         )
         last_message_at = (
             select(Message.created_at)
-            .where(Message.thread_id == ConversationThread.id)
+            .where(*dialog_messages)
             .order_by(Message.created_at.desc())
             .limit(1)
             .scalar_subquery()
@@ -1423,11 +1445,24 @@ class ContactChatRepository:
                 == participant_role,
             )
         )
+        if all_specialist_cabinets and participant_role == "specialist":
+            cabinet_label = func.coalesce(
+                func.nullif(func.btrim(ProfessionalCabinet.title), ""), profession_name_expression,
+            )
+            stmt = stmt.add_columns(cabinet_label.label("cabinet_label")).where(
+                self._active_owned_dialog_cabinet(tenant_id, user_id),
+            )
         if professional_cabinet_id is not None:
             stmt = stmt.where(
                 ConversationThread.professional_cabinet_id
                 == professional_cabinet_id
             )
+        opened_without_message = func.coalesce(
+            ContactRequest.extra_metadata["initial_message_type"].astext, "",
+        ).in_(("system", "none"))
+        if participant_role == "specialist":
+            stmt = stmt.where(or_(~opened_without_message, last_message_at.is_not(None)))
+
         normalized_search_query = (search_query or "").strip()
 
         if normalized_search_query:
@@ -1436,7 +1471,7 @@ class ContactChatRepository:
             message_matches = (
                 select(Message.id)
                 .where(
-                    Message.thread_id == ConversationThread.id,
+                    *dialog_messages,
                     Message.original_text.ilike(search_pattern),
                 )
                 .exists()
@@ -1446,7 +1481,8 @@ class ContactChatRepository:
                 or_(
                     counterparty_name.ilike(search_pattern),
                     profession_name_expression.ilike(search_pattern),
-                    ContactRequest.message.ilike(search_pattern),
+                    ConversationThread.extra_metadata["service_title"].astext.ilike(search_pattern),
+                    and_(~opened_without_message, ContactRequest.message.ilike(search_pattern)),
                     message_matches,
                 )
             )
@@ -1499,6 +1535,7 @@ class ContactChatRepository:
                 ).asc(),
                 last_message_at.desc().nullslast(),
                 ConversationThread.created_at.desc(),
+                ConversationThread.id.desc(),
             )
             .limit(limit)
             .offset(offset)
@@ -1507,6 +1544,33 @@ class ContactChatRepository:
         result = await self.session.execute(stmt)
         return list(result.all())
 
+    async def count_specialist_cabinet_unread(
+        self, *, tenant_id: UUID, user_id: UUID, specialist_id: UUID, professional_cabinet_id: UUID,
+    ) -> tuple[int, int]:
+        unread = ConversationParticipant.unread_count
+        current = ProfessionalCabinet.id == professional_cabinet_id
+        statement = (
+            select(
+                func.coalesce(func.sum(case((current, unread), else_=0)), 0),
+                func.coalesce(func.sum(case((current, 0), else_=unread)), 0),
+            )
+            .select_from(ConversationParticipant)
+            .join(ConversationThread, ConversationThread.id == ConversationParticipant.thread_id)
+            .join(ProfessionalCabinet, ProfessionalCabinet.id == ConversationThread.professional_cabinet_id)
+            .where(
+                ConversationThread.tenant_id == tenant_id,
+                ProfessionalCabinet.tenant_id == tenant_id,
+                ProfessionalCabinet.specialist_id == specialist_id,
+                ProfessionalCabinet.is_active.is_(True),
+                ConversationParticipant.user_id == user_id,
+                ConversationParticipant.participant_role == "specialist",
+                ConversationParticipant.is_archived.is_(False),
+                ConversationParticipant.is_hidden.is_(False),
+            )
+        )
+        own, other = (await self.session.execute(statement)).one()
+        return int(own), int(other)
+
     async def count_unread_messages_for_user(
         self,
         *,
@@ -1514,6 +1578,7 @@ class ContactChatRepository:
         user_id: UUID,
         participant_role: str,
         professional_cabinet_id: UUID | None = None,
+        all_specialist_cabinets: bool = False,
     ) -> int:
         stmt = (
             select(
@@ -1545,6 +1610,12 @@ class ContactChatRepository:
             )
         )
 
+        if all_specialist_cabinets and participant_role == "specialist":
+            stmt = (
+                stmt.join(Specialist, Specialist.id == ConversationThread.specialist_id)
+                .join(ProfessionalCabinet, ProfessionalCabinet.id == ConversationThread.professional_cabinet_id)
+                .where(self._active_owned_dialog_cabinet(tenant_id, user_id))
+            )
         if professional_cabinet_id is not None:
             stmt = stmt.where(
                 ConversationThread.professional_cabinet_id
@@ -1616,6 +1687,24 @@ class ContactChatRepository:
             .offset(offset)
         )
         return list(result.all())
+
+    async def count_active_service_orders_for_specialist_cabinet(
+        self,
+        *,
+        tenant_id: UUID,
+        specialist_user_id: UUID,
+        specialist_id: UUID,
+        professional_cabinet_id: UUID,
+    ) -> int:
+        return await self.session.scalar(
+            select(func.count(ServiceOrder.id)).where(
+                ServiceOrder.tenant_id == tenant_id,
+                ServiceOrder.specialist_user_id == specialist_user_id,
+                ServiceOrder.specialist_id == specialist_id,
+                ServiceOrder.professional_cabinet_id == professional_cabinet_id,
+                ServiceOrder.status.in_({"draft", "confirmed"}),
+            )
+        )
 
     async def list_service_orders_for_specialist_cabinet(
         self,
@@ -1703,15 +1792,8 @@ class ContactChatRepository:
 
         return list(result.all())
 
-    async def list_service_orders_for_user(
-        self,
-        *,
-        tenant_id: UUID,
-        user_id: UUID,
-        limit: int = 10,
-        offset: int = 0,
-        language: str = "ru",
-    ) -> list[tuple]:
+    @staticmethod
+    def _select_labeled_service_orders(language: str):
         localized_profession_name = {
             "ru": Profession.name_ru,
             "en": Profession.name_en,
@@ -1725,7 +1807,7 @@ class ContactChatRepository:
             Profession.name_ru,
         )
 
-        result = await self.session.execute(
+        return (
             select(
                 ServiceOrder,
                 Specialist.display_name.label("specialist_name"),
@@ -1750,21 +1832,84 @@ class ContactChatRepository:
                 (UserAccount.user_id == ServiceOrder.client_user_id)
                 & (UserAccount.platform == "telegram"),
             )
+        )
+
+    async def list_service_orders_for_user(
+        self,
+        *,
+        tenant_id: UUID,
+        user_id: UUID,
+        limit: int = 10,
+        offset: int = 0,
+        language: str = "ru",
+        client_only: bool = False,
+    ) -> list[tuple]:
+        participant = ServiceOrder.client_user_id == user_id
+        if not client_only:
+            participant = participant | (ServiceOrder.specialist_user_id == user_id)
+
+        result = await self.session.execute(
+            self._select_labeled_service_orders(language)
             .where(
                 ServiceOrder.tenant_id == tenant_id,
-                (
-                    (ServiceOrder.client_user_id == user_id)
-                    | (
-                        ServiceOrder.specialist_user_id
-                        == user_id
-                    )
-                ),
+                participant,
             )
-            .order_by(ServiceOrder.created_at.desc())
+            .order_by(ServiceOrder.created_at.desc(), ServiceOrder.id.desc())
             .limit(limit)
             .offset(offset)
         )
         return list(result.all())
+
+    async def list_service_order_agreement_events(self, *, tenant_id: UUID, order_id: UUID) -> list[tuple]:
+        result = await self.session.execute(
+            select(EventLog.event_type, EventLog.user_id, EventLog.created_at)
+            .where(
+                EventLog.tenant_id == tenant_id,
+                EventLog.entity_type == "service_order",
+                EventLog.entity_id == order_id,
+                EventLog.event_type.in_({
+                    "service_order_created", "service_order_updated", "service_order_reproposed",
+                    "service_order_confirmed",
+                }),
+            )
+            .order_by(EventLog.created_at.desc(), EventLog.id.desc())
+            .limit(8)
+        )
+        return list(reversed(result.all()))
+
+    async def get_linked_service_order(
+        self, *, tenant_id: UUID, user_id: UUID, order_id: UUID, language: str, roles: set[str],
+    ) -> tuple | None:
+        allowed_participants = []
+        if "client" in roles:
+            allowed_participants.append(ServiceOrder.client_user_id == user_id)
+        if "specialist" in roles:
+            active_cabinet = select(ProfessionalCabinet.id).where(
+                ProfessionalCabinet.id == ServiceOrder.professional_cabinet_id,
+                ProfessionalCabinet.tenant_id == tenant_id,
+                ProfessionalCabinet.specialist_id == ServiceOrder.specialist_id,
+                ProfessionalCabinet.is_active.is_(True),
+            ).exists()
+            allowed_participants.append(and_(
+                ServiceOrder.specialist_user_id == user_id,
+                Specialist.user_id == user_id,
+                Specialist.tenant_id == tenant_id,
+                active_cabinet,
+            ))
+        if not allowed_participants:
+            return None
+        result = await self.session.execute(
+            self._select_labeled_service_orders(language)
+            .where(
+                ServiceOrder.id == order_id,
+                ServiceOrder.tenant_id == tenant_id,
+                or_(*allowed_participants),
+                select(User.id).where(User.id == user_id, User.tenant_id == tenant_id, User.status == "active").exists(),
+            )
+            .order_by(UserAccount.id)
+            .limit(1)
+        )
+        return result.first()
 
     async def list_specialist_clients_for_cabinet(
         self,
@@ -2075,9 +2220,15 @@ class ContactChatRepository:
                 ServiceOrder.id.label("active_order_id"),
                 ServiceOrder.status.label("active_order_status"),
                 ServiceOrder.created_by.label("active_order_created_by"),
+                func.nullif(func.btrim(ProfessionalCabinet.title), "").label("cabinet_label"),
             )
             .join(ContactRequest, ContactRequest.id == ConversationThread.context_id)
             .join(Specialist, Specialist.id == ConversationThread.specialist_id)
+            .outerjoin(
+                ProfessionalCabinet,
+                (ProfessionalCabinet.id == ConversationThread.professional_cabinet_id)
+                & (ProfessionalCabinet.tenant_id == ConversationThread.tenant_id),
+            )
             .outerjoin(
                 UserAccount,
                 (UserAccount.user_id == ContactRequest.from_user_id)
@@ -2112,6 +2263,7 @@ class ContactChatRepository:
             .where(
                 Message.tenant_id == tenant_id,
                 Message.thread_id == thread_id,
+                self._visible_dialog_message(),
             )
             .order_by(Message.created_at.desc())
         )
@@ -2149,6 +2301,12 @@ class ContactChatRepository:
         )
         return result.scalar_one_or_none() is not None
 
+    async def telegram_message_already_received(self, message_id: UUID) -> bool:
+        key = int.from_bytes(message_id.bytes[:8], "big", signed=True)
+        await self.session.execute(select(func.pg_advisory_xact_lock(literal(key, type_=BigInteger))))
+        result = await self.session.execute(select(Message.id).where(Message.id == message_id))
+        return result.scalar_one_or_none() is not None
+
     async def create_thread_message(
         self,
         *,
@@ -2160,6 +2318,7 @@ class ContactChatRepository:
         message_metadata: dict | None = None,
         platform: str = "telegram",
         commit: bool = True,
+        message_id: UUID | None = None,
     ) -> tuple[ConversationThread, Message, Notification]:
         thread = await self.get_thread_for_user(
             thread_id=thread_id,
@@ -2191,9 +2350,17 @@ class ContactChatRepository:
             receiver_user_id = specialist.user_id
 
         elif sender_user_id == specialist.user_id:
-            receiver_user_id = (
-                thread.client_user_id
+            cabinet_query = self._select_active_dialog_cabinet(
+                tenant_id=tenant_id,
+                specialist_id=specialist.id,
+                cabinet_id=thread.professional_cabinet_id,
             )
+            active_cabinet = await self.session.scalar(
+                cabinet_query.with_for_update(read=True, of=ProfessionalCabinet)
+            )
+            if active_cabinet is None:
+                raise ContactThreadNotFoundError("Conversation thread not found.")
+            receiver_user_id = thread.client_user_id
 
         else:
             raise ContactThreadNotFoundError(
@@ -2207,6 +2374,7 @@ class ContactChatRepository:
 
 
         message = Message(
+            **({"id": message_id} if message_id is not None else {}),
             tenant_id=thread.tenant_id,
             thread_id=thread.id,
             sender_user_id=sender_user_id,
@@ -2540,6 +2708,7 @@ class ContactChatRepository:
                 ),
             )
             .with_for_update()
+            .execution_options(populate_existing=True)
         )
         return result.scalar_one_or_none()
 
@@ -2555,6 +2724,10 @@ class ContactChatRepository:
         agreed_amount: float | None,
         currency: str,
         platform: str = "telegram",
+        repropose: bool = False,
+        keep_schedule: bool = False,
+        schedule_text: str | None = None,
+        commit: bool = True,
     ) -> ServiceOrder:
         order = await self.get_service_order_for_update(
             tenant_id=tenant_id,
@@ -2566,7 +2739,8 @@ class ContactChatRepository:
                 "Service order not found."
             )
 
-        if order.status != "draft":
+        allowed = {"draft", "confirmed"} if repropose else {"draft"}
+        if order.status not in allowed:
             raise ValueError(
                 "Only draft order can be updated."
             )
@@ -2618,8 +2792,19 @@ class ContactChatRepository:
         order.description = (
             (description or "").strip() or None
         )
-        order.start_at = start_at
-        order.end_at = end_at
+        metadata = {**(getattr(order, "extra_metadata", None) or {}), "terms_proposed_by": str(actor_user_id)}
+        if not keep_schedule:
+            order.start_at = start_at
+            order.end_at = end_at
+            if repropose:
+                order.scheduled_at = None
+                order.due_date = None
+                metadata["schedule_text"] = schedule_text
+        if repropose:
+            order.status = "draft"
+            order.confirmed_by = None
+            order.confirmed_at = None
+        order.extra_metadata = metadata
         order.agreed_amount = agreed_amount
         order.currency = normalized_currency
         order.updated_at = updated_at
@@ -2628,7 +2813,7 @@ class ContactChatRepository:
             EventLog(
                 tenant_id=tenant_id,
                 user_id=actor_user_id,
-                event_type="service_order_updated",
+                event_type="service_order_reproposed" if repropose else "service_order_updated",
                 entity_type="service_order",
                 entity_id=order.id,
                 platform=platform,
@@ -2644,8 +2829,61 @@ class ContactChatRepository:
             )
         )
 
-        await self.session.commit()
+        if commit:
+            await self.session.commit()
         return order
+
+    async def find_open_service_order(self, *, tenant_id: UUID, contact_request_id: UUID) -> ServiceOrder | None:
+        result = await self.session.execute(select(ServiceOrder).where(
+            ServiceOrder.tenant_id == tenant_id,
+            ServiceOrder.contact_request_id == contact_request_id,
+            ServiceOrder.status.in_({"draft", "confirmed"}),
+        ))
+        return result.scalar_one_or_none()
+
+    @staticmethod
+    def _select_active_dialog_cabinet(*, tenant_id: UUID, specialist_id: UUID, cabinet_id: UUID):
+        return select(ProfessionalCabinet.id).where(
+            ProfessionalCabinet.id == cabinet_id,
+            ProfessionalCabinet.tenant_id == tenant_id,
+            ProfessionalCabinet.specialist_id == specialist_id,
+            ProfessionalCabinet.is_active.is_(True),
+        )
+
+    async def require_order_cabinet(
+        self, *, tenant_id: UUID, specialist: Specialist | None, cabinet_id: UUID, dialog_cabinet: bool,
+    ) -> None:
+        if specialist is not None:
+            if dialog_cabinet:
+                active = await self.session.scalar(self._select_active_dialog_cabinet(
+                    tenant_id=tenant_id, specialist_id=specialist.id, cabinet_id=cabinet_id,
+                ))
+                if active is not None:
+                    return
+            elif specialist.active_professional_cabinet_id == cabinet_id:
+                return
+        raise ValueError("Service order belongs to another professional cabinet.")
+
+    async def get_order_dialog_participants(
+        self, *, tenant_id: UUID, thread_id: UUID, user_id: UUID, for_update: bool = False,
+    ) -> tuple[ConversationThread, Specialist]:
+        thread = await self.get_thread_for_user(
+            thread_id=thread_id, user_id=user_id, tenant_id=tenant_id, for_update=for_update,
+        )
+        if not thread or thread.tenant_id != tenant_id or thread.context_type != "contact_request" or not thread.context_id:
+            raise ContactThreadNotFoundError("Conversation thread not found.")
+        specialist = await self.session.get(Specialist, thread.specialist_id)
+        if specialist is None or specialist.tenant_id != tenant_id or user_id not in {thread.client_user_id, specialist.user_id}:
+            raise ContactThreadNotFoundError("Conversation thread not found.")
+        if thread.status not in {"open", "waiting_client", "waiting_specialist", "in_discussion"}:
+            raise ValueError("Conversation thread is not open for order agreement.")
+        await self.require_order_cabinet(
+            tenant_id=tenant_id, specialist=specialist, cabinet_id=thread.professional_cabinet_id, dialog_cabinet=True,
+        )
+        for participant in (thread.client_user_id, specialist.user_id):
+            if await self._is_user_blacklisted_or_blocked(tenant_id=tenant_id, user_id=participant):
+                raise ValueError("Conversation thread is read-only for blacklisted users.")
+        return thread, specialist
 
     async def create_service_order_draft_from_thread(
         self,
@@ -2661,6 +2899,7 @@ class ContactChatRepository:
         currency: str = "EUR",
         platform: str = "telegram",
         commit: bool = True,
+        dialog_cabinet: bool = False,
     ) -> ServiceOrder:
         if (start_at is None) != (end_at is None):
             raise ValueError(
@@ -2688,6 +2927,8 @@ class ContactChatRepository:
         thread = await self.get_thread_for_user(
             thread_id=thread_id,
             user_id=actor_user_id,
+            tenant_id=tenant_id,
+            for_update=True,
         )
         if not thread or thread.tenant_id != tenant_id:
             raise ContactThreadNotFoundError(
@@ -2712,27 +2953,14 @@ class ContactChatRepository:
         specialist = await self.session.get(Specialist, thread.specialist_id)
         if not specialist:
             raise ValueError("Specialist not found.")
-        if (
-            actor_user_id == specialist.user_id
-            and (
-                not specialist
-                .active_professional_cabinet_id
-                or specialist
-                .active_professional_cabinet_id
-                != thread.professional_cabinet_id
+        if actor_user_id == specialist.user_id:
+            await self.require_order_cabinet(
+                tenant_id=tenant_id, specialist=specialist, cabinet_id=thread.professional_cabinet_id,
+                dialog_cabinet=dialog_cabinet,
             )
-        ):
-            raise ValueError(
-                "Service order belongs to another "
-                "professional cabinet."
-            )
-        existing_result = await self.session.execute(
-            select(ServiceOrder).where(
-                ServiceOrder.contact_request_id == contact_request.id,
-                ServiceOrder.status.in_({"draft", "confirmed"}),
-            )
+        existing_order = await self.find_open_service_order(
+            tenant_id=tenant_id, contact_request_id=contact_request.id,
         )
-        existing_order = existing_result.scalar_one_or_none()
         if existing_order:
             return existing_order
 
@@ -2794,6 +3022,7 @@ class ContactChatRepository:
         tenant_id: UUID,
         platform: str = "telegram",
         commit: bool = True,
+        dialog_cabinet: bool = False,
     ) -> ServiceOrder:
         order = await self.get_service_order_for_update(
             tenant_id=tenant_id,
@@ -2808,7 +3037,7 @@ class ContactChatRepository:
         if order.status != "draft":
             raise ValueError("Only draft order can be confirmed.")
 
-        if actor_user_id == order.created_by:
+        if actor_user_id == current_order_proposer(order):
             raise ValueError("Order must be confirmed by the other side.")
 
         if actor_user_id not in {
@@ -2821,18 +3050,10 @@ class ContactChatRepository:
                 Specialist,
                 order.specialist_id,
             )
-            if (
-                not specialist
-                or not specialist
-                .active_professional_cabinet_id
-                or specialist
-                .active_professional_cabinet_id
-                != order.professional_cabinet_id
-            ):
-                raise ValueError(
-                    "Service order belongs to another "
-                    "professional cabinet."
-                )
+            await self.require_order_cabinet(
+                tenant_id=tenant_id, specialist=specialist, cabinet_id=order.professional_cabinet_id,
+                dialog_cabinet=dialog_cabinet,
+            )
         confirmed_at = datetime.now(UTC)
         order.status = "confirmed"
         order.confirmed_by = actor_user_id

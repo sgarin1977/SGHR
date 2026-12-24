@@ -2004,32 +2004,36 @@ async def test_contact_message_service_forwards_deferred_commit_to_repository(
 
 
 
+@pytest.mark.parametrize("case", ["client", "active_specialist", "inactive_specialist"])
 @pytest.mark.asyncio
-async def test_contact_message_repository_supports_deferred_commit():
+async def test_contact_message_repository_checks_cabinet_before_writing(case):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
     from uuid import uuid4
 
-    from database.repositories.contact import (
-        ContactChatRepository,
-    )
+    from sqlalchemy.dialects import postgresql
+    from database.repositories.contact import ContactChatRepository, ContactThreadNotFoundError
 
     tenant_id = uuid4()
     thread_id = uuid4()
     sender_user_id = uuid4()
     receiver_user_id = uuid4()
     specialist_id = uuid4()
+    cabinet_id = uuid4()
+    client_sends = case == "client"
 
     thread = SimpleNamespace(
         id=thread_id,
         tenant_id=tenant_id,
-        client_user_id=sender_user_id,
+        client_user_id=sender_user_id if client_sends else receiver_user_id,
         specialist_id=specialist_id,
+        professional_cabinet_id=cabinet_id,
         status="open",
     )
     specialist = SimpleNamespace(
         id=specialist_id,
-        user_id=receiver_user_id,
+        user_id=receiver_user_id if client_sends else sender_user_id,
+        active_professional_cabinet_id=uuid4(),
     )
 
     class FakeSession:
@@ -2054,6 +2058,7 @@ async def test_contact_message_repository_supports_deferred_commit():
             return specialist
 
     session = FakeSession()
+    session.scalar = AsyncMock(return_value=cabinet_id if case == "active_specialist" else None)
     repository = ContactChatRepository(session)
     repository.get_thread_for_user = AsyncMock(
         return_value=thread
@@ -2068,7 +2073,7 @@ async def test_contact_message_repository_supports_deferred_commit():
         AsyncMock()
     )
 
-    result = await repository.create_thread_message(
+    kwargs = dict(
         tenant_id=tenant_id,
         thread_id=thread_id,
         sender_user_id=sender_user_id,
@@ -2078,12 +2083,34 @@ async def test_contact_message_repository_supports_deferred_commit():
         platform="api",
         commit=False,
     )
-
-    assert len(result) == 3
-    assert thread.status == "in_discussion"
-    assert session.flush_count == 1
+    if case == "inactive_specialist":
+        with pytest.raises(ContactThreadNotFoundError):
+            await repository.create_thread_message(**kwargs)
+        assert session.added == []
+        assert session.flush_count == 0
+        assert thread.status == "open"
+        repository._create_translation_job_if_needed.assert_not_awaited()
+    else:
+        result = await repository.create_thread_message(**kwargs)
+        assert result[1].receiver_user_id == receiver_user_id
+        assert len(result) == 3
+        assert thread.status == "in_discussion"
+        assert session.flush_count == 1
+        repository._create_translation_job_if_needed.assert_awaited_once()
     assert session.commit_count == 0
-    repository._create_translation_job_if_needed.assert_awaited_once()
+
+    if client_sends:
+        session.scalar.assert_not_awaited()
+    else:
+        session.scalar.assert_awaited_once()
+        sql = str(session.scalar.await_args.args[0].compile(
+            dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True},
+        ))
+        assert f"professional_cabinets.id = '{cabinet_id}'" in sql
+        assert f"professional_cabinets.tenant_id = '{tenant_id}'" in sql
+        assert f"professional_cabinets.specialist_id = '{specialist_id}'" in sql
+        assert "professional_cabinets.is_active IS true" in sql
+        assert "FOR SHARE OF professional_cabinets" in sql
 
 
 
