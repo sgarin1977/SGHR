@@ -13,7 +13,9 @@ from services.construction.construction_template_draft_header_bot_api import (
     TemplateDraftHeaderBotApi, digest, used_keys, text_value,
 )
 from services.construction.construction_language_bot_api import problem
-from services.construction.construction_starter_template_definitions import PHASES, _decimal
+from services.construction.construction_starter_template_definitions import (
+    PHASES, _decimal, validate_survey_schema_for_publication,
+)
 
 
 def locate(item, kind, item_id):
@@ -67,6 +69,55 @@ def label_fields(item, kind, item_id, value):
     }, candidate, original
 
 
+QUESTION_SETTINGS = ("unit_code", "formula_type", "photo_policy")
+
+
+def question_setting_request(item, question_id, field, value):
+    if field not in QUESTION_SETTINGS or (value is not None and not isinstance(value, str)):
+        raise ValueError("Invalid question setting.")
+    candidate = deepcopy(item["definition"])
+    question, _ = question_rule_context({**item, "definition": candidate}, question_id)
+    if field in ("unit_code", "formula_type") and question["question_type"] not in ("NUMBER", "CALCULATED"):
+        raise problem(422, "TEMPLATE_STRUCTURE_INVALID")
+    question[field] = value
+    return question_patch_request(item, question_id, candidate, {field: value})
+
+
+def option_request(item, question_id, index, value):
+    candidate = deepcopy(item["definition"])
+    question, _ = question_rule_context({**item, "definition": candidate}, question_id)
+    if question["question_type"] not in ("SINGLE_CHOICE", "MULTI_CHOICE"):
+        raise ValueError("A choice question is required.")
+    options = question["options"]
+    if type(index) is not int or not 0 <= index <= len(options):
+        raise ValueError("Invalid option index.")
+    labels = candidate["labels"]
+    language = item["source_language"]
+    if value is not None:
+        value = text_value("title", value)
+    if index == len(options):
+        if value is None or len(options) >= 128:
+            raise ValueError("Invalid new option.")
+        suffix = uuid4().hex
+        key = "option_" + suffix
+        options.append({"value": "OPTION_" + suffix.upper(), "label_key": key})
+        labels[language][key] = value
+    else:
+        option = options[index]
+        key = option["label_key"]
+        if value != labels[language][key]:
+            options.pop(index)
+            if key in used_keys(candidate):
+                key = "option_" + uuid4().hex
+            else:
+                for translations in labels.values():
+                    translations.pop(key, None)
+            if value is not None:
+                labels[language][key] = value
+                options.insert(index, {**option, "label_key": key})
+    return question_patch_request(item, question_id, candidate, {"options": options})
+
+
 def condition_context(item, question_id):
     identity = str(UUID(str(question_id)))
     payload = item["definition"]
@@ -101,8 +152,11 @@ def question_patch_request(item, question_id, candidate, fields):
         candidate = OrganizationDefinition.model_validate(candidate).model_dump(mode="json")
     except ValueError:
         raise problem(422, "TEMPLATE_STRUCTURE_INVALID") from None
+    if set(candidate["labels"][item["source_language"]]) != used_keys(candidate):
+        raise problem(422, "TEMPLATE_STRUCTURE_INVALID")
     body = TemplateDraftQuestionPatchRequest.model_validate({
         "expected_row_version": item["version_row_version"], "fields": fields,
+        **({"labels": candidate["labels"]} if candidate["labels"] != item["definition"]["labels"] else {}),
     })
     body.normalized_values("QUESTION")
     request = {
@@ -222,15 +276,61 @@ def question_rule_request(item, question_id, field, value):
     question, _ = question_rule_context({**item, "definition": candidate}, question_id)
     original = question[field]
     question[field] = value
-    if (
-        field != "show_if" and original != value
-        and question["question_type"] in ("NUMBER", "CALCULATED")
-    ):
+    if field != "show_if":
         try:
-            check_numeric_bounds(question["input_schema"], question["validation_schema"])
+            validate_survey_schema_for_publication(value)
+            if original != value and question["question_type"] in ("NUMBER", "CALCULATED"):
+                check_numeric_bounds(question["input_schema"], question["validation_schema"])
         except (ValueError, ArithmeticError):
             raise problem(422, "TEMPLATE_STRUCTURE_INVALID") from None
     return question_patch_request(item, question_id, candidate, {field: value})
+
+
+DEFAULT_SOURCES = ("ORG_CONSTANT", "PROJECT_VALUE")
+QUESTION_DETAILS = (*DEFAULT_SOURCES, "help_text", "help_media_ref")
+
+
+def detail_value(item, question, field):
+    if field == "help_text":
+        key = question["help_text_key"]
+        return item["definition"]["labels"][item["source_language"]][key] if key else None
+    return question["help_media_ref"]
+
+
+def question_detail_request(item, question_id, field, value):
+    if field not in QUESTION_DETAILS or (value is not None and not isinstance(value, str)):
+        raise ValueError("Invalid detail.")
+    candidate = deepcopy(item["definition"])
+    question = locate({**item, "definition": candidate}, "QUESTION", question_id)
+    if field in DEFAULT_SOURCES:
+        fields = {
+            "default_source": field if value is not None else "NONE",
+            "default_value": {"field": value} if value is not None else None,
+        }
+    elif field == "help_media_ref":
+        fields = {field: value}
+    else:
+        language = item["source_language"]
+        labels = candidate["labels"]
+        old = question["help_text_key"]
+        if value is not None:
+            value = text_value("title", value)
+        key = old
+        if value != detail_value(item, question, field):
+            question["help_text_key"] = None
+            shared = old in used_keys(candidate)
+            if old and not shared:
+                for translations in labels.values():
+                    translations.pop(old, None)
+            key = None
+            if value is not None:
+                key = old if old and not shared else "help_" + uuid4().hex
+                if key in used_keys(candidate):
+                    raise ValueError("Duplicate help key.")
+                labels[language][key] = value
+        fields = {"help_text_key": key}
+    question.update(fields)
+    return question_patch_request(item, question_id, candidate, fields)
 
 
 WORK_TYPE_BINDING_FIELDS = (
@@ -273,6 +373,26 @@ def editable_fields(kind, body):
     keys = set(fields)
     if keys == {"label_key"}:
         return True
+    if kind == "QUESTION" and keys == {"default_source", "default_value"}:
+        source, value = fields["default_source"], fields["default_value"]
+        return "labels" not in body and (
+            (source == "NONE" and value is None)
+            or (source in DEFAULT_SOURCES and isinstance(value, dict)
+                and set(value) == {"field"} and isinstance(value["field"], str))
+        )
+    if kind == "QUESTION" and keys == {"help_text_key"}:
+        return fields["help_text_key"] is None or isinstance(fields["help_text_key"], str)
+    if kind == "QUESTION" and keys == {"help_media_ref"}:
+        return "labels" not in body and (
+            fields["help_media_ref"] is None or isinstance(fields["help_media_ref"], str)
+        )
+    if len(keys) == 1 and keys.issubset(QUESTION_SETTINGS):
+        value = fields[next(iter(keys))]
+        return kind == "QUESTION" and "labels" not in body and (
+            value is None or isinstance(value, str)
+        )
+    if keys == {"options"}:
+        return kind == "QUESTION" and isinstance(fields["options"], list) and bool(fields["options"])
     if keys == set(WORK_TYPE_BINDING_FIELDS):
         return kind == "QUESTION" and "labels" not in body
     if len(keys) == 1 and keys.issubset(QUESTION_RULE_FIELDS):

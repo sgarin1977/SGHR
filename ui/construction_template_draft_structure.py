@@ -109,6 +109,10 @@ label("pick_formula_type", "Виберіть формулу розрахунку
       "Wybierz formułę obliczeń.", "Wählen Sie die Berechnungsformel.", "Kies de rekenformule.")
 label("photo_policy", "Фото", "Фото", "Photo", "Fotografia", "Zdjęcie", "Foto", "Foto")
 label("formula_type", "Формула", "Формула", "Formula", "Fórmula", "Formuła", "Formel", "Formule")
+label("photo_policy_NONE", "Без вимоги фото", "Без требования фото", "No photo requirement",
+      "Sem exigência de fotografia", "Bez wymogu zdjęcia", "Keine Fotopflicht", "Geen foto vereist")
+label("no_formula", "Без формули", "Без формулы", "No formula",
+      "Sem fórmula", "Bez formuły", "Ohne Formel", "Geen formule")
 label("photo_policy_OPTIONAL", "Необов’язкове", "Необязательно", "Optional",
       "Opcional", "Opcjonalne", "Optional", "Optioneel")
 label("photo_policy_REQUIRED", "Обов’язкове", "Обязательно", "Required",
@@ -187,6 +191,26 @@ label("to_question", "До питання", "К вопросу", "Back to questi
 
 label("advanced_rules", "Розширені правила", "Расширенные правила", "Advanced rules",
       "Regras avançadas", "Reguły zaawansowane", "Erweiterte Regeln", "Geavanceerde regels")
+label("rule_option", "Варіанти відповіді", "Варианты ответа", "Answer options",
+      "Opções de resposta", "Opcje odpowiedzi", "Antwortoptionen", "Antwoordopties")
+label("option_add", "Додати варіант", "Добавить вариант", "Add option",
+      "Adicionar opção", "Dodaj opcję", "Option hinzufügen", "Optie toevoegen")
+label("option_remove", "Видалити варіант", "Удалить вариант", "Remove option",
+      "Remover opção", "Usuń opcję", "Option entfernen", "Optie verwijderen")
+label("option_input", "Введіть назву варіанта мовою оригіналу, до 120 символів.",
+      "Введите название варианта на языке оригинала, до 120 символов.",
+      "Enter the option in the original language, up to 120 characters.",
+      "Introduza a opção no idioma original, até 120 caracteres.",
+      "Wpisz opcję w języku oryginału, do 120 znaków.",
+      "Option in der Originalsprache eingeben, bis zu 120 Zeichen.",
+      "Voer de optie in de oorspronkelijke taal in, maximaal 120 tekens.")
+label("option_invalid", "Перевірте назву. Не можна видалити останній варіант або варіант, який використовує умова.",
+      "Проверьте название. Нельзя удалить последний вариант или вариант, используемый в условии.",
+      "Check the label. The last option and options used by a condition cannot be removed.",
+      "Verifique o nome. Não pode remover a última opção ou uma opção usada numa condição.",
+      "Sprawdź nazwę. Nie można usunąć ostatniej opcji ani opcji użytej w warunku.",
+      "Bezeichnung prüfen. Die letzte Option und Optionen in Bedingungen können nicht entfernt werden.",
+      "Controleer de naam. De laatste optie en opties in voorwaarden kunnen niet worden verwijderd.")
 label("rule_show_if", "Умова показу · JSON", "Условие показа · JSON", "Display condition · JSON",
       "Condição de apresentação · JSON", "Warunek wyświetlenia · JSON", "Anzeigebedingung · JSON", "Weergavevoorwaarde · JSON")
 label("rule_input_schema", "Схема введення · JSON", "Схема ввода · JSON", "Input schema · JSON",
@@ -262,6 +286,28 @@ label("binding_pin", "Зафіксувати вибрану версію", "За
       "Ausgewählte Version fixieren", "Geselecteerde versie vastzetten")
 label("binding_PINNED", "Зафіксована версія", "Закреплённая версия", "Pinned version",
       "Versão fixada", "Przypięta wersja", "Fixierte Version", "Vastgezette versie")
+label("pinned_missing", "Закріплена версія недоступна. Перевірте прив’язку.",
+      "Закреплённая версия недоступна. Проверьте привязку.",
+      "Pinned version unavailable. Check the link.",
+      "Versão fixada indisponível. Verifique a associação.",
+      "Przypięta wersja jest niedostępna. Sprawdź powiązanie.",
+      "Fixierte Version nicht verfügbar. Verknüpfung prüfen.",
+      "Vastgezette versie niet beschikbaar. Controleer de koppeling.")
+label("binding_unavailable", "Вид роботи зараз недоступний. Перевірте прив’язку.",
+      "Вид работы сейчас недоступен. Проверьте привязку.",
+      "The work type is currently unavailable. Check the link.",
+      "O tipo de trabalho não está disponível. Verifique a associação.",
+      "Typ pracy jest obecnie niedostępny. Sprawdź powiązanie.",
+      "Die Arbeitsart ist derzeit nicht verfügbar. Verknüpfung prüfen.",
+      "Het werktype is momenteel niet beschikbaar. Controleer de koppeling.")
+label("binding_continue", "Продовжити пошук у довіднику", "Продолжить поиск в справочнике",
+      "Continue searching the catalog", "Continuar a pesquisa no catálogo",
+      "Kontynuuj wyszukiwanie w katalogu", "Suche im Katalog fortsetzen",
+      "Verder zoeken in de catalogus")
+label("binding_partial", "Пошук у довіднику ще не завершено.",
+      "Поиск в справочнике ещё не завершён.", "The catalog search is still in progress.",
+      "A pesquisa no catálogo ainda não terminou.", "Wyszukiwanie w katalogu jeszcze się nie zakończyło.",
+      "Die Katalogsuche ist noch nicht abgeschlossen.", "Het zoeken in de catalogus is nog niet voltooid.")
 label("binding_clear", "Прибрати прив’язку", "Убрать привязку", "Remove link",
       "Remover associação", "Usuń powiązanie", "Verknüpfung entfernen", "Koppeling verwijderen")
 label("binding_none", "Вид роботи не прив’язано", "Вид работы не привязан", "No work type linked",
@@ -290,6 +336,38 @@ label("after_base_phase", "Після базового етапу", "После 
       "Após a fase de base", "Po etapie bazowym", "Nach Basisphase", "Na basisfase")
 label("move_custom_phase", "Змінити місце етапу", "Изменить позицию этапа", "Move custom phase",
       "Mover fase própria", "Przenieś własny etap", "Eigene Phase verschieben", "Eigen werkfase verplaatsen")
+
+
+label("details", "Значення за замовчуванням і підказки", "Значение по умолчанию и подсказки",
+      "Default value and hints", "Valor predefinido e dicas", "Wartość domyślna i wskazówki",
+      "Standardwert und Hinweise", "Standaardwaarde en hints")
+label("rule_ORG_CONSTANT", "Константа організації", "Константа организации", "Organization constant",
+      "Constante da organização", "Stała organizacji", "Organisationskonstante", "Organisatieconstante")
+label("rule_PROJECT_VALUE", "Поле об’єкта", "Поле объекта", "Project field",
+      "Campo do projeto", "Pole projektu", "Projektfeld", "Projectveld")
+label("rule_help_text", "Текст підказки", "Текст подсказки", "Hint text",
+      "Texto da dica", "Tekst wskazówki", "Hinweistext", "Hinttekst")
+label("rule_help_media_ref", "Ключ медіа підказки", "Ключ медиа подсказки", "Hint media key",
+      "Chave do ficheiro da dica", "Klucz multimediów wskazówki", "Medienschlüssel des Hinweises", "Mediasleutel van de hint")
+label("detail_clear", "Прибрати значення", "Удалить значение", "Clear value",
+      "Remover valor", "Usuń wartość", "Wert entfernen", "Waarde wissen")
+label("key_input", "Введіть ключ до 128 символів. Почніть з латинської літери. Далі можна A–Z, a–z, 0–9, _.-",
+      "Введите ключ до 128 символов. Начните с латинской буквы. Далее можно A–Z, a–z, 0–9, _.-",
+      "Enter a key of up to 128 characters. Start with a Latin letter. Then use A–Z, a–z, 0–9, _.-",
+      "Introduza uma chave até 128 caracteres. Comece por uma letra latina. Depois use A–Z, a–z, 0–9, _.-",
+      "Wpisz klucz do 128 znaków. Zacznij od litery łacińskiej. Dalej użyj A–Z, a–z, 0–9, _.-",
+      "Schlüssel mit bis zu 128 Zeichen eingeben. Beginnen Sie mit einem lateinischen Buchstaben. Danach A–Z, a–z, 0–9, _.-",
+      "Voer een sleutel van maximaal 128 tekens in. Begin met een Latijnse letter. Daarna A–Z, a–z, 0–9, _.-")
+label("help_input", "Введіть підказку мовою оригіналу в одному рядку до 120 символів.",
+      "Введите подсказку на языке оригинала в одной строке до 120 символов.",
+      "Enter a one-line hint in the original language, up to 120 characters.",
+      "Escreva a dica no idioma original numa linha de até 120 caracteres.",
+      "Wpisz wskazówkę w języku oryginału w jednym wierszu do 120 znaków.",
+      "Hinweis in der Originalsprache in einer Zeile mit bis zu 120 Zeichen eingeben.",
+      "Voer de hint in de oorspronkelijke taal in op één regel van maximaal 120 tekens.")
+label("detail_invalid", "Перевірте формат і довжину значення.", "Проверьте формат и длину значения.",
+      "Check the value format and length.", "Verifique o formato e o tamanho do valor.",
+      "Sprawdź format i długość wartości.", "Format und Länge des Werts prüfen.", "Controleer het formaat en de lengte.")
 
 
 def tr(key, language):

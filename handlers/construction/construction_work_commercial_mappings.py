@@ -6,6 +6,7 @@ from uuid import UUID, uuid4
 from handlers.construction import construction_work_catalog as catalog
 from services.construction.construction_api_client import ConstructionApiClientError
 from services.construction.construction_work_catalog_bot_api import PAGE_SIZE
+from api.routes.construction_work_type_commercial_mappings import CommercialMappingCreateRequest
 from services.construction.construction_work_type_commercial_mapping_bot_api import prepare_mapping_patch
 from ui.construction_work_catalog import tr
 
@@ -108,14 +109,32 @@ async def target_list(event, state, saved, view, api, *, cursor=None):
 
 
 async def date_form(event, state, saved, view, field):
-    item, language = view["mapping_item"], view["language"]
-    view = {**fresh(view, "mapping_date"), "mapping_date_field": field}
+    creating = view["phase"] == "mapping_review"
+    item = view["mapping_body"] if creating else view["mapping_item"]
+    language = view["language"]
+    view = {**fresh(view, "mapping_date"), "mapping_date_field": field, "mapping_new_date": creating}
     value = item[field] or tr("map_without_limit", language)
     text = heading(view) + "\n\n" + tr("map_" + field, language) + " · " + escape(value)
     text += "\n\n" + tr("map_date_prompt", language)
     rows = [[button(view, "map_clear_date", "map_clear_date")]] if item[field] is not None else []
+    back = button(view, "previous", "map_new_review") if creating else button(view, "map_to_mapping", "map_current")
+    await catalog.show(event, state, saved, view, text, [*rows, [back], *back_rows(view)])
+
+
+async def review_create(event, state, saved, view, body):
+    language = view["language"]
+    try:
+        body = CommercialMappingCreateRequest.model_validate(body).model_dump(mode="json")
+    except ValueError:
+        await event.answer(tr("map_invalid_period", language))
+        return
+    view = {**fresh(view, "mapping_review"), "mapping_body": body, "mapping_editing": False}
+    text = heading(view) + "\n\n" + escape(view["mapping_target"]["name"])
+    text += "\n" + tr("active" if body["active"] else "inactive", language) + "\n" + period(body, language)
     await catalog.show(event, state, saved, view, text, [
-        *rows, [button(view, "map_to_mapping", "map_current")], *back_rows(view),
+        [button(view, "map_edit_valid_from", "map_valid_from")],
+        [button(view, "map_edit_valid_until", "map_valid_until")],
+        [button(view, "save", "map_save")], [button(view, "map_title", "map_open")], *back_rows(view),
     ])
 
 
@@ -146,8 +165,15 @@ async def review_update(event, state, saved, view, *, fields, target_name=None):
 
 
 async def edit_date_message(message, state, saved, view):
-    field = view["mapping_date_field"]
-    await review_update(message, state, saved, view, fields={field: message.text.strip()})
+    await change_date(message, state, saved, view, message.text.strip())
+
+
+async def change_date(event, state, saved, view, value):
+    fields = {view["mapping_date_field"]: value}
+    if view.get("mapping_new_date"):
+        await review_create(event, state, saved, view, {**view["mapping_body"], **fields})
+    else:
+        await review_update(event, state, saved, view, fields=fields)
 
 
 async def save(event, state, saved, view, api, *, retry=False):
@@ -238,10 +264,14 @@ async def handle(event, state, saved, view, api, action):
         await target_list(event, state, saved, {**view, "mapping_editing": True}, api)
     elif action == "map_toggle" and phase == "mapping_card":
         await review_update(event, state, saved, view, fields={"active": not view["mapping_item"]["active"]})
-    elif action in ("map_valid_from", "map_valid_until") and phase == "mapping_card":
+    elif action in ("map_valid_from", "map_valid_until") and (
+        phase == "mapping_card" or (phase == "mapping_review" and not view.get("mapping_editing"))
+    ):
         await date_form(event, state, saved, view, action.removeprefix("map_"))
     elif action == "map_clear_date" and phase == "mapping_date":
-        await review_update(event, state, saved, view, fields={view["mapping_date_field"]: None})
+        await change_date(event, state, saved, view, None)
+    elif action == "map_new_review" and phase == "mapping_date" and view.get("mapping_new_date"):
+        await review_create(event, state, saved, view, view["mapping_body"])
     elif action == "map_open":
         await listing(event, state, saved, view, api)
     elif action == "map_next" and phase == "mapping_list" and view.get("mapping_next") is not None:
@@ -290,13 +320,7 @@ async def handle(event, state, saved, view, api, action):
             "organization_work_item_id": target["id"],
             "valid_from": None, "valid_until": None, "active": action == "map_active",
         }
-        language = view["language"]
-        view = {**fresh(view, "mapping_review"), "mapping_body": body}
-        text = heading(view) + "\n\n" + escape(target["name"])
-        text += "\n" + tr("active" if body["active"] else "inactive", language) + "\n" + period(body, language)
-        await catalog.show(event, state, saved, view, text, [
-            [button(view, "save", "map_save")], [button(view, "map_title", "map_open")], *back_rows(view),
-        ])
+        await review_create(event, state, saved, view, body)
     elif action == "map_save" or (action == "map_retry" and phase == "mapping_list"):
         await save(event, state, saved, view, api, retry=action == "map_retry")
 

@@ -16,11 +16,19 @@ from handlers.construction.construction_lead_create import lock_for, private
 from services.construction.construction_bot_api_entry import construction_bot_api_entry
 from services.construction.construction_work_catalog_bot_api import PAGE_SIZE, WorkCatalogBotApi, cost_plus_sale
 from services.construction.construction_work_type_commercial_mapping_bot_api import CommercialMappingBotApi
-from services.construction.construction_starter_template_definitions import PHASES
+from services.construction.construction_starter_template_definitions import PHASES, validate_survey_schema_for_publication
+from handlers.construction.construction_template_draft_rules import parse_rule, formatted
+from services.construction.construction_onboarding import ConstructionOnboardingValidationError
+from services.construction.construction_master_work_types import validate_work_type_parameter_conditions
+from services.construction.construction_organization_work_types import OrganizationWorkTypeParameterInput
+from ui.construction_template_draft_structure import tr as question_tr
 from services.construction.construction_work_price_import_bot_api import (
     DOCUMENT_MAX_SIZE_BYTES, WorkPriceImportBotApi,
 )
-from ui.construction_work_catalog import import_preview_text, phase_text, tr
+from ui.construction_work_catalog import fact_text, import_preview_text, phase_text, tr, work_type_conditions
+from ui.construction_template_drafts import tr as draft_tr
+from ui.construction_template_publish import tr as publication_tr
+from ui.construction_unit_catalog import unit_text
 from utils.telegram_cleanup import edit_or_replace_menu_message
 
 
@@ -29,7 +37,8 @@ PREFIX = "CW3:"
 VIEW = "construction_work_catalog_view"
 PENDING = "construction_work_catalog_pending"
 MAPPING_PENDING = "construction_work_commercial_mapping_pending"
-KEYS = (*shell.KEYS, VIEW, PENDING, MAPPING_PENDING)
+TYPE_PUBLICATIONS = "construction_work_type_publications"
+KEYS = (*shell.KEYS, VIEW, PENDING, MAPPING_PENDING, TYPE_PUBLICATIONS)
 
 
 def snapshot(data):
@@ -187,8 +196,208 @@ async def book_card(callback, state, saved, view, api, book_id):
     await show(callback, state, saved, view, text, rows + navigation_rows(view))
 
 
+TYPE_SEARCH_PAGE_LIMIT = 5
+
+
+def type_matches(item, *, master, filters):
+    if master:
+        settings = item["settings"]
+        active = settings["enabled"]
+        names = (settings.get("label_override"), item.get("localized_name"), item["name"], item.get("code"))
+    else:
+        work = item["work_type"]
+        version = item["latest_version"]
+        active = work.get("active")
+        names = (item.get("localized_name"), version["name"] if version else None, work.get("code"))
+    if "active" in filters and active is not filters["active"]:
+        return False
+    if "phase" in filters and item.get("survey_phase_code") != filters["phase"]:
+        return False
+    if "category" in filters:
+        category = item.get("category_code")
+        if not category or category.strip().casefold() != filters["category"].casefold():
+            return False
+    query = filters.get("query", "").casefold()
+    return not query or any(query in value.casefold() for value in names if value)
+
+
+async def type_catalog_page(api, view, *, master, cursor):
+    filters = view.get("type_filters", {})
+    published = not master and view.get("orgtype_published_only") is True
+    load = api.list_master_types if master else api.list_org_types
+    options = {"published_only": True} if published else {}
+    if not master and ("phase" in filters or "category" in filters):
+        options["include_classification"] = True
+    seen = set()
+    for _ in range(TYPE_SEARCH_PAGE_LIMIT):
+        if cursor in seen:
+            raise ValueError("Repeated work type catalog cursor.")
+        seen.add(cursor)
+        result = await load(cursor=cursor, **options, **binding(view))
+        following = result["next_cursor"]
+        if following is not None and following in seen:
+            raise ValueError("Repeated work type catalog cursor.")
+        if not filters:
+            return result
+        items = [
+            item for item in result["items"]
+            if type_matches(item, master=master, filters=filters)
+        ]
+        if items or following is None:
+            return {**result, "items": items}
+        cursor = following
+    return {**result, "items": []}
+
+
+def type_filter_controls(view):
+    language = view["language"]
+    filters = view.get("type_filters", {})
+    rows = [[shell.button(tr("type_search", language), cb(view, "typefilter_search"))]]
+    rows.append([
+        shell.button(tr("type_filter_phase", language), cb(view, "typefilter_phase")),
+        shell.button(tr("type_filter_category", language), cb(view, "typefilter_category")),
+    ])
+    if view["phase"] != "orgtype_list" or not view.get("orgtype_published_only"):
+        choices = []
+        for key, value in (("all", None), ("active", True), ("inactive", False)):
+            label = tr("type_filter_" + key, language)
+            if filters.get("active") is value:
+                label = "✓ " + label
+            choices.append(shell.button(label, cb(view, "typefilter_" + key)))
+        rows.append(choices)
+    if filters:
+        rows.append([shell.button(tr("type_filter_reset", language), cb(view, "typefilter_reset"))])
+    return rows
+
+
+def type_catalog_text(view, title, *, empty, following):
+    language = view["language"]
+    filters = view.get("type_filters", {})
+    lines = [title]
+    if filters.get("query"):
+        lines.extend(("", tr("type_search", language) + ": " + escape(filters["query"])))
+    if filters.get("phase"):
+        code = filters["phase"]
+        label = phase_text(code, language) if code in PHASES else code
+        lines.append(tr("type_filter_phase", language) + ": " + escape(label))
+    if filters.get("category"):
+        lines.append(tr("type_filter_category", language) + ": " + escape(filters["category"][:200]))
+    if empty:
+        key = "empty"
+        if filters:
+            key = "type_search_partial" if following is not None else "type_search_empty"
+        lines.extend(("", tr(key, language)))
+    return "\n".join(lines)
+
+
+async def type_phase_picker(event, state, saved, view, *, offset=0):
+    language = view["language"]
+    draft = {
+        **view, "phase": "type_phase_picker", "type_phase_offset": offset, "nonce": uuid4().hex,
+    }
+    selected = view.get("type_filters", {}).get("phase")
+    rows = [[shell.button(tr("type_filter_any_phase", language), cb(draft, "typefilter_phase_all"))]]
+    for index, code in enumerate(PHASES[offset:offset + PAGE_SIZE]):
+        label = phase_text(code, language)
+        if code == selected:
+            label = "✓ " + label
+        rows.append([shell.button(label, cb(draft, f"typefilter_pick{index}"))])
+    navigation = []
+    if offset:
+        navigation.append(shell.button(tr("previous", language), cb(draft, "typefilter_prev")))
+    if offset + PAGE_SIZE < len(PHASES):
+        navigation.append(shell.button(tr("next", language), cb(draft, "typefilter_next")))
+    if navigation:
+        rows.append(navigation)
+    rows.append([shell.button(tr("type_filter_phase_code", language), cb(draft, "typefilter_code"))])
+    rows.append([shell.button(tr("cancel", language), cb(draft, "typefilter_cancel"))])
+    await show(
+        event, state, saved, draft, tr("work_phase_code", language),
+        rows + navigation_rows(draft),
+    )
+
+
+async def type_filter_input(event, state, saved, view, field):
+    language = view["language"]
+    draft = {
+        **view, "phase": "type_search_input", "type_filter_field": field, "nonce": uuid4().hex,
+    }
+    prompt = "type_search_prompt" if field == "query" else "type_filter_" + field + "_prompt"
+    rows = []
+    if field == "category":
+        rows.append([shell.button(tr("type_filter_any_category", language), cb(draft, "typefilter_category_all"))])
+    rows.append([shell.button(tr("cancel", language), cb(draft, "typefilter_cancel"))])
+    await show(event, state, saved, draft, tr(prompt, language), rows + navigation_rows(draft))
+
+
+async def type_filter_action(event, state, saved, view, api, action, *, query=None):
+    phase = view["phase"]
+    filters = dict(view.get("type_filters", {}))
+    cursor = None
+    if phase in ("type_search_input", "type_phase_picker"):
+        origin = view["type_search_origin"]
+        if action == "typefilter_cancel":
+            cursor = view["master_cursor" if origin == "master_list" else "orgtype_cursor"]
+        elif phase == "type_search_input":
+            field = view.get("type_filter_field", "query")
+            if action == "typefilter_apply" and query and field in ("query", "category", "phase"):
+                filters[field] = query
+            elif action == "typefilter_category_all" and field == "category":
+                filters.pop("category", None)
+            else:
+                return
+        else:
+            offset = view["type_phase_offset"]
+            if action == "typefilter_code":
+                await type_filter_input(event, state, saved, view, "phase")
+                return
+            if action == "typefilter_prev" and offset >= PAGE_SIZE:
+                await type_phase_picker(event, state, saved, view, offset=offset - PAGE_SIZE)
+                return
+            if action == "typefilter_next" and offset + PAGE_SIZE < len(PHASES):
+                await type_phase_picker(event, state, saved, view, offset=offset + PAGE_SIZE)
+                return
+            if action == "typefilter_phase_all":
+                filters.pop("phase", None)
+            else:
+                choices = PHASES[offset:offset + PAGE_SIZE]
+                selected = next(
+                    (code for index, code in enumerate(choices) if action == f"typefilter_pick{index}"),
+                    None,
+                )
+                if selected is None:
+                    return
+                filters["phase"] = selected
+    elif phase in ("master_list", "orgtype_list"):
+        origin = phase
+        draft = {**view, "type_search_origin": origin}
+        if action == "typefilter_phase":
+            await type_phase_picker(event, state, saved, draft)
+            return
+        if action in ("typefilter_search", "typefilter_category"):
+            field = "query" if action == "typefilter_search" else "category"
+            await type_filter_input(event, state, saved, draft, field)
+            return
+        if action == "typefilter_reset":
+            filters.clear()
+        elif action in ("typefilter_all", "typefilter_active", "typefilter_inactive"):
+            if origin == "orgtype_list" and view.get("orgtype_published_only"):
+                return
+            if action == "typefilter_all":
+                filters.pop("active", None)
+            else:
+                filters["active"] = action == "typefilter_active"
+        else:
+            return
+    else:
+        return
+    view = {**view, "type_filters": filters}
+    load = master_list if origin == "master_list" else org_type_list
+    await load(event, state, saved, view, api, cursor=cursor)
+
+
 async def master_list(event, state, saved, view, api, *, cursor=None):
-    result = await api.list_master_types(cursor=cursor, **binding(view))
+    result = await type_catalog_page(api, view, master=True, cursor=cursor)
     language = result["language"]
     view = {
         **view, "language": language, "phase": "master_list", "nonce": uuid4().hex,
@@ -201,15 +410,326 @@ async def master_list(event, state, saved, view, api, *, cursor=None):
         )]
         for index, item in enumerate(view["master_items"])
     ]
-    text = tr("master_types", language)
-    if not rows:
-        text += "\n\n" + tr("empty", language)
+    text = type_catalog_text(
+        view, tr("master_types", language), empty=not rows, following=view["master_next"],
+    )
+    rows.extend(type_filter_controls(view))
     if cursor is not None:
         rows.append([shell.button(tr("page_first", language), cb(view, "master_first"))])
     if view["master_next"] is not None:
-        rows.append([shell.button(tr("page_next", language), cb(view, "master_next"))])
+        key = "type_search_more" if view.get("type_filters") and not result["items"] else "page_next"
+        rows.append([shell.button(tr(key, language), cb(view, "master_next"))])
     rows.append([shell.button(tr("nav_work_types", language), cb(view, "master_back"))])
     await show(event, state, saved, view, text, rows + navigation_rows(view))
+
+
+def fact_rows(view, result, offset):
+    labels = result.get("localized_parameters", {})
+    params = result["parameters"][offset:offset + PAGE_SIZE]
+    view["fact_ids"] = [row.get("id") for row in params]
+    return [
+        [shell.button(" ".join(labels.get(row.get("parameter_code"), row["label"]).split())[:80],
+                      cb(view, f"fact_{index}"))]
+        for index, row in enumerate(params) if row.get("id")
+    ]
+
+
+async def fact_detail(event, state, saved, view, api, action):
+    phase = view["phase"]
+    if phase in ("master_card", "orgtype_card"):
+        if action == "fact_info":
+            identity = None
+        elif action in tuple(f"fact_{i}" for i in range(len(view["fact_ids"]))):
+            identity = view["fact_ids"][int(action[5:])]
+            if not identity:
+                return
+        else:
+            return
+        view = {**view, "fact_origin": phase, "fact_id": identity, "fact_page": 0}
+    elif phase == "fact_detail" and action in ("fact_back", "fact_next", "fact_prev"):
+        if action == "fact_back":
+            if view["fact_origin"] == "master_card":
+                await master_card(event, state, saved, view, api, view["master_selected"],
+                                  offset=view["master_offset"])
+            else:
+                await org_type_card(event, state, saved, view, api, view["orgtype_selected"],
+                                    offset=view["orgtype_offset"])
+            return
+        view = {**view, "fact_page": view["fact_page"] + (1 if action == "fact_next" else -1)}
+    else:
+        return
+
+    if view["fact_origin"] == "master_card":
+        item = view["master_selected"]
+        result = await api.get_master_type(
+            work_type_id=UUID(item["work_type_id"]), version_id=UUID(item["version_id"]), **binding(view),
+        )
+    else:
+        item = view["orgtype_selected"]
+        version = item["latest_version"]
+        result = await api.get_org_type(
+            work_type_id=UUID(item["work_type"]["id"]), version_id=UUID(version["version_id"]),
+            status=version["status"], **binding(view),
+        )
+        if version["status"] == "DRAFT" and result["version"]["row_version"] != view["orgtype_version"]["row_version"]:
+            await org_type_card(event, state, saved, view, api, item, offset=view["orgtype_offset"])
+            return
+    if view["fact_id"] is None:
+        text = work_type_conditions(result)
+    else:
+        param = next(row for row in result["parameters"] if row["id"] == view["fact_id"])
+        unit = None
+        if param["unit_code"] is not None:
+            units = await api.catalog_units(result, **binding(view))
+            unit = unit_text(next(row for row in units if row["code"] == param["unit_code"]))
+        text = fact_text(result, param, unit)
+    size = 1500
+    pages = (len(text) + size - 1) // size
+    page = view["fact_page"]
+    if not 0 <= page < pages:
+        return
+    language = result["language"]
+    view = {**view, "language": language, "phase": "fact_detail", "nonce": uuid4().hex}
+    rows = []
+    if page:
+        rows.append([shell.button(tr("page_previous", language), cb(view, "fact_prev"))])
+    if page + 1 < pages:
+        rows.append([shell.button(tr("page_next", language), cb(view, "fact_next"))])
+    if (
+        view["fact_id"] is not None
+        and view["fact_origin"] == "orgtype_card"
+        and result["version"]["status"] == "DRAFT"
+    ):
+        rows.append([shell.button(tr("fact_edit", language), cb(view, "fact_edit"))])
+    rows.append([shell.button(tr("previous", language), cb(view, "fact_back"))])
+    message = text[page * size:(page + 1) * size]
+    if pages > 1:
+        message += f"\n\n{page + 1}/{pages}"
+    await show(event, state, saved, view, message, rows + navigation_rows(view))
+
+
+FACT_KINDS = ("NUMBER", "BOOLEAN", "TEXT", "SINGLE_CHOICE", "MULTI_CHOICE", "ELEMENT", "PHOTO", "DOCUMENT")
+FACT_SOURCES = ("MEASURED", "DERIVED", "PROJECT", "USER_CONFIRMATION")
+
+
+def fact_choices(view, field):
+    language = view["language"]
+    if field == "value_type":
+        return [(kind, tr("fact_DOCUMENT", language) if kind == "DOCUMENT" else question_tr(kind, language))
+                for kind in FACT_KINDS]
+    if field == "source":
+        return [(source, tr("fact_" + source, language)) for source in FACT_SOURCES]
+    if field == "unit_code":
+        return [(None, "—")] + [(row["code"], unit_text(row)) for row in view["fact_units"]]
+    return [(True, tr("master_yes", language)), (False, tr("master_no", language))]
+
+
+FACT_RULES = {"fact_when": "show_if", "fact_required_if": "required_rule", "fact_schema": "validation_schema"}
+
+
+def fact_definitions(view, value):
+    rows = [row for row in view["fact_draft"]["parameters"] if row["id"] != view["fact_target"]]
+    rows.append(value)
+    return [
+        OrganizationWorkTypeParameterInput.model_validate({k: v for k, v in row.items() if k != "id"})
+        for row in sorted(rows, key=lambda row: (row["sort_order"], row["parameter_code"]))
+    ]
+
+
+def check_fact_rules(view, value):
+    definitions = fact_definitions(view, value)
+    validate_work_type_parameter_conditions(definitions)
+    for definition in definitions:
+        validate_survey_schema_for_publication(definition.validation_schema, allow_boolean=True)
+
+
+def fact_rule_prompt(view):
+    language = view["language"]
+    field = view["fact_field"]
+    current = view["fact_value"][field]
+    lines = [tr(view["fact_rule"], language), tr("fact_json", language)]
+    if field == "validation_schema":
+        lines.append('{"exclusiveMinimum": "0", "maximum": "20.5"}')
+    else:
+        previous = []
+        for row in fact_definitions(view, view["fact_value"]):
+            if row.parameter_code == view["fact_value"]["parameter_code"]:
+                break
+            previous.append(row)
+        if previous:
+            lines.append(formatted({"question_code": previous[0].parameter_code, "operator": "IS_SET"}))
+            lines.append(tr("fact_prior", language))
+            lines.extend(f"{row.label} · {row.parameter_code}" for row in previous)
+    lines.append(formatted(current))
+    return "\n\n".join(lines)[:1500]
+
+
+async def apply_fact_rule(event, state, saved, view, text):
+    field = view["fact_field"]
+    try:
+        rule = {"show_if": None, "required_rule": False, "validation_schema": {}}[field] if text is None else parse_rule(text)
+        if field == "show_if" and rule is not None and not isinstance(rule, dict):
+            raise ValueError("Invalid condition.")
+        if field == "required_rule" and type(rule) not in (dict, bool):
+            raise ValueError("Invalid required rule.")
+        value = {**view["fact_value"], field: rule}
+        check_fact_rules(view, value)
+    except (ValueError, TypeError, ArithmeticError, RecursionError, ConstructionOnboardingValidationError):
+        await fact_form(event, state, saved, view, "fact_rule", notice="fact_invalid")
+        return
+    await fact_form(event, state, saved, {**view, "fact_value": value}, "fact_form")
+
+
+async def fact_form(event, state, saved, view, phase, *, notice=None):
+    view = {**view, "phase": phase, "nonce": uuid4().hex}
+    language = view["language"]
+    draft = view["fact_draft"]
+    value = view["fact_value"]
+    rows = []
+
+    def add(label, action):
+        rows.append([shell.button(label, cb(view, action))])
+
+    if phase == "fact_label":
+        text = tr("fact_label", language) + " · " + draft["version"]["source_language"]
+    elif phase == "fact_rule":
+        text = fact_rule_prompt(view)
+        add(tr("fact_clear", language), "fact_clear")
+    elif phase == "fact_choice":
+        text = value["label"]
+        for index, (_, label) in enumerate(fact_choices(view, view["fact_field"])):
+            add(label, f"fact_pick{index}")
+    else:
+        params = [row for row in draft["parameters"] if row["id"] != view["fact_target"]]
+        unit = dict(fact_choices(view, "unit_code")).get(value["unit_code"])
+        text = fact_text({**draft, "parameters": params + [value]}, value, unit)[:1500]
+        if phase == "fact_form":
+            add(tr("rename", language), "fact_name")
+            add(question_tr("type", language), "fact_kind")
+            add(tr("fact_source", language), "fact_source")
+            add(question_tr("unit", language), "fact_unit")
+            add(question_tr("required", language), "fact_required")
+            for key in FACT_RULES:
+                add(tr(key, language), key)
+            add(tr("fact_review", language), "fact_review")
+        elif phase == "fact_review":
+            add(tr("retry" if view.get("fact_attempted") else "save", language), "fact_save")
+    if notice:
+        text += "\n\n" + tr(notice, language)
+    if phase in ("fact_label", "fact_choice", "fact_rule", "fact_review") and value["label"] and not view.get("fact_attempted"):
+        add(tr("previous", language), "fact_form")
+    if not view.get("fact_attempted") or phase == "fact_blocked":
+        add(tr("cancel", language), "fact_cancel")
+    await show(event, state, saved, view, text, rows + navigation_rows(view))
+
+
+async def fact_edit_action(event, state, saved, view, api, action):
+    phase = view["phase"]
+    if action in ("fact_add", "fact_edit"):
+        if action == "fact_add" and phase != "orgtype_card":
+            return
+        if action == "fact_edit" and (
+            phase != "fact_detail" or view.get("fact_origin") != "orgtype_card" or not view.get("fact_id")
+        ):
+            return
+        item = view["orgtype_selected"]
+        version = item["latest_version"]
+        if version["status"] != "DRAFT":
+            return
+        draft = await api.get_org_type(
+            work_type_id=UUID(item["work_type"]["id"]), version_id=UUID(version["version_id"]),
+            status="DRAFT", **binding(view),
+        )
+        if draft["version"]["row_version"] != view["orgtype_version"]["row_version"]:
+            await org_type_card(event, state, saved, view, api, item, offset=view["orgtype_offset"])
+            return
+        target = view["fact_id"] if action == "fact_edit" else None
+        if target:
+            value = deepcopy(next(row for row in draft["parameters"] if row["id"] == target))
+            value.pop("id")
+        else:
+            order = max((row["sort_order"] for row in draft["parameters"]), default=0)
+            if order >= 2**31 - 1:
+                await event.message.answer(tr("fact_invalid", view["language"]))
+                return
+            value = {
+                "parameter_code": "FACT_" + uuid4().hex.upper(), "label": "",
+                "value_type": "NUMBER", "source": "MEASURED", "unit_code": None,
+                "required_rule": True, "show_if": None, "validation_schema": {},
+                "sort_order": min(order + 10, 2**31 - 1),
+            }
+        units = await api.catalog_units(draft, **binding(view))
+        view = {**view, "fact_draft": draft, "fact_units": units, "fact_value": value,
+                "fact_target": target, "fact_attempted": False}
+        await fact_form(event, state, saved, view, "fact_form" if target else "fact_label")
+        return
+    if phase not in ("fact_form", "fact_label", "fact_choice", "fact_rule", "fact_review", "fact_blocked"):
+        return
+    if action == "fact_cancel" and (not view.get("fact_attempted") or phase == "fact_blocked"):
+        await org_type_card(event, state, saved, view, api, view["orgtype_selected"], offset=view["orgtype_offset"])
+        return
+    if action == "fact_save" and phase == "fact_review":
+        await save_fact(event, state, saved, view, api)
+        return
+    if view.get("fact_attempted"):
+        return
+    if action == "fact_form" and view["fact_value"]["label"]:
+        await fact_form(event, state, saved, view, "fact_form")
+    elif phase == "fact_form" and action == "fact_name":
+        await fact_form(event, state, saved, view, "fact_label")
+    elif phase == "fact_form" and action == "fact_review":
+        try:
+            check_fact_rules(view, view["fact_value"])
+        except (ValueError, ArithmeticError, ConstructionOnboardingValidationError):
+            await fact_form(event, state, saved, view, "fact_form", notice="fact_invalid")
+            return
+        await fact_form(event, state, saved, {**view, "fact_key": str(uuid4())}, "fact_review")
+    elif phase == "fact_form" and action in ("fact_kind", "fact_source", "fact_unit", "fact_required"):
+        field = {"fact_kind": "value_type", "fact_source": "source",
+                 "fact_unit": "unit_code", "fact_required": "required_rule"}[action]
+        await fact_form(event, state, saved, {**view, "fact_field": field}, "fact_choice")
+    elif phase == "fact_form" and action in FACT_RULES:
+        await fact_form(event, state, saved, {
+            **view, "fact_rule": action, "fact_field": FACT_RULES[action],
+        }, "fact_rule")
+    elif phase == "fact_rule" and action == "fact_clear":
+        await apply_fact_rule(event, state, saved, view, None)
+    elif phase == "fact_choice":
+        field = view["fact_field"]
+        for index, (value, _) in enumerate(fact_choices(view, field)):
+            if action == f"fact_pick{index}":
+                await fact_form(event, state, saved, {
+                    **view, "fact_value": {**view["fact_value"], field: value},
+                }, "fact_form")
+                break
+
+
+async def save_fact(event, state, saved, view, api):
+    if snapshot(await state.get_data()) != saved:
+        return
+    view = {**view, "fact_attempted": True}
+    await state.update_data(**{VIEW: view})
+    saved = {**saved, VIEW: deepcopy(view)}
+    if snapshot(await state.get_data()) != saved:
+        return
+    try:
+        await api.save_org_parameter(
+            work_type_id=UUID(view["orgtype_selected"]["work_type"]["id"]),
+            version_id=UUID(view["orgtype_selected"]["latest_version"]["version_id"]),
+            expected_row_version=view["fact_draft"]["version"]["row_version"],
+            parameter_id=UUID(view["fact_target"]) if view["fact_target"] else None,
+            definition=view["fact_value"], key=UUID(view["fact_key"]), **binding(view),
+        )
+    except Exception as error:
+        status = getattr(error, "status_code", None)
+        if status in (400, 404, 422) or getattr(error, "code", None) == "WORK_TYPE_PARAMETER_CODE_CONFLICT":
+            await fact_form(event, state, saved, {**view, "fact_attempted": False}, "fact_form", notice="fact_invalid")
+        elif getattr(error, "code", None) == "ROW_VERSION_CONFLICT":
+            await fact_form(event, state, saved, view, "fact_blocked", notice="master_conflict")
+        else:
+            await fact_form(event, state, saved, view, "fact_review", notice="pending")
+        return
+    await org_type_card(event, state, saved, view, api, view["orgtype_selected"], offset=view["orgtype_offset"])
 
 
 async def master_card(event, state, saved, view, api, item, *, offset=0):
@@ -234,12 +754,8 @@ async def master_card(event, state, saved, view, api, item, *, offset=0):
         lines.append(tr("master_alias", language) + " " + escape(alias[:300]))
     lines.append(tr("master_enabled" if item["settings"]["enabled"] else "master_disabled", language))
     lines.extend(("", f"{tr('master_parameters', language)}: {len(params)}"))
-    localized_parameters = result.get("localized_parameters", {})
-    lines.extend(
-        "• " + escape(localized_parameters.get(param.get("parameter_code"), param["label"])[:140])
-        for param in params[offset:offset + PAGE_SIZE]
-    )
-    rows = []
+    rows = fact_rows(view, result, offset)
+    rows.append([shell.button(tr("fact_info", language), cb(view, "fact_info"))])
     if offset:
         rows.append([shell.button(tr("page_previous", language), cb(view, "master_params_prev"))])
     if view["master_more"]:
@@ -259,7 +775,7 @@ async def master_card(event, state, saved, view, api, item, *, offset=0):
 async def master_action(event, state, saved, view, api, action):
     phase = view["phase"]
     if phase == "types_home" and action == "master_open":
-        await master_list(event, state, saved, view, api)
+        await master_list(event, state, saved, {**view, "type_filters": {}}, api)
     elif phase == "master_list":
         if action == "master_next" and view["master_next"] is not None:
             await master_list(event, state, saved, view, api, cursor=view["master_next"])
@@ -288,6 +804,7 @@ async def work_types_home(event, state, saved, view):
     rows = [
         [shell.button(tr("master_types", language), cb(view, "master_open"))],
         [shell.button(tr("org_types", language), cb(view, "orgtype_open"))],
+        [shell.button(tr("orgcopy_new", language), cb(view, "orgcopy_new"))],
         [shell.button(tr("map_published_types", language), cb(view, "orgtype_published"))],
     ]
     await show(event, state, saved, view, tr("types_home", language), rows + navigation_rows(view))
@@ -303,29 +820,34 @@ async def open_work_types(callback, state, saved, parent):
 
 async def org_type_list(event, state, saved, view, api, *, cursor=None):
     published = view.get("orgtype_published_only") is True
-    result = await api.list_org_types(
-        cursor=cursor, **({"published_only": True} if published else {}), **binding(view),
-    )
+    result = await type_catalog_page(api, view, master=False, cursor=cursor)
     language = result["language"]
     view = {
         **view, "language": language, "phase": "orgtype_list", "nonce": uuid4().hex,
         "orgtype_items": result["items"], "orgtype_cursor": cursor, "orgtype_next": result["next_cursor"],
     }
     lines, rows = [tr("map_published_types" if published else "org_types", language)], []
+    pending = (saved.get(TYPE_PUBLICATIONS) or {}).get(slot(view))
+    if pending:
+        translate = draft_tr if pending.get("revision") else publication_tr
+        rows.append([shell.button(translate("retry", language), cb(view, "typepub_retry"))])
     for index, item in enumerate(view["orgtype_items"]):
         version = item["latest_version"]
         if version is None:
             lines.append(escape(item["work_type"]["code"][:64]) + " · " + tr("type_no_version", language))
             continue
-        label = " ".join(version["name"].split())[:58]
+        label = " ".join((item.get("localized_name") or version["name"]).split())[:58]
         label += " · " + tr("type_" + version["status"], language)
         rows.append([shell.button(label, cb(view, f"orgtype_pick{index}"))])
-    if not result["items"]:
-        lines.extend(("", tr("empty", language)))
+    lines[0] = type_catalog_text(
+        view, lines[0], empty=not result["items"], following=view["orgtype_next"],
+    )
+    rows.extend(type_filter_controls(view))
     if cursor is not None:
         rows.append([shell.button(tr("page_first", language), cb(view, "orgtype_first"))])
     if view["orgtype_next"] is not None:
-        rows.append([shell.button(tr("page_next", language), cb(view, "orgtype_next"))])
+        key = "type_search_more" if view.get("type_filters") and not result["items"] else "page_next"
+        rows.append([shell.button(tr(key, language), cb(view, "orgtype_next"))])
     rows.append([shell.button(tr("nav_work_types", language), cb(view, "orgtype_home"))])
     await show(event, state, saved, view, "\n".join(lines), rows + navigation_rows(view))
 
@@ -346,34 +868,177 @@ async def org_type_card(event, state, saved, view, api, item, *, offset=0):
         "mapping_origin": None,
     }
     lines = [
-        tr("org_types", language), "", escape(version["name"][:300]),
+        tr("org_types", language), "", escape((result.get("localized_name") or version["name"])[:300]),
         tr("master_version", language) + " " + str(version["version"]) + " · " + tr("type_" + version["status"], language),
         phase_text(version["survey_phase_code"], language),
         tr("active" if result["work_type"]["active"] else "inactive", language),
         "", f"{tr('master_parameters', language)}: {len(params)}",
     ]
-    lines.extend("• " + escape(param["label"][:140]) for param in params[offset:offset + PAGE_SIZE])
-    rows = []
+    rows = fact_rows(view, result, offset)
+    rows.append([shell.button(tr("fact_info", language), cb(view, "fact_info"))])
     if offset:
         rows.append([shell.button(tr("page_previous", language), cb(view, "orgtype_prev_params"))])
     if view["orgtype_more"]:
         rows.append([shell.button(tr("page_next", language), cb(view, "orgtype_next_params"))])
     if version["status"] == "DRAFT":
+        if not (saved.get(TYPE_PUBLICATIONS) or {}).get(slot(view)):
+            rows.append([shell.button(publication_tr("begin", language), cb(view, "typepub_review"))])
+        rows.append([shell.button(tr("fact_add", language), cb(view, "fact_add"))])
         rows.append([shell.button(tr("orgedit_title", language), cb(view, "orgedit_open"))])
+    if version["status"] == "PUBLISHED" and not (saved.get(TYPE_PUBLICATIONS) or {}).get(slot(view)):
+        view["revision_root_version"] = result["work_type"].get("row_version")
+        if view["revision_root_version"] is not None:
+            rows.append([shell.button(draft_tr("new", language), cb(view, "typepub_revision"))])
     if version["status"] == "PUBLISHED" and result.get("can_edit") is True:
         view["mapping_origin"] = {
             "source": "ORGANIZATION", "version_id": displayed["version_id"],
-            "version": version["version"], "label": version["name"],
+            "version": version["version"], "label": result.get("localized_name") or version["name"],
         }
         rows.append([shell.button(tr("map_title", language), cb(view, "map_open"))])
     rows.append([shell.button(tr("org_types", language), cb(view, "orgtype_return"))])
     await show(event, state, saved, view, "\n".join(lines), rows + navigation_rows(view))
 
 
+async def type_publication(event, state, saved, view, api, action):
+    phase, language = view["phase"], view["language"]
+    operations = deepcopy(saved.get(TYPE_PUBLICATIONS) or {})
+    owner = slot(view)
+    pending = operations.get(owner)
+    rows = []
+
+    def add(label, callback):
+        rows.append([shell.button(publication_tr(label, language), cb(view, callback))])
+
+    if action == "typepub_list" and phase in ("typepub_review", "typepub_done", "typepub_blocked"):
+        await org_type_list(event, state, saved, view, api, cursor=view.get("orgtype_cursor"))
+        return
+    if action == "typepub_open" and phase == "typepub_done":
+        await org_type_card(event, state, saved, view, api, view["result_type"])
+        return
+    if action == "typepub_revision" and phase == "orgtype_card" and not pending:
+        item = view["orgtype_selected"]
+        version = view["orgtype_version"]
+        root_version = view.get("revision_root_version")
+        if version["status"] != "PUBLISHED" or type(root_version) is not int or root_version < 1:
+            return
+        operation = {
+            "revision": True, "work_type_id": item["work_type"]["id"],
+            "version_id": item["latest_version"]["version_id"], "version": version["version"],
+            "root_version": root_version, "key": str(uuid4()),
+        }
+        view = {**view, "phase": "typepub_review", "nonce": uuid4().hex, "type_publication": operation}
+        text = "\n\n".join((
+            draft_tr("review", language), escape(version["name"][:300]),
+            tr("master_version", language) + " " + str(version["version"]), draft_tr("note", language),
+        ))
+        rows.append([shell.button(draft_tr("confirm", language), cb(view, "typepub_confirm"))])
+        rows.append([shell.button(tr("cancel", language), cb(view, "typepub_list"))])
+        await show(event, state, saved, view, text, rows + navigation_rows(view))
+        return
+    if action == "typepub_review" and phase == "orgtype_card" and not pending:
+        item = view["orgtype_selected"]
+        before = view["orgtype_version"]
+        if before["status"] != "DRAFT" or item["latest_version"]["status"] != "DRAFT":
+            return
+        work_id = item["work_type"]["id"]
+        version_id = item["latest_version"]["version_id"]
+        draft = await api.get_org_type(
+            work_type_id=UUID(work_id), version_id=UUID(version_id), status="DRAFT", **binding(view),
+        )
+        version = draft["version"]
+        if version != before or draft["language"] != language:
+            await org_type_card(event, state, saved, view, api, item, offset=view["orgtype_offset"])
+            return
+        try:
+            params = [OrganizationWorkTypeParameterInput.model_validate(
+                {k: v for k, v in row.items() if k != "id"}
+            ) for row in draft["parameters"]]
+            validate_work_type_parameter_conditions(params)
+            for param in params:
+                validate_survey_schema_for_publication(param.validation_schema, allow_boolean=True)
+        except (ValueError, ArithmeticError, ConstructionOnboardingValidationError):
+            await show(event, state, saved, view, tr("fact_invalid", language), [
+                [shell.button(tr("org_types", language), cb(view, "orgtype_return"))],
+                *navigation_rows(view),
+            ])
+            return
+        operation = {
+            "work_type_id": work_id, "version_id": version_id, "version": version["version"],
+            "expected_row_version": version["row_version"], "key": str(uuid4()),
+        }
+        view = {**view, "phase": "typepub_review", "nonce": uuid4().hex, "type_publication": operation}
+        text = "\n".join((
+            escape(version["name"][:300]), tr("master_version", language) + " " + str(version["version"]),
+            phase_text(version["survey_phase_code"], language),
+            tr("active" if draft["work_type"]["active"] else "inactive", language),
+            tr("master_parameters", language) + " · " + str(len(params)),
+        ))
+        add("confirm", "typepub_confirm")
+        rows.append([shell.button(tr("cancel", language), cb(view, "typepub_list"))])
+        await show(event, state, saved, view, text, rows + navigation_rows(view))
+        return
+    if action == "typepub_confirm" and phase == "typepub_review" and not pending:
+        operation = deepcopy(view["type_publication"])
+    elif action == "typepub_retry" and phase in ("typepub_pending", "orgtype_list") and pending:
+        operation = pending
+    else:
+        return
+    if snapshot(await state.get_data()) != saved:
+        return
+    operations[owner] = operation
+    view = {**view, "phase": "typepub_pending", "nonce": uuid4().hex}
+    await state.update_data(**{VIEW: view, TYPE_PUBLICATIONS: operations})
+    saved = {**saved, VIEW: deepcopy(view), TYPE_PUBLICATIONS: deepcopy(operations)}
+    if snapshot(await state.get_data()) != saved:
+        return
+    try:
+        if operation.get("revision"):
+            created = await api.create_org_revision(
+                work_type_id=UUID(operation["work_type_id"]), base_version_id=UUID(operation["version_id"]),
+                base_version=operation["version"], expected_work_type_row_version=operation["root_version"],
+                key=UUID(operation["key"]), **binding(view),
+            )
+        else:
+            await api.publish_org_type(
+                work_type_id=UUID(operation["work_type_id"]), version_id=UUID(operation["version_id"]),
+                version=operation["version"], expected_row_version=operation["expected_row_version"],
+                key=UUID(operation["key"]), **binding(view),
+            )
+    except Exception as error:
+        status = getattr(error, "status_code", None)
+        code = getattr(error, "code", None)
+        if status not in (400, 404, 422) and code != "ROW_VERSION_CONFLICT":
+            translate = draft_tr if operation.get("revision") else publication_tr
+            rows.append([shell.button(translate("retry", language), cb(view, "typepub_retry"))])
+            await show(event, state, saved, view, translate("pending", language),
+                       rows + navigation_rows(view))
+            return
+        view = {**view, "phase": "typepub_blocked"}
+        text = tr("master_conflict", language) if operation.get("revision") else publication_tr("blocked", language)
+    else:
+        view = {**view, "phase": "typepub_done"}
+        if operation.get("revision"):
+            latest = {"version_id": created["version_id"], "status": "DRAFT"}
+            text = draft_tr("created", language) + "\n\n" + tr("master_version", language) + " " + str(created["version"])
+            rows.append([shell.button(draft_tr("open_created", language), cb(view, "typepub_open"))])
+        else:
+            latest = {"version_id": operation["version_id"], "status": "PUBLISHED"}
+            text = publication_tr("saved", language)
+            add("open", "typepub_open")
+        view["result_type"] = {"work_type": {"id": operation["work_type_id"]}, "latest_version": latest}
+    if snapshot(await state.get_data()) != saved:
+        return
+    operations.pop(owner)
+    await state.update_data(**{TYPE_PUBLICATIONS: operations})
+    saved = {**saved, TYPE_PUBLICATIONS: deepcopy(operations)}
+    rows.append([shell.button(tr("org_types", language), cb(view, "typepub_list"))])
+    await show(event, state, saved, view, text, rows + navigation_rows(view))
+
+
 async def org_type_action(event, state, saved, view, api, action):
     phase = view["phase"]
     if phase == "types_home" and action in ("orgtype_open", "orgtype_published"):
-        view = {**view, "orgtype_published_only": action == "orgtype_published"}
+        view = {**view, "orgtype_published_only": action == "orgtype_published", "type_filters": {}}
         await org_type_list(event, state, saved, view, api)
     elif phase == "orgtype_list":
         if action == "orgtype_home":
@@ -397,19 +1062,106 @@ async def org_type_action(event, state, saved, view, api, action):
             await org_type_card(event, state, saved, view, api, view["orgtype_selected"], offset=offset + PAGE_SIZE)
 
 
-ORG_COPY_PHASES = ("orgcopy_code", "orgcopy_name", "orgcopy_active", "orgcopy_review", "orgcopy_done")
+ORG_COPY_PHASES = (
+    "orgcopy_code", "orgcopy_language", "orgcopy_name", "orgcopy_category",
+    "orgcopy_phase", "orgcopy_active", "orgcopy_review", "orgcopy_done",
+)
+
+
+async def start_own_type(event, state, saved, view, api):
+    result = await api.read(**binding(view))
+    languages = [
+        (option["code"], option["native_name"] or option["label"])
+        for option in result["item"]["languages"]
+    ]
+    if not languages:
+        raise ValueError("Work type languages are missing.")
+    seed = {
+        "source_master_work_type_id": None,
+        "parameters": [],
+        "version": {
+            "applicable_area_types": [],
+            "applicable_element_types": [],
+            "appearance_rule": None,
+            "structural_risk": "NONE",
+            "requires_engineer_rule": None,
+            "requires_design_rule": None,
+            "photo_policy": "NONE",
+        },
+    }
+    draft = {
+        **view, "language": result["language"], "orgcopy_seed": seed,
+        "orgcopy_fields": {}, "orgcopy_languages": languages,
+        "orgcopy_offset": 0, "orgcopy_attempted": False,
+        "orgcopy_code_conflict": False, "orgtype_published_only": False,
+    }
+    await org_copy_screen(event, state, saved, draft, phase="orgcopy_code")
+
+
+def own_type_choices(view, phase):
+    if phase == "orgcopy_language":
+        return view["orgcopy_languages"]
+    return [(code, phase_text(code, view["language"])) for code in PHASES]
+
+
+async def own_type_choice(event, state, saved, view, action):
+    phase = view["phase"]
+    options = own_type_choices(view, phase)
+    offset = view["orgcopy_offset"]
+    if action == "orgcopy_prev" and offset >= PAGE_SIZE:
+        offset -= PAGE_SIZE
+    elif action == "orgcopy_next" and offset + PAGE_SIZE < len(options):
+        offset += PAGE_SIZE
+    else:
+        for index, (value, label) in enumerate(options[offset:offset + PAGE_SIZE]):
+            if action != f"orgcopy_pick{index}":
+                continue
+            choosing_language = phase == "orgcopy_language"
+            field = "source_language" if choosing_language else "survey_phase_code"
+            seed = view["orgcopy_seed"]
+            draft = {
+                **view, "orgcopy_offset": 0,
+                "orgcopy_seed": {
+                    **seed, "version": {**seed["version"], field: value},
+                },
+            }
+            if choosing_language:
+                draft["orgcopy_language_label"] = label
+            await org_copy_screen(
+                event, state, saved, draft,
+                phase="orgcopy_name" if choosing_language else "orgcopy_active",
+            )
+            return
+        return
+    await org_copy_screen(event, state, saved, {**view, "orgcopy_offset": offset}, phase=phase)
 
 
 async def org_copy_screen(event, state, saved, view, *, phase, notice=None):
     language = view["language"]
     view = {**view, "phase": phase, "nonce": uuid4().hex}
     seed, fields = view["orgcopy_seed"], view["orgcopy_fields"]
-    lines = [tr("orgcopy_start", language), "", escape(seed["version"]["name"][:220])]
-    lines.append(tr("master_version", language) + " " + str(view["orgcopy_version"]))
+    own = seed["source_master_work_type_id"] is None
+    lines = [tr("orgcopy_new" if own else "orgcopy_start", language)]
+    if not own:
+        lines.extend(("", escape(seed["version"]["name"][:220])))
+        lines.append(tr("master_version", language) + " " + str(view["orgcopy_version"]))
     if phase == "orgcopy_name":
-        lines.extend(("", tr(phase, language), escape(seed["version"]["source_language"])))
+        label = view["orgcopy_language_label"] if own else seed["version"]["source_language"]
+        lines.extend(("", tr("orgcopy_new_name" if own else phase, language), escape(label)))
+    elif phase == "orgcopy_category":
+        lines.extend(("", tr("orgedit_input_category_code", language)))
+    elif phase in ("orgcopy_language", "orgcopy_phase"):
+        key = "source_language" if phase == "orgcopy_language" else "work_phase_code"
+        lines.extend(("", tr(key, language)))
     elif phase == "orgcopy_review":
         lines.extend(("", escape(fields["name"]), tr("orgcopy_code_label", language) + " " + escape(fields["code"])))
+        if own:
+            version = seed["version"]
+            lines.extend((
+                tr("source_language", language) + ": " + escape(view["orgcopy_language_label"]),
+                tr("orgedit_category", language) + ": " + escape(version["category_code"]),
+                tr("work_phase_code", language) + ": " + phase_text(version["survey_phase_code"], language),
+            ))
         lines.append(tr("active" if fields["active"] else "inactive", language))
         lines.append(f"{tr('master_parameters', language)}: {len(seed['parameters'])}")
     elif phase == "orgcopy_done":
@@ -419,6 +1171,18 @@ async def org_copy_screen(event, state, saved, view, *, phase, notice=None):
     if notice:
         lines.extend(("", tr(notice, language)))
     rows = []
+    if phase in ("orgcopy_language", "orgcopy_phase"):
+        options = own_type_choices(view, phase)
+        offset = view["orgcopy_offset"]
+        for index, (_, label) in enumerate(options[offset:offset + PAGE_SIZE]):
+            rows.append([shell.button(" ".join(label.split())[:80], cb(view, f"orgcopy_pick{index}"))])
+        navigation = []
+        if offset:
+            navigation.append(shell.button(tr("previous", language), cb(view, "orgcopy_prev")))
+        if offset + PAGE_SIZE < len(options):
+            navigation.append(shell.button(tr("next", language), cb(view, "orgcopy_next")))
+        if navigation:
+            rows.append(navigation)
     if phase == "orgcopy_active":
         rows.append([
             shell.button(tr("active", language), cb(view, "orgcopy_on")),
@@ -439,7 +1203,9 @@ async def org_copy_screen(event, state, saved, view, *, phase, notice=None):
 
 async def org_copy_action(event, state, saved, view, api, action):
     phase = view["phase"]
-    if phase == "master_card" and action == "orgcopy_start":
+    if phase == "types_home" and action == "orgcopy_new":
+        await start_own_type(event, state, saved, view, api)
+    elif phase == "master_card" and action == "orgcopy_start":
         item = view["master_selected"]
         result = await api.org_type_seed(
             work_type_id=UUID(item["work_type_id"]), version_id=UUID(item["version_id"]), **binding(view),
@@ -451,6 +1217,8 @@ async def org_copy_action(event, state, saved, view, api, action):
         await org_copy_screen(event, state, saved, view, phase="orgcopy_code")
     elif phase not in ORG_COPY_PHASES:
         return
+    elif phase in ("orgcopy_language", "orgcopy_phase") and action.startswith("orgcopy_") and action != "orgcopy_cancel":
+        await own_type_choice(event, state, saved, view, action)
     elif phase == "orgcopy_active" and action in ("orgcopy_on", "orgcopy_off"):
         fields = {**view["orgcopy_fields"], "active": action == "orgcopy_on"}
         view = {**view, "orgcopy_fields": fields, "orgcopy_key": str(uuid4())}
@@ -464,9 +1232,14 @@ async def org_copy_action(event, state, saved, view, api, action):
     elif phase == "orgcopy_done" and action == "orgcopy_open":
         await org_type_card(event, state, saved, {**view, "orgtype_cursor": None}, api, view["orgcopy_created"])
     elif phase == "orgcopy_done" and action == "orgcopy_list":
-        await org_type_list(event, state, saved, view, api)
+        await org_type_list(
+            event, state, saved, {**view, "type_filters": {}, "orgtype_published_only": False}, api,
+        )
     elif action == "orgcopy_cancel" and not view.get("orgcopy_attempted"):
-        await master_card(event, state, saved, view, api, view["master_selected"], offset=view["master_offset"])
+        if view["orgcopy_seed"]["source_master_work_type_id"] is None:
+            await work_types_home(event, state, saved, view)
+        else:
+            await master_card(event, state, saved, view, api, view["master_selected"], offset=view["master_offset"])
 
 
 async def save_org_copy(event, state, saved, view, api):
@@ -1574,7 +2347,9 @@ class CatalogTextInput(BaseFilter):
             and (
                 view.get("phase") == "input" and view.get("can_edit") is True
                 or view.get("phase") == "price_input" and can_write_reviewed_price(view)
-                or view.get("phase") in ("orgcopy_code", "orgcopy_name", "orgedit_input")
+                or view.get("phase") in ("orgcopy_code", "orgcopy_name", "orgcopy_category", "orgedit_input")
+                or view.get("phase") in ("fact_label", "fact_rule")
+                or view.get("phase") == "type_search_input"
                 or view.get("phase") == "mapping_date"
                 or view.get("phase") == "master_setting_input" and view.get("master_can_edit") is True
                 or view.get("phase") == "import_sheet" and view.get("book_can_edit") is True
@@ -1591,6 +2366,27 @@ async def catalog_text_message(message, state, bot=None, event_update=None):
             return
         data = await state.get_data()
         view = data[VIEW]
+        if view["phase"] == "type_search_input":
+            field = view.get("type_filter_field", "query")
+            query = message.text.strip()
+            prompt = "type_search_prompt" if field == "query" else "type_filter_" + field + "_prompt"
+            if field == "phase":
+                query = query.upper()
+                valid = re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", query) is not None
+            else:
+                valid = bool(query) and query.isprintable() and (field == "category" or len(query) <= 120)
+            if not valid:
+                await message.answer(tr(prompt, view["language"]))
+                return
+            try:
+                async with construction_bot_api_entry(bot=bot, event_update=event_update) as service:
+                    await type_filter_action(
+                        message, state, snapshot(data), view, WorkCatalogBotApi(service),
+                        "typefilter_apply", query=query,
+                    )
+            except Exception as error:
+                await message.answer(tr(import_notice(error), view["language"]))
+            return
         if view["phase"] == "master_setting_input":
             from handlers.construction.construction_master_work_type_settings import read_input
 
@@ -1601,6 +2397,18 @@ async def catalog_text_message(message, state, bot=None, event_update=None):
 
             await edit_date_message(message, state, snapshot(data), view)
             return
+        if view["phase"] == "fact_rule":
+            await apply_fact_rule(message, state, snapshot(data), view, message.text)
+            return
+        if view["phase"] == "fact_label":
+            label = message.text.strip()
+            if not label or not label.isprintable() or len(label) > 120:
+                await message.answer(tr("fact_label", view["language"]))
+                return
+            await fact_form(message, state, snapshot(data), {
+                **view, "fact_value": {**view["fact_value"], "label": label},
+            }, "fact_form")
+            return
         if view["phase"] == "orgedit_input":
             value = message.text.strip()
             if not value or not value.isprintable() or len(value.encode("utf-16-le")) > 2000:
@@ -1608,18 +2416,38 @@ async def catalog_text_message(message, state, bot=None, event_update=None):
                 return
             await review_org_edit(message, state, snapshot(data), view, value)
             return
-        if view["phase"] in ("orgcopy_code", "orgcopy_name"):
+        if view["phase"] in ("orgcopy_code", "orgcopy_name", "orgcopy_category"):
             value = message.text.strip()
-            if not value or not value.isprintable() or len(value.encode("utf-16-le")) > 1200:
-                await message.answer(tr(view["phase"], view["language"]))
+            current = view["phase"]
+            seed = view["orgcopy_seed"]
+            own = seed["source_master_work_type_id"] is None
+            prompt = current
+            if current == "orgcopy_category":
+                prompt = "orgedit_input_category_code"
+            elif current == "orgcopy_name" and own:
+                prompt = "orgcopy_new_name"
+            limit = 400 if own else 1200
+            if not value or not value.isprintable() or len(value.encode("utf-16-le")) > limit:
+                await message.answer(tr(prompt, view["language"]))
                 return
-            field = "code" if view["phase"] == "orgcopy_code" else "name"
-            view = {**view, "orgcopy_fields": {**view["orgcopy_fields"], field: value}}
-            if field == "code" and {"name", "active"} <= view["orgcopy_fields"].keys():
-                phase = "orgcopy_review"
-                view["orgcopy_key"] = str(uuid4())
+            if current == "orgcopy_category":
+                view = {
+                    **view, "orgcopy_offset": 0,
+                    "orgcopy_seed": {
+                        **seed, "version": {**seed["version"], "category_code": value},
+                    },
+                }
+                phase = "orgcopy_phase"
             else:
-                phase = "orgcopy_name" if field == "code" else "orgcopy_active"
+                field = "code" if current == "orgcopy_code" else "name"
+                view = {**view, "orgcopy_fields": {**view["orgcopy_fields"], field: value}}
+                if field == "code" and {"name", "active"} <= view["orgcopy_fields"].keys():
+                    phase = "orgcopy_review"
+                    view["orgcopy_key"] = str(uuid4())
+                elif field == "code":
+                    phase = "orgcopy_language" if own else "orgcopy_name"
+                else:
+                    phase = "orgcopy_category" if own else "orgcopy_active"
             await org_copy_screen(message, state, snapshot(data), view, phase=phase)
             return
         if view["phase"] == "import_sheet":
@@ -1738,7 +2566,18 @@ async def catalog_callback(callback, state, bot=None, event_update=None):
         try:
             async with construction_bot_api_entry(bot=bot, event_update=event_update) as service:
                 api = WorkCatalogBotApi(service)
-                if action.startswith("map_"):
+                if action.startswith("typefilter_"):
+                    await type_filter_action(callback, state, saved, view, api, action)
+                elif action.startswith("typepub_"):
+                    await type_publication(callback, state, saved, view, api, action)
+                elif action.startswith("fact_"):
+                    if action in ("fact_add", "fact_edit") or view["phase"] in (
+                        "fact_label", "fact_form", "fact_choice", "fact_rule", "fact_review", "fact_blocked",
+                    ):
+                        await fact_edit_action(callback, state, saved, view, api, action)
+                    else:
+                        await fact_detail(callback, state, saved, view, api, action)
+                elif action.startswith("map_"):
                     from handlers.construction import construction_work_commercial_mappings as mapping
                     await mapping.handle(callback, state, saved, view, CommercialMappingBotApi(service), action)
                 elif action.startswith("orgedit_"):

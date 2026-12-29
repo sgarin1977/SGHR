@@ -29,6 +29,10 @@ label("sections", "Розділів", "Разделов", "Sections", "Secções
 label("questions", "Питань", "Вопросов", "Questions", "Perguntas", "Pytania", "Fragen", "Vragen")
 label("list", "До списку шаблонів", "К списку шаблонов", "Back to templates",
       "Voltar aos modelos", "Wróć do szablonów", "Zur Vorlagenliste", "Terug naar sjablonen")
+label("published_structure", "Переглянути структуру", "Просмотреть структуру",
+      "View structure", "Ver estrutura", "Zobacz strukturę", "Struktur anzeigen", "Structuur bekijken")
+label("published_card", "До картки версії", "К карточке версии",
+      "Back to version", "Voltar à versão", "Wróć do wersji", "Zur Version", "Terug naar versie")
 label("refresh_version", "Оновити цю версію", "Обновить эту версию", "Refresh this version",
       "Atualizar esta versão", "Odśwież tę wersję", "Diese Version aktualisieren", "Deze versie vernieuwen")
 label("denied", "Перегляд шаблонів недоступний для поточного доступу.",

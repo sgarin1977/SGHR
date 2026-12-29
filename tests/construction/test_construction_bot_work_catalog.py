@@ -749,6 +749,335 @@ async def test_fixed_price_write_keeps_work_currency_version_and_key(screen, mon
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("master", [True, False])
+async def test_con039b_catalog_search_filters_and_card_return(screen, monkeypatch, master):
+    c = screen
+    work, version = uuid4(), uuid4()
+    if master:
+        item = {
+            "work_type_id": str(work), "version_id": str(version), "name": "Painting",
+            "localized_name": "Фарбування", "code": "PAINT",
+            "settings": {"enabled": True, "label_override": "Стіни <QA>"},
+        }
+        other = {**item, "settings": {"enabled": False, "label_override": "Стіни <QA>"}}
+    else:
+        item = {
+            "work_type": {"id": str(work), "code": "PAINT", "active": True},
+            "localized_name": "Фарбування",
+            "latest_version": {"version_id": str(version), "name": "Painting", "status": "PUBLISHED"},
+        }
+        other = {**item, "work_type": {**item["work_type"], "active": False}}
+
+    async def load(*, cursor, **kwargs):
+        return {
+            "language": "uk",
+            "items": [other] if cursor is None else [item],
+            "next_cursor": "later" if cursor is None else None,
+        }
+
+    detail = {
+        "language": "uk", "parameters": [], "work_type": {"active": True},
+        "version": {
+            "name": "Painting", "version": 1, "survey_phase_code": "PAINT_FINISH",
+            "status": "PUBLISHED", "row_version": 1,
+        },
+    }
+    api = NS(
+        list_master_types=AsyncMock(side_effect=load),
+        list_org_types=AsyncMock(side_effect=load),
+        get_master_type=AsyncMock(return_value=detail),
+        get_org_type=AsyncMock(return_value=detail),
+    )
+    monkeypatch.setattr(handler, "WorkCatalogBotApi", lambda service: api)
+    monkeypatch.setattr(handler, "construction_bot_api_entry", shell.construction_bot_api_entry)
+    monkeypatch.setattr(handler, "edit_or_replace_menu_message", c.sent)
+    await shell.settings_callback(c.callback, c.state)
+    await click(c, "worktypes")
+    prefix = "master" if master else "orgtype"
+    listing = api.list_master_types if master else api.list_org_types
+
+    async def act(action):
+        c.callback.data = handler.cb(c.data[handler.VIEW], action)
+        await handler.catalog_callback(c.callback, c.state)
+
+    async def enter(value):
+        message = NS(
+            from_user=c.callback.from_user, chat=c.callback.message.chat, text=value,
+            answer=AsyncMock(return_value=NS(message_id=10)),
+        )
+        await handler.catalog_text_message(message, c.state)
+        return message
+
+    await act(prefix + "_open")
+    await act("typefilter_active")
+    assert [call.kwargs["cursor"] for call in listing.await_args_list[-2:]] == [None, "later"]
+    assert c.data[handler.VIEW][prefix + "_items"] == [item]
+    await act("typefilter_search")
+    assert c.data[handler.VIEW]["phase"] == "type_search_input"
+    invalid = await enter(" " * 3)
+    invalid.answer.assert_awaited_once()
+    assert c.data[handler.VIEW]["phase"] == "type_search_input"
+    message = await enter("  ФАРБУВАННЯ  ")
+    assert "ФАРБУВАННЯ" in message.answer.await_args.args[0]
+    assert c.data[handler.VIEW]["type_filters"] == {"active": True, "query": "ФАРБУВАННЯ"}
+    assert c.data[handler.VIEW][prefix + "_items"] == [item]
+    await act(prefix + "_pick0")
+    read = api.get_master_type if master else api.get_org_type
+    assert read.await_args.kwargs["version_id"] == version
+    await act(prefix + "_return")
+    assert c.data[handler.VIEW][prefix + "_items"] == [item]
+    assert c.data[handler.VIEW]["type_filters"]["query"] == "ФАРБУВАННЯ"
+    await act("typefilter_search")
+    await act("typefilter_cancel")
+    assert c.data[handler.VIEW]["type_filters"]["query"] == "ФАРБУВАННЯ"
+    await act("typefilter_inactive")
+    assert c.data[handler.VIEW][prefix + "_items"] == [other]
+    await act("typefilter_reset")
+    assert c.data[handler.VIEW]["type_filters"] == {}
+    assert listing.await_args.kwargs["cursor"] is None
+    await act("typefilter_search")
+    message = await enter("<none>")
+    assert "&lt;none&gt;" in message.answer.await_args.args[0]
+    assert "не знайдено" in message.answer.await_args.args[0]
+    assert c.data[handler.VIEW][prefix + "_items"] == []
+
+
+@pytest.mark.asyncio
+async def test_con039b_catalog_search_bounded_paging_and_published_scope():
+    view = {
+        "telegram_user_id": 123, "actor_user_id": str(uuid4()), "tenant_id": str(uuid4()),
+        "orgtype_published_only": True, "type_filters": {"query": "paint"},
+    }
+
+    async def load(*, cursor, **kwargs):
+        number = int(cursor or 0)
+        return {
+            "language": "uk", "next_cursor": str(number + 1) if number < 5 else None,
+            "items": [{
+                "work_type": {"active": True, "code": "PAINT" if number == 5 else "OTHER"},
+                "latest_version": {"name": "Test", "status": "PUBLISHED"},
+            }],
+        }
+
+    api = NS(list_org_types=AsyncMock(side_effect=load))
+    page = await handler.type_catalog_page(api, view, master=False, cursor=None)
+    assert page["items"] == [] and page["next_cursor"] == "5"
+    assert api.list_org_types.await_count == 5
+    assert all(call.kwargs["published_only"] is True for call in api.list_org_types.await_args_list)
+    assert "Є ще роботи" in handler.type_catalog_text(
+        {**view, "language": "uk"}, "Види", empty=True, following=page["next_cursor"],
+    )
+    page = await handler.type_catalog_page(api, view, master=False, cursor=page["next_cursor"])
+    assert page["items"][0]["work_type"]["code"] == "PAINT"
+    assert page["next_cursor"] is None
+    api.list_org_types.side_effect = None
+    api.list_org_types.return_value = {"language": "uk", "items": [], "next_cursor": "same"}
+    with pytest.raises(ValueError, match="Repeated"):
+        await handler.type_catalog_page(api, view, master=False, cursor="same")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("master", [True, False])
+async def test_con039b_phase_category_filters(screen, monkeypatch, master):
+    c = screen
+    work, version = uuid4(), uuid4()
+    target = {"survey_phase_code": "PAINT_FINISH", "category_code": "FINISHING"}
+    if master:
+        item = {
+            **target, "work_type_id": str(work), "version_id": str(version),
+            "name": "Painting", "code": "PAINT",
+            "settings": {"enabled": True, "label_override": None},
+        }
+    else:
+        item = {
+            **target, "work_type": {"id": str(work), "code": "PAINT", "active": True},
+            "latest_version": {"version_id": str(version), "name": "Painting", "status": "DRAFT"},
+        }
+    other_phase = {**item, "survey_phase_code": "DEMOLITION"}
+    other_category = {**item, "category_code": "OTHER"}
+
+    async def load(*, cursor, **kwargs):
+        return {
+            "language": "uk", "next_cursor": "later" if cursor is None else None,
+            "items": [other_phase, other_category] if cursor is None else [item],
+        }
+
+    detail = {
+        "language": "uk", "work_type": {"active": True}, "parameters": [],
+        "version": {
+            **target, "name": "Painting", "version": 1, "status": "DRAFT", "row_version": 1,
+        },
+    }
+    api = NS(
+        list_master_types=AsyncMock(side_effect=load),
+        list_org_types=AsyncMock(side_effect=load),
+        get_master_type=AsyncMock(return_value=detail),
+        get_org_type=AsyncMock(return_value=detail),
+    )
+    monkeypatch.setattr(handler, "WorkCatalogBotApi", lambda service: api)
+    monkeypatch.setattr(handler, "construction_bot_api_entry", shell.construction_bot_api_entry)
+    monkeypatch.setattr(handler, "edit_or_replace_menu_message", c.sent)
+    await shell.settings_callback(c.callback, c.state)
+    await click(c, "worktypes")
+    prefix = "master" if master else "orgtype"
+    listing = api.list_master_types if master else api.list_org_types
+
+    async def act(action):
+        c.callback.data = handler.cb(c.data[handler.VIEW], action)
+        await handler.catalog_callback(c.callback, c.state)
+
+    async def enter(value):
+        message = NS(
+            from_user=c.callback.from_user, chat=c.callback.message.chat, text=value,
+            answer=AsyncMock(return_value=NS(message_id=10)),
+        )
+        await handler.catalog_text_message(message, c.state)
+        return message
+
+    await act(prefix + "_open")
+    await act("typefilter_active")
+    await act("typefilter_search")
+    await enter("paint")
+    await act("typefilter_phase")
+    assert c.data[handler.VIEW]["phase"] == "type_phase_picker"
+    index = handler.PHASES.index("PAINT_FINISH")
+    for _ in range(index // handler.PAGE_SIZE):
+        await act("typefilter_next")
+    await act(f"typefilter_pick{index % handler.PAGE_SIZE}")
+    assert c.data[handler.VIEW][prefix + "_items"] == [other_category]
+    await act("typefilter_category")
+    message = await enter("  finishing  ")
+    text = message.answer.await_args.args[0]
+    assert "finishing" in text
+    assert handler.phase_text("PAINT_FINISH", "uk") in text
+    view = c.data[handler.VIEW]
+    assert view["type_filters"] == {
+        "active": True, "query": "paint", "phase": "PAINT_FINISH", "category": "finishing",
+    }
+    assert view[prefix + "_items"] == [item]
+    assert [call.kwargs["cursor"] for call in listing.await_args_list[-2:]] == [None, "later"]
+    assert listing.await_args.kwargs.get("include_classification", False) is (not master)
+    await act(prefix + "_pick0")
+    await act(prefix + "_return")
+    assert c.data[handler.VIEW]["type_filters"] == view["type_filters"]
+    assert c.data[handler.VIEW][prefix + "_items"] == [item]
+    await act("typefilter_phase")
+    await act("typefilter_cancel")
+    assert c.data[handler.VIEW]["type_filters"] == view["type_filters"]
+    await act("typefilter_category")
+    await act("typefilter_category_all")
+    assert "category" not in c.data[handler.VIEW]["type_filters"]
+    assert c.data[handler.VIEW]["type_filters"]["phase"] == "PAINT_FINISH"
+    await act("typefilter_phase")
+    await act("typefilter_code")
+    invalid = await enter("not a phase")
+    invalid.answer.assert_awaited_once()
+    assert c.data[handler.VIEW]["phase"] == "type_search_input"
+    await enter("demolition")
+    assert c.data[handler.VIEW][prefix + "_items"] == [other_phase]
+    await act("typefilter_phase")
+    await act("typefilter_phase_all")
+    assert c.data[handler.VIEW]["type_filters"] == {"active": True, "query": "paint"}
+    await act("typefilter_reset")
+    assert c.data[handler.VIEW]["type_filters"] == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", [None, "missing", "foreign"])
+async def test_con039b_org_catalog_classification_contract(fault):
+    session = PlatformApiClientSession(uuid4(), uuid4(), SecretStr("test"))
+    work, version = uuid4(), uuid4()
+    row = {
+        "work_type": {
+            "id": str(work), "active": True, "code": "PAINT",
+            "source_master_work_type_id": None, "row_version": 1,
+        },
+        "latest_version": {
+            "version_id": str(version), "version": 2, "name": "Painting",
+            "status": "PUBLISHED", "published_at": "2026-01-01T00:00:00Z",
+        },
+    }
+    values = {"category_code": "FINISHING", "survey_phase_code": "PAINT_FINISH"}
+    meta = {"pagination": {"next_cursor": None}}
+    if fault != "missing":
+        meta["classifications"] = {str(uuid4() if fault == "foreign" else version): values}
+    request = AsyncMock(return_value=NS(data=[row], meta=meta, request_id="types"))
+    entry = NS(
+        _presentation=AsyncMock(return_value=(session, {"language": "uk"})),
+        api=NS(construction=NS(_request=request)),
+    )
+    api = WorkCatalogBotApi(entry)
+    args = dict(
+        telegram_user_id=123, tenant_id=session.tenant_id, expected_user_id=session.user_id,
+        include_classification=True, published_only=True,
+    )
+    if fault:
+        with pytest.raises(ConstructionApiClientError):
+            await api.list_org_types(**args)
+        return
+    result = await api.list_org_types(**args)
+    assert request.await_args.kwargs["params"]["include_classification"] == "true"
+    assert request.await_args.kwargs["params"]["published_only"] == "true"
+    assert result["items"][0]["category_code"] == "FINISHING"
+    assert result["items"][0]["survey_phase_code"] == "PAINT_FINISH"
+
+
+def test_con039b_custom_phase_and_exact_category():
+    item = {
+        "work_type": {"active": True, "code": "CUSTOM"},
+        "latest_version": {"name": "Custom", "status": "DRAFT"},
+        "survey_phase_code": "CUSTOM_STAGE",
+        "category_code": "FINISHING_EXT",
+    }
+    assert handler.type_matches(
+        item, master=False, filters={"phase": "CUSTOM_STAGE", "category": "finishing_ext"},
+    )
+    assert not handler.type_matches(item, master=False, filters={"category": "FINISHING"})
+    assert not handler.type_matches(item, master=False, filters={"phase": "PAINT_FINISH"})
+
+
+def con039b_conditions():
+    return {
+        "category_code": "FINISHING",
+        "applicable_area_types": ["ROOM", "EXTERIOR"],
+        "applicable_element_types": ["WALL", "SLAB"],
+        "appearance_rule": {"element": "<WALL>"},
+        "structural_risk": "STRUCTURAL",
+        "requires_engineer_rule": True,
+        "requires_design_rule": False,
+        "photo_policy": "REQUIRED",
+    }
+
+
+@pytest.mark.parametrize("language", ["uk", "ru", "en", "pt", "pl", "de", "nl"])
+def test_con039b_conditions_cover_localized_catalog(language):
+    from services.construction.construction_elements import CONSTRUCTION_AREA_ELEMENT_TYPES
+    from ui.construction_work_catalog import work_type_conditions
+
+    version = {
+        **con039b_conditions(), "name": "Test", "version": 1,
+        "survey_phase_code": "PAINT_FINISH",
+        "applicable_area_types": ["ROOM", "PROJECT_GENERAL", "EXTERIOR", "OTHER"],
+        "applicable_element_types": sorted(CONSTRUCTION_AREA_ELEMENT_TYPES),
+    }
+    for risk in ("NONE", "POTENTIAL", "STRUCTURAL"):
+        for photo in ("NONE", "OPTIONAL", "REQUIRED"):
+            version.update(structural_risk=risk, photo_policy=photo)
+            text = work_type_conditions({"version": version, "language": language})
+            assert handler.tr("type_risk_" + risk, language) in text
+            assert handler.question_tr("photo_policy_" + photo, language) in text
+            for code in CONSTRUCTION_AREA_ELEMENT_TYPES:
+                assert handler.tr("element_" + code, language) in text
+
+    version.update(
+        applicable_area_types=[], applicable_element_types=[],
+        appearance_rule=None, requires_engineer_rule=None, requires_design_rule=None,
+    )
+    text = work_type_conditions({"version": version, "language": language})
+    assert text.count(": —") == 5
+
+
+@pytest.mark.asyncio
 async def test_master_catalog_opens_the_exact_version_from_its_current_page(screen, monkeypatch):
     c = screen
     work, version = uuid4(), uuid4()
@@ -769,7 +1098,12 @@ async def test_master_catalog_opens_the_exact_version_from_its_current_page(scre
             "language": "uk", "version": {"name": "Painting", "version": 3, "survey_phase_code": "PAINT_FINISH"},
             "localized_name": "Фарбування стін",
             "localized_parameters": {"P0": "Площа"},
-            "parameters": [{"parameter_code": f"P{i}", "label": f"Parameter {i}"} for i in range(7)],
+            "parameters": [
+                {"id": str(uuid4()), "parameter_code": f"P{i}", "label": f"Parameter {i}",
+                 "source": "MEASURED", "value_type": "NUMBER", "unit_code": None,
+                 "required_rule": True, "show_if": None, "validation_schema": {"minimum": "0"}}
+                for i in range(7)
+            ],
         }),
     )
     monkeypatch.setattr(handler, "WorkCatalogBotApi", lambda service: api)
@@ -798,9 +1132,48 @@ async def test_master_catalog_opens_the_exact_version_from_its_current_page(scre
     assert api.get_master_type.await_args.kwargs["version_id"] == version
     text = c.sent.await_args.kwargs["text"]
     assert "&lt;Фарбування&gt;" in text and "Версія 3" in text and "Parameter 6" not in text
-    assert "Фарбування стін" in text and "Площа" in text and "Parameter 0" not in text
+    assert "Фарбування стін" in text
+    assert c.sent.await_args.kwargs["reply_markup"].inline_keyboard[0][0].text == "Площа"
     await act("master_params_next")
+    assert c.sent.await_args.kwargs["reply_markup"].inline_keyboard[0][0].text == "Parameter 6"
+    details = api.get_master_type.return_value
+    details["version"].update(con039b_conditions())
+    details["version"]["appearance_rule"] = {"test": "<WALL>" + "x" * 1600}
+    markup = c.sent.await_args.kwargs["reply_markup"]
+    assert any(
+        button.callback_data == handler.cb(c.data[handler.VIEW], "fact_info")
+        for row in markup.inline_keyboard for button in row
+    )
+    await act("fact_info")
+    text = c.sent.await_args.kwargs["text"]
+    assert "Фарбування стін" in text and "Версія 3" in text
+    assert "Приміщення" in text and "Стіна" in text and "Плита перекриття" in text
+    assert "Конструктивна робота" in text and "Обов’язкове" in text
+    assert "Потрібен інженер: Так" in text and "Потрібен проєкт: Ні" in text
+    assert "<WALL>" in text and "&lt;WALL&gt;" not in text
+    assert "1/2" in text
+    await act("fact_next")
+    assert "2/2" in c.sent.await_args.kwargs["text"]
+    await act("fact_prev")
+    assert c.sent.await_args.kwargs["text"] == text
+    await act("fact_back")
+    assert c.data[handler.VIEW]["master_offset"] == handler.PAGE_SIZE
+    assert api.get_master_type.await_args.kwargs["version_id"] == version
+    await act("fact_0")
     assert "Parameter 6" in c.sent.await_args.kwargs["text"]
+    assert "≥ 0" in c.sent.await_args.kwargs["text"]
+    await act("fact_back")
+    details["parameters"][6].update(
+        label="Площа <стіни> & стелі",
+        validation_schema={"exclusiveMinimum": 0, "exclusiveMaximum": 20},
+    )
+    await act("fact_0")
+    detail = c.sent.await_args.kwargs["text"]
+    assert "Площа <стіни> & стелі" in detail
+    assert "> 0 · < 20" in detail
+    assert all(entity not in detail for entity in ("&gt;", "&lt;", "&amp;"))
+    await act("fact_back")
+    assert c.data[handler.VIEW]["master_offset"] == handler.PAGE_SIZE
     assert api.get_master_type.await_args.kwargs["version_id"] == version
     markup = c.sent.await_args.kwargs["reply_markup"]
     assert all(":master_settings:" not in (button.callback_data or "")
@@ -860,12 +1233,20 @@ async def test_org_work_type_screen_opens_the_displayed_version(screen, monkeypa
         list_org_types=AsyncMock(return_value={
             "language": "uk", "next_cursor": None, "items": [{
                 "work_type": {"id": str(work)},
+                "localized_name": "Власна робота" if status == "PUBLISHED" else None,
                 "latest_version": {"version_id": str(version), "name": "Own work", "status": status},
             }],
         }),
         get_org_type=AsyncMock(return_value={
-            "language": "uk", "work_type": {"active": True}, "parameters": [{"label": "<Площа>"}],
-            "version": {"name": "Own work", "version": 2, "status": status, "survey_phase_code": "PAINT_FINISH"},
+            "language": "uk", "work_type": {"active": True},
+            "parameters": [{
+                "id": str(uuid4()), "parameter_code": "AREA", "label": "<Площа>",
+                "value_type": "NUMBER", "source": "DERIVED", "unit_code": "M2",
+                "required_rule": True, "show_if": None, "validation_schema": {"exclusiveMinimum": "0"},
+            }],
+            "localized_name": "Власна робота" if status == "PUBLISHED" else None,
+            "localized_parameters": {"AREA": "Площа стіни"} if status == "PUBLISHED" else {},
+            "version": {"name": "Own work", "version": 2, "row_version": 1, "status": status, "survey_phase_code": "PAINT_FINISH"},
         }),
     )
     monkeypatch.setattr(handler, "WorkCatalogBotApi", lambda service: api)
@@ -880,16 +1261,43 @@ async def test_org_work_type_screen_opens_the_displayed_version(screen, monkeypa
         await handler.catalog_callback(c.callback, c.state)
 
     await act("orgtype_open")
+    label = "Власна робота" if status == "PUBLISHED" else "Own work"
+    assert label in c.sent.await_args.kwargs["reply_markup"].inline_keyboard[0][0].text
     await act("orgtype_pick0")
     args = api.get_org_type.await_args.kwargs
     assert (args["work_type_id"], args["version_id"], args["status"]) == (work, version, status)
     text = c.sent.await_args.kwargs["text"]
-    assert "&lt;Площа&gt;" in text and "Версія 2" in text
+    assert label in text and "Версія 2" in text
+    expected = "Площа стіни" if status == "PUBLISHED" else "<Площа>"
+    assert c.sent.await_args.kwargs["reply_markup"].inline_keyboard[0][0].text == expected
+    api.get_org_type.return_value["version"].update(con039b_conditions())
+    await act("fact_info")
+    detail = c.sent.await_args.kwargs["text"]
+    assert label in detail and "Версія 2" in detail
+    assert "Умови застосування" in detail and "<WALL>" in detail
+    markup = c.sent.await_args.kwargs["reply_markup"]
+    assert not any(
+        ":fact_edit:" in (button.callback_data or "")
+        for row in markup.inline_keyboard for button in row
+    )
+    await act("fact_edit")
+    assert c.data[handler.VIEW]["phase"] == "fact_detail"
+    await act("fact_back")
+    assert c.data[handler.VIEW]["phase"] == "orgtype_card"
+    args = api.get_org_type.await_args.kwargs
+    assert (args["work_type_id"], args["version_id"], args["status"]) == (work, version, status)
+    api.catalog_units = AsyncMock(return_value=[{"code": "M2", "symbol": "м²", "label": "Площа"}])
+    await act("fact_0")
+    detail = c.sent.await_args.kwargs["text"]
+    assert "м²" in detail and "Обчислюється" in detail and "> 0" in detail
+    assert "&gt;" not in detail and "&lt;" not in detail
+    assert ("Площа стіни" if status == "PUBLISHED" else "<Площа>") in detail
+    await act("fact_back")
+    assert c.data[handler.VIEW]["phase"] == "orgtype_card"
     assert ("Чернетка" if status == "DRAFT" else "Опубліковано") in text
     markup = c.sent.await_args.kwargs["reply_markup"]
     actions = {button.callback_data for row in markup.inline_keyboard for button in row}
-    assert all(":orgadd_" not in (action or "") and ":orgparam_" not in (action or "")
-               for action in actions)
+    assert any(":fact_add:" in (action or "") for action in actions) == (status == "DRAFT")
     assert any(":orgedit_open:" in (action or "") for action in actions) == (status == "DRAFT")
 
 
@@ -926,7 +1334,151 @@ async def test_org_work_type_client_uses_the_exact_status_route(status, section)
     assert result["version"]["id"] == str(version) and result["version"]["status"] == status
     request.assert_awaited_once_with(
         "GET", f"construction/settings/organization-work-types/{work}/{section}/{version}", session=session,
+        **({"params": {"include_translations": "true"}} if status == "PUBLISHED" else {}),
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["save", "retry", "duplicate", "cancel"])
+async def test_con039b_create_own_type_from_scratch(screen, monkeypatch, case):
+    from api.routes.construction_organization_work_types import OrganizationWorkTypeCreateRequest
+
+    c = screen
+    created, version = uuid4(), uuid4()
+    receipt = {
+        "language": "uk", "work_type_id": str(created),
+        "version_id": str(version), "status": "DRAFT",
+    }
+    api = NS(
+        read=AsyncMock(return_value=c.result),
+        org_type_seed=AsyncMock(),
+        create_org_type=AsyncMock(return_value=receipt),
+        get_org_type=AsyncMock(return_value={
+            "language": "uk", "work_type": {"id": str(created), "active": True},
+            "version": {
+                "version": 1, "status": "DRAFT", "name": "Монтаж <панелей>",
+                "survey_phase_code": "PAINT_FINISH",
+            },
+            "parameters": [],
+        }),
+    )
+    if case in ("retry", "duplicate"):
+        api.create_org_type.side_effect = [
+            ConstructionApiClientError(
+                status_code=503 if case == "retry" else 409,
+                code="service_unavailable" if case == "retry" else "WORK_TYPE_CODE_CONFLICT",
+            ),
+            receipt,
+        ]
+    monkeypatch.setattr(handler, "WorkCatalogBotApi", lambda service: api)
+    monkeypatch.setattr(handler, "construction_bot_api_entry", shell.construction_bot_api_entry)
+    monkeypatch.setattr(handler, "edit_or_replace_menu_message", c.sent)
+    await shell.settings_callback(c.callback, c.state)
+    await click(c, "worktypes")
+
+    current_markup = c.sent.await_args.kwargs["reply_markup"]
+
+    async def act(action):
+        nonlocal current_markup
+        c.callback.data = handler.cb(c.data[handler.VIEW], action)
+        await handler.catalog_callback(c.callback, c.state)
+        current_markup = c.sent.await_args.kwargs["reply_markup"]
+
+    async def enter(value):
+        nonlocal current_markup
+        message = NS(
+            from_user=c.callback.from_user, chat=c.callback.message.chat, text=value,
+            answer=AsyncMock(return_value=NS(message_id=10)),
+        )
+        await handler.catalog_text_message(message, c.state)
+        message.answer.assert_awaited_once()
+        markup = message.answer.await_args.kwargs.get("reply_markup")
+        if markup is not None:
+            current_markup = markup
+        return message
+
+    def actions():
+        view = c.data[handler.VIEW]
+        result = []
+        for row in current_markup.inline_keyboard:
+            for button in row:
+                data = button.callback_data or ""
+                if data.startswith(handler.PREFIX):
+                    action = data.split(":")[1]
+                    assert data == handler.cb(view, action)
+                    result.append(action)
+        return result
+
+    assert "orgcopy_new" in actions()
+    await act("orgcopy_new")
+    await enter("OWN_PANEL")
+    assert c.data[handler.VIEW]["phase"] == "orgcopy_language"
+    assert "orgcopy_pick0" in actions()
+    await act("orgcopy_pick0")
+    await enter("Монтаж <панелей>")
+    assert c.data[handler.VIEW]["phase"] == "orgcopy_category"
+    invalid = await enter("   ")
+    invalid.answer.assert_awaited_once()
+    assert c.data[handler.VIEW]["phase"] == "orgcopy_category"
+    await enter("FINISHING")
+    assert c.data[handler.VIEW]["phase"] == "orgcopy_phase"
+    assert "orgcopy_pick0" in actions()
+    assert "orgcopy_cancel" in actions()
+    if case == "cancel":
+        await act("orgcopy_cancel")
+        assert c.data[handler.VIEW]["phase"] == "types_home"
+        api.create_org_type.assert_not_awaited()
+        return
+
+    index = handler.PHASES.index("PAINT_FINISH")
+    for _ in range(index // handler.PAGE_SIZE):
+        assert "orgcopy_next" in actions()
+        await act("orgcopy_next")
+    selected = f"orgcopy_pick{index % handler.PAGE_SIZE}"
+    assert selected in actions()
+    await act(selected)
+    assert "orgcopy_on" in actions()
+    await act("orgcopy_on")
+    assert c.data[handler.VIEW]["phase"] == "orgcopy_review"
+    text = c.sent.await_args.kwargs["text"]
+    assert "Монтаж &lt;панелей&gt;" in text
+    assert "FINISHING" in text and "Українська" in text
+    assert handler.phase_text("PAINT_FINISH", "uk") in text
+    api.org_type_seed.assert_not_awaited()
+    api.create_org_type.assert_not_awaited()
+    await act("orgcopy_save")
+    if case == "retry":
+        assert c.data[handler.VIEW]["phase"] == "orgcopy_review"
+        await act("orgcopy_save")
+        assert api.create_org_type.await_args_list[0] == api.create_org_type.await_args_list[1]
+    elif case == "duplicate":
+        assert "orgcopy_recode" in actions()
+        await act("orgcopy_recode")
+        await enter("OWN_PANEL_2")
+        assert c.data[handler.VIEW]["phase"] == "orgcopy_review"
+        assert "orgcopy_save" in actions()
+        await act("orgcopy_save")
+        first, second = api.create_org_type.await_args_list
+        assert first.kwargs["key"] != second.kwargs["key"]
+        assert first.kwargs["payload"]["version"] == second.kwargs["payload"]["version"]
+
+    args = api.create_org_type.await_args.kwargs
+    body = OrganizationWorkTypeCreateRequest.model_validate(args["payload"])
+    assert body.source_master_work_type_id is None
+    assert body.code == ("OWN_PANEL_2" if case == "duplicate" else "OWN_PANEL")
+    assert body.active and body.parameters == []
+    assert body.version.name == "Монтаж <панелей>"
+    assert body.version.source_language == "uk"
+    assert body.version.category_code == "FINISHING"
+    assert body.version.survey_phase_code == "PAINT_FINISH"
+    assert c.data[handler.VIEW]["phase"] == "orgcopy_done"
+    count = api.create_org_type.await_count
+    await handler.catalog_callback(c.callback, c.state)
+    assert api.create_org_type.await_count == count
+    await act("orgcopy_open")
+    assert api.get_org_type.await_args.kwargs["version_id"] == version
+    assert c.data[handler.VIEW]["phase"] == "orgtype_card"
+    assert "fact_add" in actions()
 
 
 @pytest.mark.asyncio
@@ -1139,7 +1691,8 @@ async def test_org_definition_uses_sparse_patch_on_the_exact_reviewed_draft():
 
 
 @pytest.mark.asyncio
-async def test_commercial_mapping_creation_is_version_bound_and_retries_same_post(screen, monkeypatch):
+@pytest.mark.parametrize("dated", [False, True])
+async def test_commercial_mapping_creation_is_version_bound_and_retries_same_post(screen, monkeypatch, dated):
     from services.construction.construction_work_type_commercial_mapping_bot_api import (
         CommercialMappingBotApi, PATH,
     )
@@ -1153,6 +1706,8 @@ async def test_commercial_mapping_creation_is_version_bound_and_retries_same_pos
         "work_type_source": "MASTER", "work_type_version_id": version_id,
         "organization_work_item_id": target_id, "active": True, "valid_from": None, "valid_until": None,
     }
+    if dated:
+        body.update(valid_from="2026-12-01T08:00:00Z", valid_until="2026-12-15T08:00:00Z")
     transport = AsyncMock(side_effect=[
         NS(data=[], meta={"pagination": {"next_after_id": None}}, request_id="local"),
         ConstructionApiClientError(status_code=504, code="timeout"),
@@ -1192,6 +1747,28 @@ async def test_commercial_mapping_creation_is_version_bound_and_retries_same_pos
     await act("map_create")
     await act("map_target0")
     await act("map_active")
+    if dated:
+        message = NS(
+            from_user=c.callback.from_user, chat=c.callback.message.chat,
+            text="2026-12-01T09:00:00+01:00", answer=AsyncMock(return_value=NS(message_id=11)),
+        )
+        await act("map_valid_from")
+        await handler.catalog_text_message(message, c.state)
+        assert c.data[handler.VIEW]["mapping_body"]["valid_from"] == body["valid_from"]
+        await act("map_valid_until")
+        await handler.catalog_text_message(message, c.state)
+        assert c.data[handler.VIEW]["phase"] == "mapping_date"
+        assert c.data[handler.VIEW]["mapping_body"]["valid_until"] is None
+        await act("map_new_review")
+        await act("map_valid_from")
+        await act("map_clear_date")
+        assert c.data[handler.VIEW]["mapping_body"]["valid_from"] is None
+        await act("map_valid_from")
+        await handler.catalog_text_message(message, c.state)
+        await act("map_valid_until")
+        message.text = "2026-12-15T09:00:00+01:00"
+        await handler.catalog_text_message(message, c.state)
+        assert c.data[handler.VIEW]["mapping_body"] == body
     assert c.data[handler.VIEW]["phase"] == "mapping_review"
     assert transport.await_count == 1
     await act("map_save")
@@ -1340,3 +1917,403 @@ async def test_master_preferences_review_and_organization_patch(screen, monkeypa
     assert "Відкрийте тип роботи зі списку знову" in c.sent.await_args.kwargs["text"]
 
 # CON_039F_TELEGRAM_MASTER_PREFERENCES_V1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("master", [True, False])
+@pytest.mark.parametrize("fault", [None, "version", "language", "parameter"])
+async def test_con039b_translation_scope(master, fault):
+    from services.construction.construction_work_catalog_bot_api import localized_type
+    from handlers.construction.construction_template_draft_binding import choices_for
+
+    session = PlatformApiClientSession(uuid4(), uuid4(), SecretStr("test"))
+    work, version = uuid4(), uuid4()
+    row = {"version_id": str(version), "version": 2, "name": "Painting"}
+    if master:
+        row.update(work_type_id=str(work), code="PAINT", category_code="FINISHING",
+                   survey_phase_code="PAINT_FINISH", source_language="en",
+                   settings={"enabled": True})
+    else:
+        row.update(status="PUBLISHED", published_at="2026-01-01T00:00:00Z")
+        row = {"work_type": {"id": str(work), "active": True, "code": "PAINT",
+                             "source_master_work_type_id": None, "row_version": 1},
+               "latest_version": row}
+    key = uuid4() if fault == "version" else version
+    request = AsyncMock(return_value=NS(
+        data=[row], meta={"pagination": {"next_cursor": None},
+                          "localized_names": {str(key): "Malowanie"}}, request_id="types",
+    ))
+    entry = NS(_presentation=AsyncMock(return_value=(session, {"language": "pl"})),
+               api=NS(construction=NS(_request=request)))
+    api = WorkCatalogBotApi(entry)
+    load = api.list_master_types if master else api.list_org_types
+    args = dict(telegram_user_id=123, tenant_id=session.tenant_id, expected_user_id=session.user_id)
+    if fault == "version":
+        with pytest.raises(ConstructionApiClientError):
+            await load(**args)
+        return
+    result = await load(**args)
+    assert request.await_args.kwargs["params"]["include_translations"] == "true"
+    assert choices_for(result, "MASTER" if master else "ORGANIZATION")[0]["label"] == "Malowanie"
+    meta = {"localized": {"language": "pt" if fault == "language" else "pl",
+                          "name": "Malowanie", "parameters": {"AREA": "Powierzchnia"}}}
+    params = [NS(parameter_code="OTHER" if fault == "parameter" else "AREA")]
+    if fault:
+        with pytest.raises(ValueError):
+            localized_type(meta, "pl", params, master=master)
+    else:
+        assert localized_type(meta, "pl", params, master=master)["localized_parameters"] == {
+            "AREA": "Powierzchnia",
+        }
+
+
+def test_con039c_conditional_parameter_contract():
+    from ui.construction_work_catalog import fact_text
+
+    flag = {"parameter_code": "DRAIN", "label": "Drain"}
+    param = {
+        "parameter_code": "DEPTH", "label": "Depth", "value_type": "NUMBER",
+        "source": "MEASURED", "unit_code": "MM",
+        "show_if": {"question_code": "DRAIN", "operator": "EQ", "value": True},
+        "required_rule": {"all": [
+            {"question_code": "DRAIN", "operator": "IS_SET"},
+            {"question_code": "DRAIN", "operator": "NE", "value": False},
+        ]},
+        "validation_schema": {"minimum": "0.125", "exclusiveMaximum": "30"},
+    }
+    result = {
+        "language": "uk", "version": {"name": "Floor", "version": 2},
+        "parameters": [flag, param], "localized_parameters": {"DRAIN": "Злив", "DEPTH": "Глибина"},
+    }
+    text = fact_text(result, param, "мм")
+    assert "Злив = Так" in text and "Злив ≠ Ні" in text
+    assert "Глибина" in text and "≥ 0.125" in text and "< 30" in text
+    assert "DRAIN" not in text and "DEPTH" not in text
+    assert "Вимірюється" in text and "мм" in text and "Версія 2" in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("create", [True, False])
+async def test_con039c_draft_parameter_review_retry(screen, monkeypatch, create):
+    c = screen
+    work, version, fact = uuid4(), uuid4(), uuid4()
+    item = {"work_type": {"id": str(work)}, "latest_version": {
+        "version_id": str(version), "name": "Own", "status": "DRAFT",
+    }}
+    param = {
+        "id": str(fact), "parameter_code": "AREA", "label": "Area", "value_type": "NUMBER",
+        "source": "DERIVED", "unit_code": "M2", "required_rule": True, "show_if": None,
+        "validation_schema": {"exclusiveMinimum": "0"}, "sort_order": 10,
+    }
+    draft = {
+        "language": "uk", "work_type": {"active": True}, "parameters": [param],
+        "version": {"id": str(version), "name": "Own", "source_language": "uk", "version": 2,
+                    "status": "DRAFT", "row_version": 7, "survey_phase_code": "PAINT_FINISH"},
+    }
+    api = NS(
+        list_org_types=AsyncMock(return_value={"language": "uk", "next_cursor": None, "items": [item]}),
+        get_org_type=AsyncMock(return_value=draft),
+        catalog_units=AsyncMock(return_value=[{"code": "M2", "symbol": "м²", "label": "Площа"}]),
+        save_org_parameter=AsyncMock(side_effect=[TimeoutError(), {}]),
+    )
+    monkeypatch.setattr(handler, "WorkCatalogBotApi", lambda service: api)
+    monkeypatch.setattr(handler, "construction_bot_api_entry", shell.construction_bot_api_entry)
+    monkeypatch.setattr(handler, "edit_or_replace_menu_message", c.sent)
+    await shell.settings_callback(c.callback, c.state)
+    await click(c, "worktypes")
+
+    async def act(action):
+        c.callback.data = handler.cb(c.data[handler.VIEW], action)
+        await handler.catalog_callback(c.callback, c.state)
+
+    await act("orgtype_open")
+    await act("orgtype_pick0")
+    if create:
+        await act("fact_add")
+    else:
+        await act("fact_0")
+        await act("fact_edit")
+        await act("fact_name")
+    message = NS(from_user=c.callback.from_user, chat=c.callback.message.chat, text="Площа стіни",
+                 answer=AsyncMock(return_value=NS(message_id=10)))
+    await handler.catalog_text_message(message, c.state)
+    assert c.data[handler.VIEW]["phase"] == "fact_form"
+    await act("fact_source")
+    await act("fact_pick0")
+    await act("fact_unit")
+    await act("fact_pick1")
+    await act("fact_required")
+    await act("fact_pick1")
+    if create:
+        await act("fact_when")
+        message.text = '{"question_code":"AREA","operator":"IS_SET"}'
+        await handler.catalog_text_message(message, c.state)
+        assert c.data[handler.VIEW]["fact_value"]["show_if"]["question_code"] == "AREA"
+        await act("fact_required_if")
+        message.text = '{"question_code":"AREA","operator":"NE","value":"0"}'
+        await handler.catalog_text_message(message, c.state)
+        assert c.data[handler.VIEW]["fact_value"]["required_rule"]["operator"] == "NE"
+        await act("fact_required")
+        await act("fact_pick1")
+        await act("fact_schema")
+        message.text = '{"minimum": 9, "maximum": 2}'
+        await handler.catalog_text_message(message, c.state)
+        assert c.data[handler.VIEW]["phase"] == "fact_rule"
+        assert c.data[handler.VIEW]["fact_value"]["validation_schema"] == {}
+        message.text = '{"exclusiveMinimum":"0.25"}'
+        await handler.catalog_text_message(message, c.state)
+        assert c.data[handler.VIEW]["phase"] == "fact_form"
+    expected_limit = "> 0.25" if create else "> 0"
+    form_text = message.answer.await_args.args[0] if create else c.sent.await_args.kwargs["text"]
+    assert expected_limit in form_text and "&gt;" not in form_text
+    await act("fact_review")
+    assert c.data[handler.VIEW]["phase"] == "fact_review"
+    review_text = c.sent.await_args.kwargs["text"]
+    assert expected_limit in review_text and "&gt;" not in review_text
+    api.save_org_parameter.assert_not_awaited()
+    await act("fact_save")
+    assert c.data[handler.VIEW]["phase"] == "fact_review"
+    retry_text = c.sent.await_args.kwargs["text"]
+    assert expected_limit in retry_text and "&gt;" not in retry_text
+    await act("fact_save")
+    assert api.save_org_parameter.await_count == 2
+    args = api.save_org_parameter.await_args.kwargs
+    assert args == api.save_org_parameter.await_args_list[0].kwargs
+    assert args["work_type_id"] == work and args["version_id"] == version
+    assert args["parameter_id"] == (None if create else fact)
+    assert args["expected_row_version"] == 7
+    assert args["definition"]["label"] == "Площа стіни"
+    assert args["definition"]["source"] == "MEASURED"
+    assert args["definition"]["unit_code"] == "M2"
+    assert args["definition"]["required_rule"] is False
+    if create:
+        assert args["definition"]["show_if"] == {"question_code": "AREA", "operator": "IS_SET"}
+        assert args["definition"]["validation_schema"] == {"exclusiveMinimum": "0.25"}
+    if not create:
+        assert args["definition"]["validation_schema"] == param["validation_schema"]
+        assert args["definition"]["parameter_code"] == "AREA"
+    assert c.data[handler.VIEW]["phase"] == "orgtype_card"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("create", [True, False])
+async def test_con039c_parameter_endpoint(create):
+    session = PlatformApiClientSession(uuid4(), uuid4(), SecretStr("test"))
+    work, version, fact, key = uuid4(), uuid4(), uuid4(), uuid4()
+    definition = {
+        "parameter_code": "AREA", "label": "Area", "value_type": "NUMBER",
+        "source": "DERIVED", "unit_code": "M2", "required_rule": True, "show_if": None,
+        "validation_schema": {"exclusiveMinimum": "0"}, "sort_order": 10,
+    }
+    data = {"work_type_id": str(work), "version_id": str(version), "row_version": 8,
+            "parameter": {**definition, "id": str(fact)}, "created": create, "changed": True}
+    request = AsyncMock(return_value=NS(data=data, meta={}, request_id="parameter"))
+    entry = NS(_presentation=AsyncMock(return_value=(session, {"language": "uk"})),
+               api=NS(construction=NS(_request=request)))
+    api = WorkCatalogBotApi(entry)
+    args = dict(work_type_id=work, version_id=version, parameter_id=None if create else fact,
+                expected_row_version=7, definition=definition, key=key, telegram_user_id=123,
+                tenant_id=session.tenant_id, expected_user_id=session.user_id)
+    result = await api.save_org_parameter(**args)
+    assert result["row_version"] == 8
+    path = f"construction/settings/organization-work-types/{work}/drafts/{version}/parameters"
+    request.assert_awaited_once_with(
+        "POST" if create else "PUT", path if create else f"{path}/{fact}", session=session,
+        idempotency_key=str(key), json_body={"expected_row_version": 7, "definition": definition},
+    )
+    data["version_id"] = str(uuid4())
+    with pytest.raises(ConstructionApiClientError):
+        await api.save_org_parameter(**args)
+
+
+@pytest.mark.parametrize("change", [
+    {"show_if": {"question_code": "DEPTH", "operator": "IS_SET"}},
+    {"required_rule": {"question_code": "AREA", "operator": "EQ", "value": True}},
+    {"validation_schema": {"pattern": "["}},
+    {"validation_schema": {"minItems": 4, "maxItems": 2}},
+])
+def test_con039c_rejects_invalid_rules(change):
+    from services.construction.construction_onboarding import ConstructionOnboardingValidationError
+    base = {"parameter_code": "AREA", "label": "Area", "value_type": "NUMBER",
+            "source": "MEASURED", "unit_code": "M2", "required_rule": True,
+            "show_if": None, "validation_schema": {}, "sort_order": 10}
+    value = {**base, "parameter_code": "DEPTH", "sort_order": 20, **change}
+    view = {"fact_target": None, "fact_draft": {"parameters": [{**base, "id": str(uuid4())}]}}
+    with pytest.raises((ValueError, ConstructionOnboardingValidationError)):
+        handler.check_fact_rules(view, value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["retry", "reopen", "stale", "invalid", "conflict"])
+async def test_con039c_publication(screen, monkeypatch, case):
+    c = screen
+    work, version = uuid4(), uuid4()
+    item = {"work_type": {"id": str(work)}, "latest_version": {
+        "version_id": str(version), "name": "Own", "status": "DRAFT",
+    }}
+    draft = {
+        "language": "uk", "work_type": {"active": True}, "parameters": [],
+        "version": {"id": str(version), "name": "Own", "version": 2, "status": "DRAFT",
+                    "row_version": 7, "survey_phase_code": "PAINT_FINISH"},
+    }
+    if case == "invalid":
+        draft["parameters"] = [{
+            "id": str(uuid4()), "parameter_code": "AREA", "label": "Area", "value_type": "NUMBER",
+            "source": "MEASURED", "unit_code": "M2", "required_rule": True, "show_if": None,
+            "validation_schema": {"minimum": 9, "maximum": 2}, "sort_order": 10,
+        }]
+    failure = TimeoutError() if case in ("retry", "reopen") else ConstructionApiClientError(
+        status_code=409, code="ROW_VERSION_CONFLICT",
+    )
+    api = NS(
+        list_org_types=AsyncMock(return_value={"language": "uk", "next_cursor": None, "items": [item]}),
+        get_org_type=AsyncMock(return_value=draft),
+        publish_org_type=AsyncMock(side_effect=[failure, {}]),
+    )
+    monkeypatch.setattr(handler, "WorkCatalogBotApi", lambda service: api)
+    monkeypatch.setattr(handler, "construction_bot_api_entry", shell.construction_bot_api_entry)
+    monkeypatch.setattr(handler, "edit_or_replace_menu_message", c.sent)
+    await shell.settings_callback(c.callback, c.state)
+    await click(c, "worktypes")
+
+    async def act(action):
+        c.callback.data = handler.cb(c.data[handler.VIEW], action)
+        await handler.catalog_callback(c.callback, c.state)
+
+    await act("orgtype_open")
+    await act("orgtype_pick0")
+    if case == "stale":
+        api.get_org_type.return_value = {**draft, "version": {**draft["version"], "row_version": 8}}
+    await act("typepub_review")
+    api.publish_org_type.assert_not_awaited()
+    if case in ("stale", "invalid"):
+        assert c.data[handler.VIEW]["phase"] == "orgtype_card"
+        await act("typepub_confirm")
+        api.publish_org_type.assert_not_awaited()
+        return
+    assert c.data[handler.VIEW]["phase"] == "typepub_review"
+    await act("typepub_confirm")
+    if case == "conflict":
+        assert c.data[handler.VIEW]["phase"] == "typepub_blocked"
+        assert not c.data[handler.TYPE_PUBLICATIONS]
+        return
+    assert c.data[handler.VIEW]["phase"] == "typepub_pending"
+    assert c.data[handler.TYPE_PUBLICATIONS]
+    if case == "reopen":
+        await handler.org_type_list(c.callback, c.state, handler.snapshot(c.data), c.data[handler.VIEW], api)
+        assert ":typepub_retry:" in c.sent.await_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+    await act("typepub_retry")
+    assert api.publish_org_type.await_count == 2
+    args = api.publish_org_type.await_args.kwargs
+    assert args == api.publish_org_type.await_args_list[0].kwargs
+    assert (args["work_type_id"], args["version_id"], args["expected_row_version"]) == (work, version, 7)
+    assert c.data[handler.VIEW]["phase"] == "typepub_done"
+    assert not c.data[handler.TYPE_PUBLICATIONS]
+    api.get_org_type.return_value = {**draft, "version": {**draft["version"], "status": "PUBLISHED"}}
+    await act("typepub_open")
+    assert api.get_org_type.await_args.kwargs["status"] == "PUBLISHED"
+    assert api.get_org_type.await_args.kwargs["version_id"] == version
+
+
+@pytest.mark.asyncio
+async def test_con039c_publication_receipt():
+    session = PlatformApiClientSession(uuid4(), uuid4(), SecretStr("test"))
+    work, version, key = uuid4(), uuid4(), uuid4()
+    data = {"work_type_id": str(work), "version_id": str(version), "version": 2, "row_version": 8,
+            "status": "PUBLISHED", "published_at": "2026-01-01T00:00:00Z"}
+    request = AsyncMock(return_value=NS(data=data, meta={}, request_id="publication"))
+    entry = NS(_presentation=AsyncMock(return_value=(session, {"language": "uk"})),
+               api=NS(construction=NS(_request=request)))
+    api = WorkCatalogBotApi(entry)
+    args = dict(work_type_id=work, version_id=version, version=2, expected_row_version=7, key=key,
+                telegram_user_id=123, tenant_id=session.tenant_id, expected_user_id=session.user_id)
+    assert (await api.publish_org_type(**args))["status"] == "PUBLISHED"
+    request.assert_awaited_once_with(
+        "POST", f"construction/settings/organization-work-types/{work}/drafts/{version}/publish",
+        session=session, idempotency_key=str(key), json_body={"expected_row_version": 7},
+    )
+    for field, value in (("version_id", str(uuid4())), ("row_version", 9), ("status", "DRAFT")):
+        request.return_value.data = {**data, field: value}
+        with pytest.raises(ConstructionApiClientError):
+            await api.publish_org_type(**args)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("conflict", [False, True])
+async def test_con039g_revision(screen, monkeypatch, conflict):
+    c = screen
+    work, base, new = uuid4(), uuid4(), uuid4()
+    root = {"id": str(work), "active": True, "row_version": 4}
+    item = {"work_type": root, "latest_version": {
+        "version_id": str(base), "name": "Own", "status": "PUBLISHED",
+    }}
+    version = {"id": str(base), "name": "Own", "version": 2, "status": "PUBLISHED",
+               "row_version": 9, "survey_phase_code": "PAINT_FINISH"}
+    result = {"language": "uk", "work_type": root, "parameters": [], "version": version}
+    error = ConstructionApiClientError(status_code=409, code="ROW_VERSION_CONFLICT") if conflict else TimeoutError()
+    api = NS(
+        list_org_types=AsyncMock(return_value={"language": "uk", "next_cursor": None, "items": [item]}),
+        get_org_type=AsyncMock(return_value=result),
+        create_org_revision=AsyncMock(side_effect=[error, {"version_id": str(new), "version": 5}]),
+        publish_org_type=AsyncMock(),
+    )
+    monkeypatch.setattr(handler, "WorkCatalogBotApi", lambda service: api)
+    monkeypatch.setattr(handler, "construction_bot_api_entry", shell.construction_bot_api_entry)
+    monkeypatch.setattr(handler, "edit_or_replace_menu_message", c.sent)
+    await shell.settings_callback(c.callback, c.state)
+    await click(c, "worktypes")
+
+    async def act(action):
+        c.callback.data = handler.cb(c.data[handler.VIEW], action)
+        await handler.catalog_callback(c.callback, c.state)
+
+    await act("orgtype_open")
+    await act("orgtype_pick0")
+    await act("typepub_revision")
+    assert "Версія 2" in c.sent.await_args.kwargs["text"]
+    api.create_org_revision.assert_not_awaited()
+    await act("typepub_confirm")
+    api.publish_org_type.assert_not_awaited()
+    args = api.create_org_revision.await_args.kwargs
+    assert (args["work_type_id"], args["base_version_id"]) == (work, base)
+    assert args["expected_work_type_row_version"] == 4
+    if conflict:
+        assert c.data[handler.VIEW]["phase"] == "typepub_blocked"
+        assert not c.data[handler.TYPE_PUBLICATIONS]
+        return
+    await act("typepub_retry")
+    assert api.create_org_revision.await_count == 2
+    assert args == api.create_org_revision.await_args.kwargs
+    assert "Версія 5" in c.sent.await_args.kwargs["text"]
+    api.get_org_type.return_value = {
+        **result, "version": {**version, "id": str(new), "status": "DRAFT", "version": 5, "row_version": 1},
+    }
+    await act("typepub_open")
+    assert api.get_org_type.await_args.kwargs["version_id"] == new
+    assert api.get_org_type.await_args.kwargs["status"] == "DRAFT"
+    assert c.data[handler.VIEW]["phase"] == "orgtype_card"
+    assert not c.data[handler.TYPE_PUBLICATIONS]
+
+
+@pytest.mark.asyncio
+async def test_con039g_revision_receipt():
+    session = PlatformApiClientSession(uuid4(), uuid4(), SecretStr("test"))
+    work, base, new, key = uuid4(), uuid4(), uuid4(), uuid4()
+    data = {"work_type_id": str(work), "base_version_id": str(base), "version_id": str(new),
+            "version": 5, "work_type_row_version": 4, "version_row_version": 1, "status": "DRAFT"}
+    request = AsyncMock(return_value=NS(data=data, meta={}, request_id="revision"))
+    entry = NS(_presentation=AsyncMock(return_value=(session, {"language": "uk"})),
+               api=NS(construction=NS(_request=request)))
+    api = WorkCatalogBotApi(entry)
+    args = dict(work_type_id=work, base_version_id=base, base_version=2, expected_work_type_row_version=4,
+                key=key, telegram_user_id=123, tenant_id=session.tenant_id, expected_user_id=session.user_id)
+    assert (await api.create_org_revision(**args))["version_id"] == str(new)
+    request.assert_awaited_once_with(
+        "POST", f"construction/settings/organization-work-types/{work}/drafts", session=session,
+        idempotency_key=str(key), json_body={"base_version_id": str(base), "expected_work_type_row_version": 4},
+    )
+    for field, value in (("base_version_id", str(uuid4())), ("version_id", str(base)),
+                         ("version", 2), ("work_type_row_version", 5), ("status", "PUBLISHED")):
+        request.return_value.data = {**data, field: value}
+        with pytest.raises(ConstructionApiClientError):
+            await api.create_org_revision(**args)

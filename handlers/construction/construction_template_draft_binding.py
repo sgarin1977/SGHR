@@ -36,7 +36,7 @@ def choices_for(result, source):
         ]
     return [
         {"source": source, "id": row["work_type"]["id"], "version_id": row["latest_version"]["version_id"],
-         "version": row["latest_version"]["version"], "label": row["latest_version"]["name"]}
+         "version": row["latest_version"]["version"], "label": row.get("localized_name") or row["latest_version"]["name"]}
         for row in result["items"]
     ]
 

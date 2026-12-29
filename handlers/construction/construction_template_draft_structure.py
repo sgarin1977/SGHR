@@ -103,6 +103,11 @@ async def render(callback, state, saved, view, api, target, *, reload=False):
             + question_detail_text(question, language)
             + (binding_text(question, language) if question.get("work_type_source") else "")
         )
+        if question["work_type_version_policy"] == "PINNED":
+            pinned = await api.pinned_work(
+                question, expected_language=language, **cards.binding(view),
+            )
+            text += "\n" + (escape(pinned) if pinned else tr("pinned_missing", language))
     else:
         items = item["sections"] if target["kind"] == "sections" else section["questions"]
         pages = max(1, (len(items) + PAGE_SIZE - 1) // PAGE_SIZE)
@@ -154,7 +159,18 @@ async def render(callback, state, saved, view, api, target, *, reload=False):
         rows.append([button(next_view, "change_active", "str_active")])
         if target["kind"] == "question":
             rows.append([button(next_view, "change_required", "str_required")])
+            next_view["can_edit_details"] = True
+            rows.append([button(next_view, "details", "detail_open")])
             if not question["is_gate"]:
+                if question["question_type"] in ("SINGLE_CHOICE", "MULTI_CHOICE"):
+                    next_view["can_edit_options"] = True
+                    rows.append([button(next_view, "rule_option", "opt_open")])
+                next_view["question_settings"] = [2]
+                if question["question_type"] in ("NUMBER", "CALCULATED"):
+                    next_view["question_settings"] = [0, 1, 2]
+                    rows.append([button(next_view, "unit", "setting_open", 0)])
+                    rows.append([button(next_view, "formula_type", "setting_open", 1)])
+                rows.append([button(next_view, "photo_policy", "setting_open", 2)])
                 next_view["can_edit_rules"] = True
                 rows.append([button(next_view, "advanced_rules", "rule_open")])
                 rows.append([button(next_view, "edit_condition", "cond_open")])

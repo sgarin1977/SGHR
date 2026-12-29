@@ -1,4 +1,5 @@
 """Data-driven original structure from the existing exact-draft GET."""
+
 from services.construction.construction_template_draft_bot_api import TemplateDraftBotApi
 from services.construction.construction_unit_catalog_bot_api import ConstructionUnitCatalogBotApi
 from services.construction.construction_language_bot_api import problem
@@ -36,6 +37,8 @@ class TemplateDraftStructureBotApi(TemplateDraftBotApi):
                         "formula_type": question["formula_type"],
                         "work_type_source": question["work_type_source"],
                         "work_type_version_policy": question["work_type_version_policy"],
+                        "work_type_id": question["work_type_id"],
+                        "pinned_work_type_version_id": question["pinned_work_type_version_id"],
                         "has_condition": question["show_if"] is not None,
                         "is_gate": index == 0,
                         "option_count": len(question["options"]),

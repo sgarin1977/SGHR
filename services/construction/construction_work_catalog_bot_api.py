@@ -5,7 +5,7 @@ from decimal import Decimal, DecimalException
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict, StrictStr, model_validator
 
 from api.routes.construction_calculation_settings import DecimalText
 from api.routes.construction_organization_work_items import (
@@ -26,6 +26,9 @@ from api.routes.construction_organization_work_types import (
     OrganizationWorkTypeCatalogEnvelope, OrganizationWorkTypeDraftData,
     OrganizationWorkTypeCreateRequest, OrganizationWorkTypeCreatedData,
     OrganizationWorkTypeDefinitionPatchRequest, OrganizationWorkTypeDefinitionEditData,
+    OrganizationWorkTypeRevisionRequest, OrganizationWorkTypeRevisionData,
+    OrganizationWorkTypePublicationRequest, OrganizationWorkTypePublicationData,
+    OrganizationWorkTypeParameterWriteRequest, OrganizationWorkTypeParameterWriteData,
     OrganizationWorkTypeEnvelope, OrganizationWorkTypePublishedData,
     decode_catalog_cursor as decode_org_type_cursor, encode_catalog_cursor as encode_org_type_cursor,
 )
@@ -66,6 +69,33 @@ def cost_plus_sale(cost, markup):
     return calculate_cost_plus_base_price(internal_unit_cost=Decimal(cost), markup_percent=Decimal(markup))
 
 
+class LocalizedWorkType(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    language: StrictStr
+    name: StrictStr | None
+    parameters: dict[str, StrictStr]
+
+
+def localized_type(meta, language, params, *, master=False):
+    if not meta:
+        return {}
+    if master and language == "uk" and set(meta) == {"ukrainian"}:
+        labels = MasterWorkTypeUkrainianFields.model_validate(meta["ukrainian"])
+    elif set(meta) == {"localized"}:
+        labels = LocalizedWorkType.model_validate(meta["localized"])
+        if labels.language != language:
+            raise ValueError("Work type language differs.")
+    else:
+        raise ValueError("Unexpected work type metadata.")
+    if not labels.parameters.keys() <= {row.parameter_code for row in params}:
+        raise ValueError("Work type parameter labels differ.")
+    if (labels.name is not None and not labels.name.strip()) or any(
+        not label.strip() for label in labels.parameters.values()
+    ):
+        raise ValueError("Empty work type translation.")
+    return {"localized_name": labels.name, "localized_parameters": labels.parameters}
+
+
 class WorkPriceCostDetails(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -104,8 +134,7 @@ class WorkCatalogBotApi(ConstructionLanguageBotApi):
         params = {"limit": PAGE_SIZE}
         if cursor is not None:
             params["cursor"] = cursor
-        if context["language"] == "uk":
-            params["include_translations"] = "true"
+        params["include_translations"] = "true"
         result = await self.entry.api.construction._request(
             "GET", MASTER_TYPES_PATH, session=session, params=params,
         )
@@ -114,9 +143,13 @@ class WorkCatalogBotApi(ConstructionLanguageBotApi):
                 "data": result.data, "meta": result.meta, "request_id": result.request_id,
             }, allow_nan=False))
             ids = [item.work_type_id for item in page.data]
-            names = page.meta.ukrainian_names or {}
-            if not names.keys() <= {item.version_id for item in page.data} or (
-                names and context["language"] != "uk"
+            if page.meta.ukrainian_names is not None and (
+                context["language"] != "uk" or page.meta.localized_names is not None
+            ):
+                raise ValueError("Master catalog language differs.")
+            names = page.meta.ukrainian_names or page.meta.localized_names or {}
+            if not names.keys() <= {item.version_id for item in page.data} or any(
+                not name.strip() for name in names.values()
             ):
                 raise ValueError("Master catalog labels differ.")
             following = page.meta.pagination.next_cursor
@@ -178,7 +211,7 @@ class WorkCatalogBotApi(ConstructionLanguageBotApi):
         if any(not isinstance(value, UUID) or not value.int for value in (work_type_id, version_id)):
             raise problem(422, "validation_error")
         session, context = await self.context(**binding)
-        options = {"params": {"include_translations": "true"}} if context["language"] == "uk" else {}
+        options = {"params": {"include_translations": "true"}}
         result = await self.entry.api.construction._request(
             "GET", f"{MASTER_TYPES_PATH}/{work_type_id}/versions/{version_id}", session=session, **options,
         )
@@ -196,20 +229,15 @@ class WorkCatalogBotApi(ConstructionLanguageBotApi):
                 or [item.sort_order for item in params] != sorted(item.sort_order for item in params)
             ):
                 raise ValueError("Work type version differs.")
-            localized = {}
-            if envelope.meta:
-                if context["language"] != "uk" or set(envelope.meta) != {"ukrainian"}:
-                    raise ValueError("Master work type language differs.")
-                labels = MasterWorkTypeUkrainianFields.model_validate(envelope.meta["ukrainian"])
-                if not labels.parameters.keys() <= {item.parameter_code for item in params}:
-                    raise ValueError("Master work type parameter labels differ.")
-                localized = {"localized_name": labels.name, "localized_parameters": labels.parameters}
+            localized = localized_type(envelope.meta, context["language"], params, master=True)
         except (TypeError, ValueError, AttributeError):
             raise problem() from None
         return {**context, **detail.model_dump(mode="json"), **localized}
 
-    async def list_org_types(self, *, cursor=None, published_only=False, **binding):
-        if type(published_only) is not bool:
+    async def list_org_types(
+        self, *, cursor=None, published_only=False, include_classification=False, **binding,
+    ):
+        if type(published_only) is not bool or type(include_classification) is not bool:
             raise problem(422, "validation_error")
         session, context = await self.context(**binding)
         try:
@@ -219,8 +247,11 @@ class WorkCatalogBotApi(ConstructionLanguageBotApi):
         params = {"limit": PAGE_SIZE}
         if cursor is not None:
             params["cursor"] = cursor
+        params["include_translations"] = "true"
         if published_only:
             params["published_only"] = "true"
+        if include_classification:
+            params["include_classification"] = "true"
         result = await self.entry.api.construction._request(
             "GET", ORG_TYPES_PATH, session=session, params=params,
         )
@@ -233,6 +264,21 @@ class WorkCatalogBotApi(ConstructionLanguageBotApi):
                 or item.latest_version.status != "PUBLISHED" for item in page.data
             ):
                 raise ValueError("Published organization work-type scope differs.")
+            names = page.meta.localized_names or {}
+            classifications = page.meta.classifications or {}
+            version_ids = {
+                item.latest_version.version_id for item in page.data if item.latest_version is not None
+            }
+            if include_classification and set(classifications) != version_ids:
+                raise ValueError("Organization work-type classification differs.")
+            if not include_classification and classifications:
+                raise ValueError("Unexpected organization work-type classification.")
+            published_ids = {
+                item.latest_version.version_id for item in page.data
+                if item.latest_version is not None and item.latest_version.status == "PUBLISHED"
+            }
+            if not names.keys() <= published_ids or any(not name.strip() for name in names.values()):
+                raise ValueError("Organization work type translations differ.")
             ids = [item.work_type.id for item in page.data]
             following = page.meta.pagination.next_cursor
             if (
@@ -247,7 +293,17 @@ class WorkCatalogBotApi(ConstructionLanguageBotApi):
             raise problem() from None
         return {
             **context, "next_cursor": following,
-            "items": [item.model_dump(mode="json") for item in page.data],
+            "items": [
+                {
+                    **item.model_dump(mode="json"),
+                    "localized_name": names.get(item.latest_version.version_id) if item.latest_version else None,
+                    **(
+                        classifications[item.latest_version.version_id].model_dump(mode="json")
+                        if include_classification and item.latest_version is not None else {}
+                    ),
+                }
+                for item in page.data
+            ],
         }
 
     async def get_org_type(self, *, work_type_id, version_id, status, **binding):
@@ -261,6 +317,7 @@ class WorkCatalogBotApi(ConstructionLanguageBotApi):
         schema = OrganizationWorkTypeDraftData if status == "DRAFT" else OrganizationWorkTypePublishedData
         result = await self.entry.api.construction._request(
             "GET", f"{ORG_TYPES_PATH}/{work_type_id}/{section}/{version_id}", session=session,
+            **({"params": {"include_translations": "true"}} if status == "PUBLISHED" else {}),
         )
         try:
             envelope = OrganizationWorkTypeEnvelope[schema].model_validate_json(json.dumps({
@@ -269,14 +326,16 @@ class WorkCatalogBotApi(ConstructionLanguageBotApi):
             detail = envelope.data
             params = detail.parameters
             if (
-                envelope.meta != {} or detail.work_type.id != work_type_id or detail.version.id != version_id
+                (status == "DRAFT" and envelope.meta != {})
+                or detail.work_type.id != work_type_id or detail.version.id != version_id
                 or len({item.id for item in params}) != len(params)
                 or len({item.parameter_code for item in params}) != len(params)
             ):
                 raise ValueError("Organization work-type version differs.")
+            localized = localized_type(envelope.meta, context["language"], params)
         except (TypeError, ValueError, AttributeError):
             raise problem() from None
-        return {**context, **detail.model_dump(mode="json")}
+        return {**context, **detail.model_dump(mode="json"), **localized}
 
     async def org_type_seed(self, *, work_type_id, version_id, **binding):
         result = await self.get_master_type(work_type_id=work_type_id, version_id=version_id, **binding)
@@ -316,6 +375,100 @@ class WorkCatalogBotApi(ConstructionLanguageBotApi):
             ):
                 raise ValueError("Organization draft creation receipt differs.")
         except (TypeError, ValueError, AttributeError, KeyError):
+            raise problem() from None
+        return {**context, **receipt.model_dump(mode="json")}
+
+    async def create_org_revision(self, *, work_type_id, base_version_id, base_version,
+                                  expected_work_type_row_version, key, **binding):
+        if any(not isinstance(v, UUID) or not v.int for v in (work_type_id, base_version_id, key)):
+            raise problem(422, "validation_error")
+        if type(base_version) is not int or base_version < 1:
+            raise problem(422, "validation_error")
+        body = OrganizationWorkTypeRevisionRequest(
+            base_version_id=base_version_id, expected_work_type_row_version=expected_work_type_row_version,
+        )
+        session, context = await self.context(**binding)
+        result = await self.entry.api.construction._request(
+            "POST", f"{ORG_TYPES_PATH}/{work_type_id}/drafts",
+            session=session, idempotency_key=str(key), json_body=body.model_dump(mode="json"),
+        )
+        try:
+            envelope = OrganizationWorkTypeEnvelope[OrganizationWorkTypeRevisionData].model_validate_json(
+                json.dumps({"data": result.data, "meta": result.meta, "request_id": result.request_id})
+            )
+            receipt = envelope.data
+            if (
+                envelope.meta or result.data.get("status") != "DRAFT"
+                or (receipt.work_type_id, receipt.base_version_id) != (work_type_id, base_version_id)
+                or not receipt.version_id.int or receipt.version_id in (work_type_id, base_version_id)
+                or receipt.version <= base_version or receipt.work_type_row_version != expected_work_type_row_version
+                or type(result.data.get("version_row_version")) is not int
+            ):
+                raise ValueError("Revision receipt differs.")
+        except (TypeError, ValueError, AttributeError):
+            raise problem() from None
+        return {**context, **receipt.model_dump(mode="json")}
+
+    async def publish_org_type(self, *, work_type_id, version_id, version, expected_row_version, key, **binding):
+        if any(not isinstance(v, UUID) or not v.int for v in (work_type_id, version_id, key)):
+            raise problem(422, "validation_error")
+        if type(version) is not int or version < 1:
+            raise problem(422, "validation_error")
+        body = OrganizationWorkTypePublicationRequest(expected_row_version=expected_row_version)
+        session, context = await self.context(**binding)
+        result = await self.entry.api.construction._request(
+            "POST", f"{ORG_TYPES_PATH}/{work_type_id}/drafts/{version_id}/publish",
+            session=session, idempotency_key=str(key), json_body=body.model_dump(mode="json"),
+        )
+        try:
+            envelope = OrganizationWorkTypeEnvelope[OrganizationWorkTypePublicationData].model_validate_json(
+                json.dumps({"data": result.data, "meta": result.meta, "request_id": result.request_id})
+            )
+            receipt = envelope.data
+            if (
+                envelope.meta or result.data.get("status") != "PUBLISHED"
+                or (receipt.work_type_id, receipt.version_id) != (work_type_id, version_id)
+                or receipt.version != version or receipt.row_version != expected_row_version + 1
+            ):
+                raise ValueError("Publication receipt differs.")
+        except (TypeError, ValueError, AttributeError):
+            raise problem() from None
+        return {**context, **receipt.model_dump(mode="json")}
+
+    async def save_org_parameter(self, *, work_type_id, version_id, parameter_id,
+                                 expected_row_version, definition, key, **binding):
+        identities = (work_type_id, version_id, key) + (() if parameter_id is None else (parameter_id,))
+        if any(not isinstance(value, UUID) or not value.int for value in identities):
+            raise problem(422, "validation_error")
+        try:
+            body = OrganizationWorkTypeParameterWriteRequest(
+                expected_row_version=expected_row_version, definition=definition,
+            )
+        except ValueError:
+            raise problem(422, "validation_error") from None
+        session, context = await self.context(**binding)
+        path = f"{ORG_TYPES_PATH}/{work_type_id}/drafts/{version_id}/parameters"
+        creating = parameter_id is None
+        result = await self.entry.api.construction._request(
+            "POST" if creating else "PUT", path if creating else f"{path}/{parameter_id}",
+            session=session, idempotency_key=str(key), json_body=body.model_dump(mode="json"),
+        )
+        try:
+            envelope = OrganizationWorkTypeEnvelope[OrganizationWorkTypeParameterWriteData].model_validate_json(
+                json.dumps({"data": result.data, "meta": result.meta, "request_id": result.request_id},
+                           allow_nan=False)
+            )
+            receipt = envelope.data
+            if (
+                envelope.meta or receipt.work_type_id != work_type_id or receipt.version_id != version_id
+                or receipt.created != creating or (creating and not receipt.changed)
+                or not receipt.parameter.id.int or (not creating and receipt.parameter.id != parameter_id)
+                or receipt.row_version != expected_row_version + int(receipt.changed)
+                or hash_request_payload(receipt.parameter.model_dump(mode="json", exclude={"id"}))
+                != hash_request_payload(body.definition.model_dump(mode="json"))
+            ):
+                raise ValueError("Parameter receipt differs.")
+        except (ValueError, TypeError, AttributeError):
             raise problem() from None
         return {**context, **receipt.model_dump(mode="json")}
 

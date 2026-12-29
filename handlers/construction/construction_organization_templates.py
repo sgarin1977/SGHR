@@ -13,6 +13,8 @@ from services.construction.construction_bot_api_entry import construction_bot_ap
 from services.construction.construction_organization_templates_bot_api import OrganizationTemplatesBotApi
 from services.construction.construction_language_bot_api import problem
 from ui.construction_organization_templates import tr
+from ui.construction_template_draft_structure import binding_text, question_detail_text, tr as structure_tr
+from ui.construction_unit_catalog import tr as page_tr
 from ui.construction_template_translation import template_heading
 from utils.telegram_cleanup import edit_or_replace_menu_message
 
@@ -39,6 +41,9 @@ STRUCTURE_ACTIONS = (
     "q_options_done", "q_review_page", "q_detail", "q_units", "q_unit_page", "q_unit",
     "cond_open", "cond_src", "cond_sp", "cond_value", "cond_vp", "cond_clear", "cond_back",
     "str_bounds", "str_bound",
+    "setting_open", "setting_pick",
+    "opt_open", "opt_page", "opt_pick", "opt_add",
+    "detail_open", "detail_field",
     "rule_open", "rule_field", "rule_reset", "rule_check", "rule_clear", "rule_page", "rule_back",
     "wb_open", "wb_master", "wb_org", "wb_next", "wb_pick", "wb_current", "wb_pin", "wb_clear", "wb_back",
 )
@@ -115,7 +120,7 @@ async def listing(callback, state, saved, view, api, cursor=None):
     result = await api.list_templates(cursor=cursor, **binding(view))
     view = fresh(view, result, "list")
     view["choices"] = [
-        {name: item[name] for name in ("template_id", "version_id", "content_hash")}
+        {name: item[name] for name in ("template_id", "version_id", "version", "content_hash")}
         for item in result["items"]
     ]
     view["next_cursor"] = result["next_cursor"]
@@ -124,7 +129,7 @@ async def listing(callback, state, saved, view, api, cursor=None):
         text += "\n\n" + tr("empty", view["language"])
     rows = [
         [InlineKeyboardButton(
-            text=("⏸ " if not item["active"] else "") + item["display_title"][:85],
+            text=("⏸ " if not item["active"] else "") + item["display_title"][:74] + f' · v{item["version"]}',
             callback_data=cb(view, "open", index),
         )]
         for index, item in enumerate(result["items"])
@@ -194,9 +199,267 @@ async def card(callback, state, saved, view, api, choice):
         *draft_card_rows(view, data),
         *header_recovery(view, data),
         *publication_recovery(view, data),
+        [button(view, "published_structure", "pubstruct")],
         [button(view, "refresh_version", "refresh")],
         *back_rows(view),
     ])
+
+
+PUBLISHED_PAGE_SIZE = 6
+PUBLISHED_OPTION_PAGE_SIZE = 10
+PUBLISHED_TEXT_LIMIT = 3500
+
+
+def published_option_lines(options, labels, *, start=0):
+    return [
+        f"   {position}. {escape(labels[option['label_key']])}"
+        for position, option in enumerate(options, start + 1)
+    ]
+
+
+def published_text_length(lines):
+    return len("\n".join(lines).encode("utf-16-le")) // 2
+
+
+
+async def published_structure(callback, state, saved, view, api, action, index):
+    phase = view["phase"]
+    option_question = None
+    option_page = 0
+    binding_question = None
+    binding_cursor = None
+    if action == "pubstruct":
+        if phase != "card":
+            return
+        section_index, page = None, 0
+    elif action == "pubsection":
+        if phase != "published_sections" or index not in view["published_indices"]:
+            return
+        section_index, page = index, 0
+    elif action == "pubsections":
+        if phase != "published_questions":
+            return
+        section_index, page = None, view["published_section_page"]
+    elif action == "pubpage":
+        if phase not in ("published_sections", "published_questions"):
+            return
+        section_index, page = view["published_section"], index
+    elif action == "puboptions":
+        if phase != "published_questions" or index not in view.get("published_option_indices", ()):
+            return
+        section_index, page = view["published_section"], view["published_question_page"]
+        option_question = index
+    elif action == "puboptpage":
+        if phase != "published_options":
+            return
+        section_index, page = view["published_section"], view["published_question_page"]
+        option_question, option_page = view["published_option_question"], index
+    elif action == "pubbind":
+        if phase != "published_questions" or index not in view.get("published_binding_indices", ()):
+            return
+        section_index, page = view["published_section"], view["published_question_page"]
+        binding_question = page * PUBLISHED_PAGE_SIZE + index
+    elif action == "pubbindnext":
+        if phase != "published_binding" or not view.get("published_binding_cursor"):
+            return
+        section_index, page = view["published_section"], view["published_question_page"]
+        binding_question = view["published_binding_question"]
+        binding_cursor = view["published_binding_cursor"]
+    elif action == "pubquestions":
+        if phase not in ("published_options", "published_binding"):
+            return
+        section_index, page = view["published_section"], view["published_question_page"]
+    else:
+        return
+
+    choice = view["choice"]
+    result = await api.get_template(
+        version_id=UUID(choice["version_id"]), include_structure=True, **binding(view),
+    )
+    item = result["item"]
+    if any(item[name] != value for name, value in choice.items()):
+        raise problem(409, "SOURCE_CONTEXT_CHANGED")
+    definition = item["definition"]
+    source = item["source_language"]
+    labels = definition["labels"][source]
+    sections = definition["sections"]
+    language = result["language"]
+    next_view = {
+        **fresh(view, result, "published_sections" if section_index is None else "published_questions"),
+        "choice": deepcopy(choice), "published_section": section_index,
+        "published_section_page": page if section_index is None else view["published_section_page"],
+    }
+    lines = [
+        escape(item["title"]),
+        tr("version", language) + " · " + str(item["version"]),
+        structure_tr("original_language", language) + " · " + source,
+    ]
+    rows = []
+    if section_index is None:
+        entries = sections
+        lines.extend(("", tr("sections", language)))
+    else:
+        section = sections[section_index]
+        entries = section["questions"]
+        lines.extend(("", escape(labels[section["label_key"]]), tr("questions", language)))
+
+    if binding_question is not None:
+        if not 0 <= binding_question < len(entries):
+            return
+        question = entries[binding_question]
+        if question.get("work_type_source") not in ("MASTER", "ORGANIZATION"):
+            return
+        resolved = await api.published_work_binding(
+            question, expected_language=language, cursor=binding_cursor, **binding(view),
+        )
+        next_view.update(
+            phase="published_binding", published_question_page=page,
+            published_binding_question=binding_question,
+            published_binding_cursor=resolved["next_cursor"],
+        )
+        lines.extend((
+            "", f"{binding_question + 1}. {escape(labels[question['label_key']])}",
+            binding_text(question, language).strip(),
+        ))
+        if resolved["label"] is not None:
+            lines.append(escape(resolved["label"]))
+        elif resolved["next_cursor"] is not None:
+            lines.append(structure_tr("binding_partial", language))
+            rows.append([InlineKeyboardButton(
+                text=structure_tr("binding_continue", language),
+                callback_data=cb(next_view, "pubbindnext"),
+            )])
+        else:
+            key = "pinned_missing" if question["work_type_version_policy"] == "PINNED" else "binding_unavailable"
+            lines.append(structure_tr(key, language))
+        rows.append([InlineKeyboardButton(
+            text=structure_tr("back_questions", language), callback_data=cb(next_view, "pubquestions"),
+        )])
+        rows.append([button(next_view, "published_card", "pubcard")])
+        await show(callback, state, saved, next_view, "\n".join(lines), rows + back_rows(next_view))
+        return
+
+    if option_question is not None:
+        if not 0 <= option_question < len(entries):
+            return
+        question = entries[option_question]
+        options = question["options"]
+        start = option_page * PUBLISHED_OPTION_PAGE_SIZE
+        if not 0 <= start < len(options):
+            return
+        stop = min(start + PUBLISHED_OPTION_PAGE_SIZE, len(options))
+        pages = (len(options) + PUBLISHED_OPTION_PAGE_SIZE - 1) // PUBLISHED_OPTION_PAGE_SIZE
+        next_view.update(
+            phase="published_options", published_option_question=option_question,
+            published_question_page=page,
+        )
+        lines.extend((
+            "", escape(labels[question["label_key"]]),
+            structure_tr("options", language) + " · " + str(len(options)),
+            f"{option_page + 1}/{pages}",
+        ))
+        lines.extend(published_option_lines(options[start:stop], labels, start=start))
+        paging = []
+        if option_page:
+            paging.append(InlineKeyboardButton(
+                text=page_tr("previous", language),
+                callback_data=cb(next_view, "puboptpage", option_page - 1),
+            ))
+        if stop < len(options):
+            paging.append(InlineKeyboardButton(
+                text=page_tr("next", language),
+                callback_data=cb(next_view, "puboptpage", option_page + 1),
+            ))
+        if paging:
+            rows.append(paging)
+        rows.append([InlineKeyboardButton(
+            text=structure_tr("back_questions", language), callback_data=cb(next_view, "pubquestions"),
+        )])
+        rows.append([button(next_view, "published_card", "pubcard")])
+        await show(callback, state, saved, next_view, "\n".join(lines), rows + back_rows(next_view))
+        return
+
+    start = page * PUBLISHED_PAGE_SIZE
+    if not 0 <= start < len(entries):
+        return
+    stop = min(start + PUBLISHED_PAGE_SIZE, len(entries))
+    pages = (len(entries) + PUBLISHED_PAGE_SIZE - 1) // PUBLISHED_PAGE_SIZE
+    lines.append(f"{page + 1}/{pages}")
+    if section_index is None:
+        next_view["published_indices"] = list(range(start, stop))
+        for pos in range(start, stop):
+            section = sections[pos]
+            title = labels[section["label_key"]]
+            prefix = "⏸ " if not section["active"] else ""
+            rows.append([InlineKeyboardButton(
+                text=f"{prefix}{pos + 1}. {title[:80]}",
+                callback_data=cb(next_view, "pubsection", pos),
+            )])
+    else:
+        next_view["published_question_page"] = page
+        next_view["published_option_indices"] = []
+        next_view["published_binding_indices"] = []
+        option_blocks = []
+        for pos in range(start, stop):
+            question = entries[pos]
+            title = escape(labels[question["label_key"]])
+            prefix = "⏸ " if not question["active"] else ""
+            lines.extend(("", f"{prefix}{pos + 1}. {title}"))
+            lines.append(structure_tr(question["question_type"], language))
+            lines.append(
+                structure_tr("required", language) + " · "
+                + structure_tr("yes" if question["required"] else "no", language)
+            )
+            if question.get("work_type_source"):
+                local_index = pos - start
+                next_view["published_binding_indices"].append(local_index)
+                source = structure_tr("binding_" + question["work_type_source"], language)
+                policy = "binding_PINNED" if question["work_type_version_policy"] == "PINNED" else "binding_current"
+                label = f"{pos + 1}. {source} · {structure_tr(policy, language)}"
+                rows.append([InlineKeyboardButton(
+                    text=label, callback_data=cb(next_view, "pubbind", local_index),
+                )])
+            if question["show_if"] is not None:
+                lines.append(structure_tr("condition", language))
+            if question["options"]:
+                lines.append(structure_tr("options", language) + " · " + str(len(question["options"])))
+                option_blocks.append((len(lines), pos, published_option_lines(question["options"], labels)))
+            details = question_detail_text(question, language)
+            if details:
+                lines.append(details.strip())
+
+        # Reserve space for all question headings before adding any option names.
+        size = published_text_length(lines)
+        inline = []
+        for position, pos, names in option_blocks:
+            extra = published_text_length(names) + 1
+            if size + extra <= PUBLISHED_TEXT_LIMIT:
+                inline.append((position, names))
+                size += extra
+            else:
+                next_view["published_option_indices"].append(pos)
+                rows.append([InlineKeyboardButton(
+                    text=f"{pos + 1}. {structure_tr('rule_option', language)}",
+                    callback_data=cb(next_view, "puboptions", pos),
+                )])
+        for position, names in reversed(inline):
+            lines[position:position] = names
+
+    paging = []
+    if page:
+        paging.append(InlineKeyboardButton(
+            text=page_tr("previous", language), callback_data=cb(next_view, "pubpage", page - 1),
+        ))
+    if stop < len(entries):
+        paging.append(InlineKeyboardButton(
+            text=page_tr("next", language), callback_data=cb(next_view, "pubpage", page + 1),
+        ))
+    if paging:
+        rows.append(paging)
+    if section_index is not None:
+        rows.append([button(next_view, "sections", "pubsections")])
+    rows.append([button(next_view, "published_card", "pubcard")])
+    await show(callback, state, saved, next_view, "\n".join(lines), rows + back_rows(next_view))
 
 
 async def open_templates(callback, state, source, parent, service):
@@ -228,7 +491,7 @@ async def templates_callback(callback, state, bot=None, event_update=None):
         ):
             return
         action, index = parts[1], None
-        if action in ("open", "draftpick", "str_section", "str_question", "rule_field", "wb_pick"):
+        if action in ("open", "draftpick", "str_section", "str_question", "rule_field", "detail_field", "wb_pick", "pubbind"):
             if len(parts) != 4 or parts[3] not in {str(n) for n in range(6)}:
                 return
             index = int(parts[3])
@@ -243,7 +506,7 @@ async def templates_callback(callback, state, bot=None, event_update=None):
             if len(parts) != 4 or parts[3] not in {str(n) for n in range(len(SOURCE_LANGUAGES))}:
                 return
             index = int(parts[3])
-        elif action in ("str_sp", "str_qp", "sec_page", "sec_phase", "q_type", "q_review_page", "q_detail",
+        elif action in ("puboptions", "puboptpage", "pubsection", "pubpage", "setting_open", "setting_pick", "opt_page", "opt_pick", "str_sp", "str_qp", "sec_page", "sec_phase", "q_type", "q_review_page", "q_detail",
                         "q_unit_page", "q_unit", "cond_src", "cond_sp", "cond_value", "cond_vp", "str_bound"):
             if (
                 len(parts) != 4 or not parts[3].isascii()
@@ -252,7 +515,7 @@ async def templates_callback(callback, state, bot=None, event_update=None):
             ):
                 return
             index = int(parts[3])
-        elif len(parts) != 3 or action not in ("list", "next", "refresh", "drafts", "draftnext") + DRAFT_ACTIONS + HEADER_ACTIONS + STRUCTURE_ACTIONS + PUBLISH_ACTIONS + INITIAL_ACTIONS:
+        elif len(parts) != 3 or action not in ("list", "next", "refresh", "drafts", "draftnext", "pubstruct", "pubsections", "pubcard", "pubquestions", "pubbindnext") + DRAFT_ACTIONS + HEADER_ACTIONS + STRUCTURE_ACTIONS + PUBLISH_ACTIONS + INITIAL_ACTIONS:
             return
         if action in ("open", "next") and view.get("phase") != "list":
             return
@@ -297,7 +560,15 @@ async def templates_callback(callback, state, bot=None, event_update=None):
                 return
             async with construction_bot_api_entry(bot=bot, event_update=event_update) as service:
                 api = OrganizationTemplatesBotApi(service)
-                if action == "drafts":
+                if action in (
+                    "pubstruct", "pubsection", "pubpage", "pubsections",
+                    "puboptions", "puboptpage", "pubquestions", "pubbind", "pubbindnext",
+                ):
+                    await published_structure(callback, state, saved, view, api, action, index)
+                elif action == "pubcard":
+                    if view["phase"] in ("published_sections", "published_questions", "published_options", "published_binding"):
+                        await card(callback, state, saved, view, api, deepcopy(view["choice"]))
+                elif action == "drafts":
                     await draft_listing(callback, state, saved, view, api)
                 elif action == "draftnext":
                     position = view.get("next_after_version_id")

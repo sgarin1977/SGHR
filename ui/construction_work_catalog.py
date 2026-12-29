@@ -1,5 +1,6 @@
 """Localized navigation and statuses for the organization work catalog."""
 from collections import Counter
+import json
 from html import escape
 
 from ui.construction_stage2_settings import LANGUAGES, tr as settings_tr
@@ -18,6 +19,24 @@ WORDS = {
     "orgedit_input_name": tuple("Введіть нову назву чернетки.|Введите новое название черновика.|Enter the new draft name.|Introduza o novo nome do rascunho.|Wpisz nową nazwę szkicu.|Geben Sie den neuen Entwurfsnamen ein.|Voer de nieuwe conceptnaam in.".split("|")),
     "orgedit_input_category_code": tuple("Введіть код категорії.|Введите код категории.|Enter the category code.|Introduza o código da categoria.|Wpisz kod kategorii.|Geben Sie den Kategoriecode ein.|Voer de categoriecode in.".split("|")),
     "orgedit_refresh": tuple("Оновити чернетку|Обновить черновик|Refresh draft|Atualizar rascunho|Odśwież szkic|Entwurf aktualisieren|Concept vernieuwen".split("|")),
+    "orgcopy_new": (
+        "Створити власний вид роботи",
+        "Создать собственный вид работы",
+        "Create an organization work type",
+        "Criar um tipo de trabalho da organização",
+        "Utwórz własny typ pracy",
+        "Eigenen Arbeitstyp erstellen",
+        "Eigen werktype maken",
+    ),
+    "orgcopy_new_name": (
+        "Введіть назву виду роботи.",
+        "Введите название вида работы.",
+        "Enter the work type name.",
+        "Introduza o nome do tipo de trabalho.",
+        "Wpisz nazwę typu pracy.",
+        "Geben Sie den Namen des Arbeitstyps ein.",
+        "Voer de naam van het werktype in.",
+    ),
     "orgcopy_start": tuple("Створити власну чернетку на основі цього виду|Создать свой черновик на основе этого вида|Create an organization draft from this type|Criar rascunho a partir deste tipo|Utwórz szkic na podstawie tego typu|Eigenen Entwurf aus diesem Typ erstellen|Maak een eigen concept van dit type".split("|")),
     "orgcopy_code": tuple("Введіть унікальний код нового виду роботи.|Введите уникальный код нового вида работы.|Enter a unique code for the new work type.|Introduza um código único para o novo tipo de trabalho.|Wpisz unikalny kod nowego typu pracy.|Geben Sie einen eindeutigen Code für den neuen Arbeitstyp ein.|Voer een unieke code in voor het nieuwe werktype.".split("|")),
     "orgcopy_name": tuple("Введіть нову назву мовою вихідної версії.|Введите новое название на языке исходной версии.|Enter the new name in the source version's language.|Introduza o novo nome no idioma da versão de origem.|Wpisz nową nazwę w języku wersji źródłowej.|Geben Sie den neuen Namen in der Sprache der Ausgangsversion ein.|Voer de nieuwe naam in de taal van de bronversie in.".split("|")),
@@ -399,6 +418,51 @@ WORDS.update({
 })
 
 
+WORDS.update({
+    "fact_when": ("Умова показу", "Условие показа", "Display condition", "Condição de apresentação",
+        "Warunek wyświetlania", "Anzeigebedingung", "Weergavevoorwaarde"),
+    "fact_required_if": ("Умова обов’язковості", "Условие обязательности", "Required when",
+        "Obrigatório quando", "Warunek obowiązkowości", "Pflichtbedingung", "Verplicht wanneer"),
+    "fact_schema": ("Схема перевірки", "Схема проверки", "Validation schema", "Esquema de validação",
+        "Schemat walidacji", "Prüfschema", "Validatieschema"),
+    "fact_json": ("Надішліть правило у форматі JSON одним повідомленням.",
+        "Отправьте правило в формате JSON одним сообщением.", "Send the JSON rule in one message.",
+        "Envie a regra JSON numa mensagem.", "Wyślij regułę JSON w jednej wiadomości.",
+        "JSON-Regel in einer Nachricht senden.", "Stuur de JSON-regel in één bericht."),
+    "fact_clear": ("Прибрати правило", "Убрать правило", "Remove rule", "Remover regra",
+        "Usuń regułę", "Regel entfernen", "Regel verwijderen"),
+    "fact_prior": ("Попередні параметри", "Предыдущие параметры", "Earlier parameters",
+        "Parâmetros anteriores", "Poprzednie parametry", "Frühere Parameter", "Eerdere parameters"),
+    "fact_add": ("Додати параметр", "Добавить параметр", "Add parameter", "Adicionar parâmetro",
+        "Dodaj parametr", "Parameter hinzufügen", "Parameter toevoegen"),
+    "fact_edit": ("Редагувати параметр", "Редактировать параметр", "Edit parameter", "Editar parâmetro",
+        "Edytuj parametr", "Parameter bearbeiten", "Parameter bewerken"),
+    "fact_label": ("Введіть назву параметра мовою чернетки.", "Введите название параметра на языке черновика.",
+        "Enter the parameter name in the draft language.", "Introduza o nome do parâmetro no idioma do rascunho.",
+        "Wpisz nazwę parametru w języku szkicu.", "Parameternamen in der Entwurfssprache eingeben.",
+        "Voer de parameternaam in de taal van het concept in."),
+    "fact_review": ("Перевірити зміни", "Проверить изменения", "Review changes", "Rever alterações",
+        "Sprawdź zmiany", "Änderungen prüfen", "Wijzigingen controleren"),
+    "fact_invalid": ("Перевірте параметр та залежні умови.", "Проверьте параметр и зависимые условия.",
+        "Check the parameter and dependent conditions.", "Verifique o parâmetro e as condições dependentes.",
+        "Sprawdź parametr i zależne warunki.", "Parameter und abhängige Bedingungen prüfen.",
+        "Controleer de parameter en afhankelijke voorwaarden."),
+    "fact_MEASURED": ("Вимірюється", "Измеряется", "Measured", "Medido", "Mierzony", "Gemessen", "Gemeten"),
+    "fact_DERIVED": ("Обчислюється", "Вычисляется", "Derived", "Calculado", "Wyliczany", "Berechnet", "Berekend"),
+    "fact_PROJECT": ("З об’єкта", "Из объекта", "From project", "Do projeto", "Z projektu", "Aus Projekt", "Uit project"),
+    "fact_USER_CONFIRMATION": ("Підтверджує користувач", "Подтверждает пользователь", "User confirmation",
+        "Confirmação do utilizador", "Potwierdzenie użytkownika", "Nutzerbestätigung", "Gebruikersbevestiging"),
+    "fact_DOCUMENT": ("Документ", "Документ", "Document", "Documento", "Dokument", "Dokument", "Document"),
+    "fact_source": ("Джерело", "Источник", "Source", "Origem", "Źródło", "Quelle", "Bron"),
+    "fact_show": ("Показувати", "Показывать", "Show", "Mostrar", "Pokaż", "Anzeigen", "Tonen"),
+    "fact_always": ("Завжди", "Всегда", "Always", "Sempre", "Zawsze", "Immer", "Altijd"),
+    "fact_check": ("Перевірка", "Проверка", "Validation", "Validação", "Walidacja", "Prüfung", "Controle"),
+    "fact_set": ("є відповідь", "есть ответ", "answered", "respondido", "udzielono odpowiedzi", "beantwortet", "beantwoord"),
+    "fact_all": ("і", "и", "and", "e", "i", "und", "en"),
+    "fact_any": ("або", "или", "or", "ou", "lub", "oder", "of"),
+})
+
+
 def tr(key, language):
     if key in ("pending", "retry"):
         return pricing_tr(key, language)
@@ -406,6 +470,164 @@ def tr(key, language):
         return settings_tr(key, language)
     code = (language or "ru").lower().split("-", 1)[0]
     return WORDS[key][LANGUAGES.index(code if code in LANGUAGES else "ru")]
+
+
+def fact_condition(rule, labels, language):
+    for group in ("all", "any"):
+        if group in rule:
+            joiner = " " + tr("fact_" + group, language) + " "
+            return "(" + joiner.join(fact_condition(child, labels, language) for child in rule[group]) + ")"
+    title = labels[rule["question_code"]]
+    op = rule["operator"]
+    if op == "IS_SET":
+        return title + " · " + tr("fact_set", language)
+    value = rule["value"]
+    if type(value) is bool:
+        value = tr("master_yes" if value else "master_no", language)
+    elif isinstance(value, list):
+        value = ", ".join(tr("master_yes" if v else "master_no", language) if type(v) is bool
+                          else str(v) for v in value)
+    sign = {"EQ": "=", "NE": "≠", "IN": "∈", "CONTAINS": "∋"}[op]
+    return f"{title} {sign} {value}"
+
+
+WORDS.update({
+    key: tuple(labels.split("|"))
+    for key, labels in {
+        "type_search": "Пошук|Поиск|Search|Pesquisar|Szukaj|Suche|Zoeken",
+        "type_search_prompt": "Введіть назву або код виду роботи (до 120 символів).|Введите название или код вида работы (до 120 символов).|Enter a work type name or code (up to 120 characters).|Introduza o nome ou código do tipo de trabalho (até 120 caracteres).|Wpisz nazwę lub kod typu pracy (do 120 znaków).|Geben Sie den Namen oder Code des Arbeitstyps ein (bis zu 120 Zeichen).|Voer de naam of code van het werktype in (maximaal 120 tekens).",
+        "type_filter_all": "Усі|Все|All|Todos|Wszystkie|Alle|Alle",
+        "type_filter_active": "Активні|Активные|Active|Ativos|Aktywne|Aktiv|Actief",
+        "type_filter_inactive": "Неактивні|Неактивные|Inactive|Inativos|Nieaktywne|Inaktiv|Inactief",
+        "type_filter_reset": "Скинути фільтри|Сбросить фильтры|Reset filters|Limpar filtros|Wyczyść filtry|Filter zurücksetzen|Filters wissen",
+        "type_search_more": "Шукати далі|Искать дальше|Continue search|Continuar pesquisa|Szukaj dalej|Weitersuchen|Verder zoeken",
+        "type_search_partial": "На перевірених сторінках збігів немає. Є ще роботи для пошуку.|На проверенных страницах совпадений нет. Есть ещё работы для поиска.|No matches on the pages checked. More work types remain to search.|Sem resultados nas páginas verificadas. Há mais tipos de trabalho para pesquisar.|Brak wyników na sprawdzonych stronach. Pozostały kolejne typy prac do przeszukania.|Keine Treffer auf den geprüften Seiten. Weitere Arbeitstypen können durchsucht werden.|Geen resultaten op de gecontroleerde pagina’s. Er zijn meer werktypen om te doorzoeken.",
+        "type_search_empty": "За цими фільтрами видів робіт не знайдено.|По этим фильтрам виды работ не найдены.|No work types match these filters.|Nenhum tipo de trabalho corresponde aos filtros.|Brak typów prac spełniających te kryteria.|Keine Arbeitstypen entsprechen diesen Filtern.|Geen werktypen voldoen aan deze filters.",
+    }.items()
+})
+
+
+WORDS.update({
+    key: tuple(labels.split("|"))
+    for key, labels in {
+        "type_filter_phase": "Етап|Этап|Phase|Etapa|Etap|Phase|Fase",
+        "type_filter_category": "Категорія|Категория|Category|Categoria|Kategoria|Kategorie|Categorie",
+        "type_filter_any_phase": "Усі етапи|Все этапы|All phases|Todas as etapas|Wszystkie etapy|Alle Phasen|Alle fasen",
+        "type_filter_any_category": "Усі категорії|Все категории|All categories|Todas as categorias|Wszystkie kategorie|Alle Kategorien|Alle categorieën",
+        "type_filter_phase_code": "Ввести код етапу|Ввести код этапа|Enter phase code|Introduzir código da etapa|Wpisz kod etapu|Phasencode eingeben|Fasecode invoeren",
+        "type_filter_phase_prompt": "Введіть код етапу, наприклад PAINT_FINISH.|Введите код этапа, например PAINT_FINISH.|Enter a phase code, for example PAINT_FINISH.|Introduza o código da etapa, por exemplo PAINT_FINISH.|Wpisz kod etapu, np. PAINT_FINISH.|Geben Sie den Phasencode ein, z. B. PAINT_FINISH.|Voer de fasecode in, bijvoorbeeld PAINT_FINISH.",
+        "type_filter_category_prompt": "Введіть точний код категорії, наприклад FINISHING.|Введите точный код категории, например FINISHING.|Enter the exact category code, for example FINISHING.|Introduza o código exato da categoria, por exemplo FINISHING.|Wpisz dokładny kod kategorii, np. FINISHING.|Geben Sie den genauen Kategoriecode ein, z. B. FINISHING.|Voer de exacte categoriecode in, bijvoorbeeld FINISHING.",
+    }.items()
+})
+
+
+WORK_TYPE_CONDITIONS = {
+    "fact_info": "Умови застосування|Условия применения|Applicability|Condições de aplicação|Warunki zastosowania|Anwendungsbedingungen|Toepassingsvoorwaarden",
+    "type_areas": "Області|Области|Areas|Áreas|Obszary|Bereiche|Gebieden",
+    "type_elements": "Елементи|Элементы|Elements|Elementos|Elementy|Elemente|Elementen",
+    "type_appearance": "Умова появи|Условие появления|Appearance condition|Condição de apresentação|Warunek wyświetlania|Anzeigebedingung|Weergavevoorwaarde",
+    "type_risk": "Конструктивний ризик|Конструктивный риск|Structural risk|Risco estrutural|Ryzyko konstrukcyjne|Tragwerksrisiko|Constructierisico",
+    "type_risk_NONE": "Відсутній|Отсутствует|None|Nenhum|Brak|Kein Risiko|Geen",
+    "type_risk_POTENTIAL": "Потенційний|Потенциальный|Potential|Potencial|Potencjalne|Potenziell|Mogelijk",
+    "type_risk_STRUCTURAL": "Конструктивна робота|Конструктивная работа|Structural work|Trabalho estrutural|Prace konstrukcyjne|Tragwerksarbeiten|Constructiewerk",
+    "type_engineer": "Потрібен інженер|Нужен инженер|Engineer required|Engenheiro necessário|Wymagany inżynier|Ingenieur erforderlich|Ingenieur vereist",
+    "type_design": "Потрібен проєкт|Нужен проект|Design required|Projeto necessário|Wymagany projekt|Planung erforderlich|Ontwerp vereist",
+    "element_WALL": "Стіна|Стена|Wall|Parede|Ściana|Wand|Wand",
+    "element_SLAB": "Плита перекриття|Плита перекрытия|Slab|Laje|Płyta stropowa|Deckenplatte|Vloerplaat",
+    "element_CEILING": "Стеля|Потолок|Ceiling|Teto|Sufit|Decke|Plafond",
+    "element_FLOOR": "Підлога|Пол|Floor|Pavimento|Podłoga|Boden|Vloer",
+    "element_WINDOW": "Вікно|Окно|Window|Janela|Okno|Fenster|Raam",
+    "element_DOOR": "Двері|Дверь|Door|Porta|Drzwi|Tür|Deur",
+    "element_NICHE": "Ніша|Ниша|Niche|Nicho|Nisza|Nische|Nis",
+    "element_OPENING": "Проріз|Проём|Opening|Vão|Otwór|Öffnung|Opening",
+    "element_ENGINEERING_POINT": "Інженерна точка|Инженерная точка|Service point|Ponto técnico|Punkt instalacyjny|Installationspunkt|Installatiepunt",
+    "element_LINEAR_ROUTE": "Лінійна траса|Линейная трасса|Linear route|Percurso linear|Trasa liniowa|Leitungsstrecke|Lineair tracé",
+    "element_OTHER": "Інший елемент|Другой элемент|Other element|Outro elemento|Inny element|Anderes Element|Ander element",
+}
+WORDS.update({key: tuple(value.split("|")) for key, value in WORK_TYPE_CONDITIONS.items()})
+
+
+def work_type_rule_text(rule, language):
+    if rule is None:
+        return "—"
+    if type(rule) is bool:
+        return tr("master_yes" if rule else "master_no", language)
+    return json.dumps(rule, ensure_ascii=False, indent=2, allow_nan=False)
+
+
+def work_type_conditions(result):
+    from ui.construction_project_areas import tr as area_tr
+    from ui.construction_template_draft_structure import tr as question_tr
+
+    language = result["language"]
+    version = result["version"]
+    areas = ", ".join(
+        area_tr(code, language) for code in version["applicable_area_types"]
+    ) or "—"
+    elements = ", ".join(
+        tr("element_" + code, language) for code in version["applicable_element_types"]
+    ) or "—"
+    lines = [
+        tr("fact_info", language),
+        "",
+        result.get("localized_name") or version["name"],
+        tr("master_version", language) + " " + str(version["version"]),
+        phase_text(version["survey_phase_code"], language),
+        tr("orgedit_category", language) + ": " + version["category_code"],
+        "",
+        tr("type_areas", language) + ": " + areas,
+        tr("type_elements", language) + ": " + elements,
+        tr("type_risk", language) + ": " + tr("type_risk_" + version["structural_risk"], language),
+        question_tr("photo_policy", language) + ": " + question_tr(
+            "photo_policy_" + version["photo_policy"], language,
+        ),
+    ]
+    for label, field in (
+        ("type_engineer", "requires_engineer_rule"),
+        ("type_design", "requires_design_rule"),
+        ("type_appearance", "appearance_rule"),
+    ):
+        value = work_type_rule_text(version[field], language)
+        lines.append(tr(label, language) + ": " + value)
+    return "\n".join(lines)
+
+
+def fact_text(result, param, unit):
+    from ui.construction_template_draft_structure import tr as question_tr
+
+    language = result["language"]
+    labels = {row["parameter_code"]: row["label"] for row in result["parameters"]}
+    labels.update(result.get("localized_parameters", {}))
+    kind = param["value_type"]
+    type_name = tr("fact_DOCUMENT", language) if kind == "DOCUMENT" else question_tr(kind, language)
+    required = param["required_rule"]
+    if type(required) is bool:
+        required = tr("master_yes" if required else "master_no", language)
+    else:
+        required = fact_condition(required, labels, language)
+    visible = param["show_if"]
+    schema = param["validation_schema"]
+    limits = {"minimum": "≥", "maximum": "≤", "exclusiveMinimum": ">", "exclusiveMaximum": "<"}
+    if isinstance(schema, dict) and schema and set(schema) <= set(limits):
+        check = " · ".join(f"{limits[k]} {v}" for k, v in schema.items())
+    elif schema == {} or schema is True:
+        check = "—"
+    elif schema is False:
+        check = tr("master_no", language)
+    else:
+        check = json.dumps(schema, ensure_ascii=False, indent=2)
+    return "\n".join((
+        result.get("localized_name") or result["version"]["name"],
+        tr("master_version", language) + " " + str(result["version"]["version"]),
+        "", labels[param["parameter_code"]], type_name,
+        question_tr("unit", language) + ": " + (unit or "—"),
+        tr("fact_source", language) + ": " + tr("fact_" + param["source"], language),
+        tr("fact_show", language) + ": " + (
+            tr("fact_always", language) if visible is None else fact_condition(visible, labels, language)
+        ),
+        question_tr("required", language) + ": " + required,
+        tr("fact_check", language) + ": " + check,
+    ))
 
 
 PHASE_LABELS = {

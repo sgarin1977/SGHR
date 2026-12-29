@@ -984,3 +984,433 @@ async def test_telegram_custom_phase_picks_anchor_before_name(structure_screen, 
     assert not c.data.get(cards.HEADER_PENDING)
 
 # CON_039A_TELEGRAM_CUSTOM_PHASES_V1
+
+
+@pytest.mark.parametrize("field, value, fields", [
+    ("ORG_CONSTANT", "org.height", {"default_source": "ORG_CONSTANT", "default_value": {"field": "org.height"}}),
+    ("PROJECT_VALUE", "room.width", {"default_source": "PROJECT_VALUE", "default_value": {"field": "room.width"}}),
+    ("PROJECT_VALUE", None, {"default_source": "NONE", "default_value": None}),
+    ("help_media_ref", "guide.wall", {"help_media_ref": "guide.wall"}),
+    ("help_media_ref", None, {"help_media_ref": None}),
+])
+def test_question_detail_patch(field, value, fields):
+    from services.construction.construction_template_draft_label_bot_api import (
+        editable_fields, question_detail_request,
+    )
+
+    raw = addition_item(draft_data(version(uuid4()), uuid4()))
+    identity = raw["section_references"][0]["questions"][1]["id"]
+    question = raw["definition"]["sections"][0]["questions"][1]
+    question.update(default_source="ORG_CONSTANT", default_value={"field": "org.width"}, help_media_ref="guide.old")
+    before = deepcopy(raw)
+    request = question_detail_request(raw, identity, field, value)
+    assert raw == before
+    assert request["body"] == {"expected_row_version": 8, "fields": fields}
+    assert editable_fields("QUESTION", request["body"])
+    assert not editable_fields("SECTION", request["body"])
+    question.update(fields)
+    assert digest(raw["definition"]) == request["definition_hash"]
+
+
+@pytest.mark.parametrize("field, value", [
+    ("ORG_CONSTANT", "123"), ("PROJECT_VALUE", "price"), ("help_media_ref", "a/b"),
+    ("help_text", "a" * 121), ("help_text", "a" + chr(10) + "b"), ("help_text", " "),
+])
+def test_question_detail_invalid(field, value):
+    from services.construction.construction_template_draft_label_bot_api import question_detail_request
+
+    raw = addition_item(draft_data(version(uuid4()), uuid4()))
+    rows = raw["section_references"][0]["questions"]
+    with pytest.raises((ValueError, ConstructionApiClientError)):
+        question_detail_request(raw, rows[1]["id"], field, value)
+    with pytest.raises(ConstructionApiClientError):
+        question_detail_request(raw, rows[0]["id"], "PROJECT_VALUE", "room.height")
+
+
+def test_question_help_preserves_shared_labels_and_removes_unused_translations():
+    from services.construction.construction_template_draft_label_bot_api import (
+        editable_fields, question_detail_request,
+    )
+
+    raw = addition_item(draft_data(version(uuid4()), uuid4()))
+    identity = raw["section_references"][0]["questions"][1]["id"]
+    definition = raw["definition"]
+    question = definition["sections"][0]["questions"][1]
+    question["help_text_key"] = "title"
+    before = deepcopy(definition["labels"])
+    request = question_detail_request(raw, identity, "help_text", "Measure both walls")
+    body = request["body"]
+    assert editable_fields("QUESTION", body)
+    key = body["fields"]["help_text_key"]
+    assert key != "title"
+    assert body["labels"]["en"][key] == "Measure both walls"
+    assert body["labels"]["uk"] == before["uk"]
+    assert body["labels"]["en"]["title"] == before["en"]["title"]
+    question.update(body["fields"])
+    definition["labels"] = body["labels"]
+    assert request["definition_hash"] == digest(definition)
+    definition["labels"]["uk"][key] = "Виміряйте обидві стіни"
+    cleared = question_detail_request(raw, identity, "help_text", None)["body"]
+    assert cleared["fields"] == {"help_text_key": None}
+    assert cleared["labels"] == before
+    question.update(cleared["fields"])
+    definition["labels"] = cleared["labels"]
+    assert digest(definition) == question_detail_request(raw, identity, "help_text", None)["definition_hash"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("index, text, field", [
+    (0, "org.height", "default_source"), (1, "project.width", "default_source"),
+    (2, "Measure <wall>", "help_text_key"), (3, "guide.wall", "help_media_ref"),
+])
+async def test_question_detail_review_and_retry(structure_screen, monkeypatch, index, text, field):
+    from handlers.construction import construction_template_draft_rules as form
+    from handlers.construction import construction_template_draft_header as editor
+
+    c = structure_screen
+    item = addition_item(c.raw)
+    write = AsyncMock(side_effect=[TimeoutError(), {**c.common, "item": item}])
+    api = NS(read_draft=AsyncMock(return_value={**c.common, "item": item}), write_header=write)
+    monkeypatch.setattr(form, "TemplateDraftLabelBotApi", lambda service: api)
+    monkeypatch.setattr(form, "TemplateDraftStructureBotApi", lambda service: c.structure_api)
+    monkeypatch.setattr(editor, "TemplateDraftHeaderBotApi", lambda service: api)
+    monkeypatch.setattr(form, "construction_bot_api_entry", handler.construction_bot_api_entry)
+    monkeypatch.setattr(editor, "construction_bot_api_entry", handler.construction_bot_api_entry)
+    await open_draft(c)
+    await click(c, "str_sections")
+    await click(c, "str_section", 0)
+    await click(c, "str_question", 0)
+    await click(c, "detail_open")
+    await click(c, "detail_field", 0)
+    assert c.data[cards.VIEW]["phase"] == "detail_menu"
+    await click(c, "detail_field", 2)
+    assert c.data[cards.VIEW]["phase"] == "rule_input"
+    await click(c, "rule_back")
+    await click(c, "str_qp", 0)
+    await click(c, "str_question", 1)
+    await click(c, "detail_open")
+    await click(c, "detail_field", index)
+    assert c.data[cards.VIEW]["phase"] == "rule_input"
+    c.message.text = text
+    await form.rule_message(c.message, c.state)
+    await click(c, "rule_check")
+    assert c.data[cards.VIEW]["phase"] == "header_review"
+    request = c.data[cards.VIEW]["header_request"]
+    assert field in request["body"]["fields"]
+    assert request["item_id"] == item["section_references"][0]["questions"][1]["id"]
+    if index == 2:
+        assert "&lt;wall&gt;" in c.sent.await_args.kwargs["text"]
+    write.assert_not_awaited()
+    await click(c, "hdr_save")
+    await click(c, "hdr_retry")
+    assert write.await_count == 2
+    assert write.await_args_list[0].kwargs == write.await_args_list[1].kwargs
+    assert c.data[cards.VIEW]["phase"] == "header_saved"
+
+@pytest.mark.parametrize("field", ["input_schema", "validation_schema"])
+@pytest.mark.parametrize("schema", [
+    {"pattern": "["},
+    {"minLength": 8, "maxLength": 3},
+    {"minItems": 2, "maxItems": 1},
+    {"exclusiveMinimum": "2.5", "maximum": "2.5"},
+    {"items": {"pattern": "["}},
+    {"properties": {"width": {"minLength": 9, "maxLength": 2}}},
+])
+def test_con038_invalid_schema_before_review(field, schema):
+    from services.construction.construction_template_draft_label_bot_api import question_rule_request
+
+    raw = addition_item(draft_data(version(uuid4()), uuid4()))
+    identity = raw["section_references"][0]["questions"][1]["id"]
+    before = deepcopy(raw)
+    with pytest.raises(ConstructionApiClientError) as caught:
+        question_rule_request(raw, identity, field, schema)
+    assert caught.value.status_code == 422
+    assert raw == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("index, field", [(1, "input_schema"), (2, "validation_schema")])
+async def test_con038_schema_fix_before_review(structure_screen, monkeypatch, index, field):
+    from handlers.construction import construction_template_draft_rules as form
+
+    c = structure_screen
+    api = NS(read_draft=AsyncMock(return_value={**c.common, "item": addition_item(c.raw)}))
+    monkeypatch.setattr(form, "TemplateDraftLabelBotApi", lambda service: api)
+    monkeypatch.setattr(form, "construction_bot_api_entry", handler.construction_bot_api_entry)
+    await open_draft(c)
+    await click(c, "str_sections")
+    await click(c, "str_section", 0)
+    await click(c, "str_question", 1)
+    await click(c, "rule_open")
+    await click(c, "rule_field", index)
+    c.message.text = '{"minLength": 8, "maxLength": 3}'
+    await form.rule_message(c.message, c.state)
+    await click(c, "rule_check")
+    view = c.data[cards.VIEW]
+    assert view["phase"] == "rule_input"
+    assert "header_request" not in view
+    assert form.tr("rule_invalid", view["language"]) in c.sent.await_args.kwargs["text"]
+    await click(c, "rule_reset")
+    c.message.text = '{"minimum": "1.25", "maximum": "4.75"}'
+    await form.rule_message(c.message, c.state)
+    await click(c, "rule_check")
+    view = c.data[cards.VIEW]
+    assert view["phase"] == "header_review"
+    assert view["header_request"]["body"]["fields"] == {
+        field: {"minimum": "1.25", "maximum": "4.75"},
+    }
+    assert not c.data.get(cards.HEADER_PENDING)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["MASTER", "ORGANIZATION"])
+async def test_con039_reads_exact_published_version(monkeypatch, source):
+    from services.construction import construction_organization_templates_bot_api as service
+
+    work, pinned = uuid4(), uuid4()
+    question = {
+        "work_type_source": source, "work_type_id": str(work),
+        "pinned_work_type_version_id": str(pinned),
+    }
+    result = {"language": "uk", "version": {"name": "Painting", "version": 2}}
+    master = AsyncMock(return_value={**result, "localized_name": "Фарбування"})
+    org = AsyncMock(return_value=result)
+    monkeypatch.setattr(service, "WorkCatalogBotApi", lambda entry: NS(
+        get_master_type=master, get_org_type=org,
+    ))
+    api = NS(entry=NS())
+    binding = {"telegram_user_id": 123, "tenant_id": uuid4(), "expected_user_id": uuid4()}
+
+    async def read():
+        return await TemplateDraftStructureBotApi.pinned_work(
+            api, question, expected_language="uk", **binding,
+        )
+
+    label = await read()
+    args = dict(work_type_id=work, version_id=pinned, **binding)
+    if source == "MASTER":
+        assert label == "Фарбування · v2"
+        master.assert_awaited_once_with(**args)
+        org.assert_not_awaited()
+        selected = master
+    else:
+        assert label == "Painting · v2"
+        org.assert_awaited_once_with(status="PUBLISHED", **args)
+        master.assert_not_awaited()
+        selected = org
+    selected.side_effect = ConstructionApiClientError(status_code=404, code="not_found")
+    assert await read() is None
+    selected.side_effect = ConstructionApiClientError(status_code=403, code="forbidden")
+    with pytest.raises(ConstructionApiClientError) as caught:
+        await read()
+    assert caught.value.status_code == 403
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("policy, label", [
+    ("PINNED", "Wall <paint> · v2"), ("PINNED", None), ("CURRENT_PUBLISHED", None),
+])
+async def test_con039_question_card_shows_pinned_version(structure_screen, policy, label):
+    c = structure_screen
+    question = c.raw["definition"]["sections"][0]["questions"][1]
+    question.update(
+        work_type_source="ORGANIZATION", work_type_id=str(uuid4()),
+        work_type_version_policy=policy,
+        pinned_work_type_version_id=str(uuid4()) if policy == "PINNED" else None,
+    )
+    c.raw["definition_hash"] = c.current["definition_hash"] = digest(c.raw["definition"])
+    c.structure_api.pinned_work = AsyncMock(return_value=label)
+    await open_draft(c)
+    await click(c, "str_sections")
+    await click(c, "str_section", 0)
+    await click(c, "str_question", 1)
+    text = c.sent.await_args.kwargs["text"]
+    if policy == "PINNED":
+        c.structure_api.pinned_work.assert_awaited_once()
+        target = c.structure_api.pinned_work.await_args.args[0]
+        assert target["pinned_work_type_version_id"] == question["pinned_work_type_version_id"]
+        assert ("Wall &lt;paint&gt; · v2" if label else handler.tr("pinned_missing", "uk")) in text
+    else:
+        c.structure_api.pinned_work.assert_not_awaited()
+    assert question["work_type_id"] not in text
+    assert not c.data.get(cards.HEADER_PENDING)
+
+
+def choice_draft(raw, kind):
+    item = addition_item(raw)
+    section = item["definition"]["sections"][0]
+    question = section["questions"][1]
+    question.update(
+        question_type=kind, unit_code=None, formula_type=None, validation_schema={}, input_schema={},
+        options=[{"value": "RED", "label_key": "title"}, {"value": "BLUE", "label_key": "blue"}],
+    )
+    item["definition"]["labels"]["en"]["blue"] = "Blue"
+    item["definition"]["labels"]["uk"]["blue"] = "Синій"
+    item["definition_hash"] = digest(item["definition"])
+    return item
+
+
+@pytest.mark.parametrize("kind", ["SINGLE_CHOICE", "MULTI_CHOICE"])
+def test_con037_option_edit(kind):
+    from services.construction.construction_template_draft_label_bot_api import editable_fields, option_request
+
+    item = choice_draft(draft_data(version(uuid4()), uuid4()), kind)
+    original = deepcopy(item)
+    rows = item["section_references"][0]["questions"]
+    identity = rows[1]["id"]
+    body = option_request(item, identity, 0, "Red")["body"]
+    assert editable_fields("QUESTION", body)
+    assert body["fields"]["options"][0]["value"] == "RED"
+    assert body["labels"]["en"]["title"] == "Starter"
+    assert body["labels"]["en"][body["fields"]["options"][0]["label_key"]] == "Red"
+    assert body["labels"]["uk"]["blue"] == "Синій"
+    assert "blue" not in option_request(item, identity, 1, "Sky")["body"]["labels"]["uk"]
+    assert "blue" not in option_request(item, identity, 1, None)["body"]["labels"]["en"]
+    assert len(option_request(item, identity, 2, "Green")["body"]["fields"]["options"]) == 3
+    assert item == original
+    dependent = deepcopy(item["definition"]["sections"][0]["questions"][1])
+    dependent.update(code="FOLLOW_UP", sort_order=30, show_if={
+        "question_code": "AREA", "operator": "EQ" if kind == "SINGLE_CHOICE" else "CONTAINS", "value": "BLUE",
+    })
+    dependent_item = deepcopy(item)
+    dependent_item["definition"]["sections"][0]["questions"].append(dependent)
+    dependent_item["section_references"][0]["questions"].append({
+        "id": str(uuid4()), "code": "FOLLOW_UP", "row_version": 1,
+    })
+    with pytest.raises(ConstructionApiClientError):
+        option_request(dependent_item, identity, 1, None)
+    assert option_request(dependent_item, identity, 1, "Sky")["body"]["fields"]["options"][1]["value"] == "BLUE"
+    with pytest.raises(ConstructionApiClientError):
+        option_request(item, rows[0]["id"], 0, "New")
+    section = item["definition"]["sections"][0]
+    section["questions"][1]["options"].pop()
+    for labels in item["definition"]["labels"].values():
+        labels.pop("blue", None)
+    with pytest.raises(ConstructionApiClientError):
+        option_request(item, identity, 0, None)
+
+
+@pytest.mark.asyncio
+async def test_con037_option_review(structure_screen, monkeypatch):
+    from handlers.construction import construction_template_draft_rules as form
+
+    c = structure_screen
+    item = choice_draft(c.raw, "SINGLE_CHOICE")
+    c.current["definition_hash"] = c.raw["definition_hash"] = item["definition_hash"]
+    api = NS(read_draft=AsyncMock(return_value={**c.common, "item": item}))
+    monkeypatch.setattr(form, "TemplateDraftLabelBotApi", lambda service: api)
+    monkeypatch.setattr(form, "construction_bot_api_entry", handler.construction_bot_api_entry)
+    await open_draft(c)
+    await click(c, "str_sections")
+    await click(c, "str_section", 0)
+    await click(c, "str_question", 1)
+    await click(c, "opt_open")
+    assert c.data[cards.VIEW]["option_indices"] == [0, 1]
+    await click(c, "opt_pick", 1)
+    c.message.text = "Sky <blue>"
+    await form.rule_message(c.message, c.state)
+    await click(c, "rule_check")
+    view = c.data[cards.VIEW]
+    assert view["phase"] == "header_review"
+    body = view["header_request"]["body"]
+    assert body["fields"]["options"][1]["value"] == "BLUE"
+    assert body["labels"]["en"]["blue"] == "Sky <blue>"
+    assert "Sky &lt;blue&gt;" in c.sent.await_args.kwargs["text"]
+    assert not c.data.get(cards.HEADER_PENDING)
+
+
+@pytest.mark.parametrize("kind, field, value", [
+    ("NUMBER", "unit_code", None),
+    ("NUMBER", "formula_type", "RECTANGLE"),
+    ("CALCULATED", "formula_type", "WALL_NET_AREA"),
+    ("PHOTO", "photo_policy", "REQUIRED"),
+    ("TEXT", "photo_policy", "OPTIONAL"),
+])
+def test_con037_question_setting_request(kind, field, value):
+    from services.construction.construction_template_draft_label_bot_api import (
+        editable_fields, question_setting_request,
+    )
+
+    item = addition_item(draft_data(version(uuid4()), uuid4()))
+    question = item["definition"]["sections"][0]["questions"][1]
+    question.update(
+        question_type=kind,
+        unit_code="M2" if kind in ("NUMBER", "CALCULATED") else None,
+        formula_type="DIRECT" if kind == "CALCULATED" else None,
+        photo_policy="OPTIONAL" if kind == "PHOTO" else "NONE",
+    )
+    before = deepcopy(item)
+    identity = item["section_references"][0]["questions"][1]["id"]
+    request = question_setting_request(item, identity, field, value)
+    assert item == before
+    assert request["body"]["fields"] == {field: value}
+    assert editable_fields("QUESTION", request["body"])
+    assert not editable_fields("SECTION", request["body"])
+    question[field] = value
+    assert request["definition_hash"] == digest(item["definition"])
+
+
+@pytest.mark.parametrize("kind, field, value", [
+    ("CALCULATED", "formula_type", None),
+    ("PHOTO", "photo_policy", "NONE"),
+    ("TEXT", "unit_code", "M2"),
+    ("NUMBER", "unit_code", "INVALID"),
+    ("NUMBER", "formula_type", "INVALID"),
+])
+def test_con037_question_setting_rejects_invalid_change(kind, field, value):
+    from services.construction.construction_template_draft_label_bot_api import question_setting_request
+
+    item = addition_item(draft_data(version(uuid4()), uuid4()))
+    question = item["definition"]["sections"][0]["questions"][1]
+    question.update(
+        question_type=kind, unit_code=None,
+        formula_type="DIRECT" if kind == "CALCULATED" else None,
+        photo_policy="OPTIONAL" if kind == "PHOTO" else "NONE",
+    )
+    rows = item["section_references"][0]["questions"]
+    with pytest.raises(ConstructionApiClientError):
+        question_setting_request(item, rows[1]["id"], field, value)
+    with pytest.raises(ConstructionApiClientError):
+        question_setting_request(item, rows[0]["id"], "photo_policy", "REQUIRED")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("setting, field, expected", [
+    (0, "unit_code", "MM"),
+    (1, "formula_type", "RECTANGLE"),
+    (2, "photo_policy", "REQUIRED"),
+])
+async def test_con037_question_setting_review(structure_screen, monkeypatch, setting, field, expected):
+    from handlers.construction import construction_template_draft_rules as form
+
+    c = structure_screen
+    item = addition_item(c.raw)
+    api = NS(read_draft=AsyncMock(return_value={**c.common, "item": item}))
+    units = AsyncMock(return_value={**c.common, "item": {"units": [
+        {"code": "M2", "label": "Квадратний метр", "symbol": "м²"},
+        {"code": "MM", "label": "Міліметр", "symbol": "мм"},
+    ]}})
+    monkeypatch.setattr(form, "TemplateDraftLabelBotApi", lambda service: api)
+    monkeypatch.setattr(form, "ConstructionUnitCatalogBotApi", lambda service: NS(read=units))
+    monkeypatch.setattr(form, "construction_bot_api_entry", handler.construction_bot_api_entry)
+    await open_draft(c)
+    await click(c, "str_sections")
+    await click(c, "str_section", 0)
+    await click(c, "str_question", 0)
+    await click(c, "setting_open", 2)
+    assert c.data[cards.VIEW]["phase"] == "structure_question"
+    await click(c, "str_qp", 0)
+    await click(c, "str_question", 1)
+    await click(c, "setting_open", setting)
+    view = c.data[cards.VIEW]
+    assert view["phase"] == "setting_choices"
+    choices = view["setting_choices"]
+    position = next(i for i, (code, _) in enumerate(choices) if code == expected)
+    await click(c, "setting_pick", len(choices))
+    assert c.data[cards.VIEW]["phase"] == "setting_choices"
+    await click(c, "setting_pick", position)
+    view = c.data[cards.VIEW]
+    assert view["phase"] == "header_review"
+    assert view["header_request"]["body"]["fields"] == {field: expected}
+    assert choices[position][1] in c.sent.await_args.kwargs["text"]
+    assert not c.data.get(cards.HEADER_PENDING)

@@ -272,3 +272,27 @@ async def test_publication_and_survey_preparation_agree_on_master_availability(b
 # CON_039J_BINDING_AVAILABILITY_PARITY_V1
 
 # CON_039A_VERSIONED_TEMPLATE_PHASE_V1
+
+
+@pytest.mark.asyncio
+async def test_con039i_prepared_template_keeps_exact_version_after_new_publication(bindings):
+    c = bindings
+    first, _ = template_rows(c)
+    first["version"] = 5
+    first_content = c.template_repository.get_content.return_value
+    older = await c.bindings.prepare_template(
+        actor=c.actor, project_id=c.project.id, template_version_id=first["version_id"],
+    )
+    second, _ = template_rows(c)
+    second.update(template_id=first["template_id"], version=6)
+    second_content = c.template_repository.get_content.return_value
+    assert second["version_id"] != first["version_id"]
+    newer = await c.bindings.prepare_template(
+        actor=c.actor, project_id=c.project.id, template_version_id=second["version_id"],
+    )
+    assert (older.template.version, older.template.version_id) == (5, first["version_id"])
+    assert (newer.template.version, newer.template.version_id) == (6, second["version_id"])
+    assert older.template.template_id == newer.template.template_id
+    assert older.template.sections[0].id == first_content["sections"][0]["id"]
+    assert newer.template.sections[0].id == second_content["sections"][0]["id"]
+    assert c.session.commits == 0

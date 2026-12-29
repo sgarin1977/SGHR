@@ -197,7 +197,14 @@ def test_registered_openapi_exact_routes_and_row_versions():
     catalog = schema["paths"][PATH]["get"]
     assert {"200", "403", "429"} <= set(catalog["responses"])
     params = {(p["in"], p["name"]): p for p in catalog["parameters"]}
-    assert set(params) == {("query", "cursor"), ("query", "limit"), ("query", "published_only")}
+    assert set(params) == {
+        ("query", "cursor"), ("query", "limit"), ("query", "published_only"),
+        ("query", "include_translations"), ("query", "include_classification"),
+    }
+    classification = params[("query", "include_classification")]
+    assert classification["required"] is False
+    assert classification["schema"]["default"] == "false"
+    assert set(classification["schema"]["enum"]) == {"true", "false"}
     published_only = params[("query", "published_only")]
     assert published_only["required"] is False
     assert published_only["schema"]["type"] == "string"
@@ -656,6 +663,10 @@ async def test_published_work_type_translation_uses_organization_sources(publica
     assert result.json()["meta"] == expected
     repeat = await call(c, "GET", path=path, params={"include_translations": "true"})
     assert repeat.status_code == 200 and repeat.json()["meta"] == expected
+    listing = await call(c, "GET", params={"include_translations": "true"})
+    assert listing.status_code == 200, listing.text
+    assert listing.json()["meta"]["localized_names"] == {state["version_id"]: "Powłoka ścienna"}
+    assert listing.json()["data"][0]["latest_version"]["name"] == "Wall coating"
     count = 2 if cache_mode == "automatic" else 0
     assert provider.translate.await_count == cache.insert_automatic.await_count == count
     assert c.session.commits == before + (count > 0)
@@ -785,6 +796,30 @@ async def test_catalog_preview_uses_highest_visible_version(publication_http):
     assert next_page.json()["data"][0]["latest_version"] == {
         "version_id": revised.json()["data"]["version_id"], "version": 3,
         "name": "Wall coating", "status": "DRAFT", "published_at": None,
+    }
+
+    assert "classifications" not in next_page.json()["meta"]
+    version_id = revised.json()["data"]["version_id"]
+    c.sync.execute(
+        update(c.org_repo.versions)
+        .where(c.org_repo.versions.c.id == UUID(version_id))
+        .values(category_code="CUSTOM_TEST", survey_phase_code="DEMOLITION")
+    )
+    c.sync.commit()
+    classified = await call(c, "GET", params={"include_classification": "true"})
+    assert classified.status_code == 200, classified.text
+    assert classified.json()["meta"]["classifications"] == {
+        version_id: {"category_code": "CUSTOM_TEST", "survey_phase_code": "DEMOLITION"},
+    }
+    published_classified = await call(c, "GET", params={
+        "published_only": "true", "include_classification": "true",
+    })
+    assert published_classified.status_code == 200, published_classified.text
+    assert published_classified.json()["meta"]["classifications"] == {
+        base["version_id"]: {
+            "category_code": original["category_code"],
+            "survey_phase_code": original["survey_phase_code"],
+        },
     }
 
     published = await call(c, "GET", params={"published_only": "true"})

@@ -2,6 +2,7 @@
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from typing import Literal
 from uuid import UUID, uuid4
 
@@ -161,10 +162,31 @@ class OrganizationWorkTypeCatalogItem(BaseModel):
     latest_version: OrganizationWorkTypeCatalogVersion | None
 
 
+class OrganizationWorkTypeClassification(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    survey_phase_code: str
+    category_code: str
+
+    @field_validator("survey_phase_code")
+    @classmethod
+    def valid_phase(cls, value):
+        return _code(value)
+
+    @field_validator("category_code")
+    @classmethod
+    def valid_category(cls, value):
+        if not value.strip():
+            raise ValueError("A work type category is required.")
+        return value
+
+
 @dataclass(frozen=True)
 class OrganizationWorkTypeCatalogPage:
     items: tuple[OrganizationWorkTypeCatalogItem, ...]
     next_position: UUID | None
+    localized_names: dict[UUID, str] = field(default_factory=dict)
+    classifications: dict[UUID, OrganizationWorkTypeClassification] = field(default_factory=dict)
 
 
 class OrganizationWorkTypePublishedVersionNotFound(ConstructionOnboardingStateConflictError):
@@ -545,9 +567,15 @@ class ConstructionOrganizationWorkTypeService:
                 actor=actor, work_type_id=work_type_id, version_id=version_id, transaction=transaction,
             )
 
-    async def list_work_types(self, *, actor, limit=20, after_work_type_id=None, published_only=False):
+    async def list_work_types(
+        self, *, actor, limit=20, after_work_type_id=None, published_only=False,
+        include_translations=False, include_classification=False,
+    ):
         if (
-            type(published_only) is not bool or type(limit) is not int or not 1 <= limit <= 100
+            type(include_classification) is not bool
+            or type(include_translations) is not bool
+            or type(published_only) is not bool
+            or type(limit) is not int or not 1 <= limit <= 100
             or (after_work_type_id is not None and not isinstance(after_work_type_id, UUID))
         ):
             raise ConstructionOnboardingValidationError("Invalid organization work-type catalog position.")
@@ -571,8 +599,40 @@ class ConstructionOrganizationWorkTypeService:
             ids = [item.work_type.id for item in items]
             if ids != sorted(set(ids)) or (ids and after_work_type_id is not None and ids[0] <= after_work_type_id):
                 raise ConstructionOnboardingOperationError("Organization work-type catalog order differs.")
+            names = {}
+            if include_translations and self.translation_repository is not None:
+                fields = []
+                for row, item in zip(rows[:limit], items[:limit], strict=True):
+                    version = item.latest_version
+                    if version is not None and version.status == "PUBLISHED":
+                        source = SimpleNamespace(
+                            id=version.version_id, version=version.version,
+                            source_language=row["source_language"], name=version.name,
+                        )
+                        fields.append((version.version_id, source, None))
+                if fields:
+                    translations = ConstructionWorkTypeTranslations(
+                        authorizer=self.authorizer, cache=self.translation_repository,
+                        translator_factory=self.translator_factory, origin="organization",
+                    )
+                    names = await translations.read_labels(actor, fields, transaction)
+            classifications = {}
+            if include_classification:
+                try:
+                    for row, item in zip(rows[:limit], items[:limit], strict=True):
+                        if item.latest_version is None:
+                            continue
+                        classifications[item.latest_version.version_id] = OrganizationWorkTypeClassification(
+                            survey_phase_code=row["survey_phase_code"],
+                            category_code=row["category_code"],
+                        )
+                except (KeyError, ValueError, TypeError):
+                    raise ConstructionOnboardingOperationError(
+                        "Organization work-type classification differs."
+                    ) from None
             return OrganizationWorkTypeCatalogPage(
-                items=items[:limit], next_position=ids[limit - 1] if len(items) > limit else None,
+                localized_names=names, classifications=classifications, items=items[:limit],
+                next_position=ids[limit - 1] if len(items) > limit else None,
             )
 
     def _catalog_item(self, row, *, tenant_id, as_of):

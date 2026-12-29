@@ -186,7 +186,8 @@ class ConstructionOrganizationWorkTypeRepository:
         page = candidates.order_by(root.id).limit(limit).cte("organization_work_type_page")
         ranked = select(
             version.tenant_id, version.organization_work_type_id, version.id.label("version_id"),
-            version.version, version.name, version.status, version.published_at,
+            version.version, version.name, version.source_language, version.status, version.published_at,
+            version.survey_phase_code, version.category_code,
             func.row_number().over(
                 partition_by=version.organization_work_type_id, order_by=version.version.desc(),
             ).label("rank"),
@@ -198,7 +199,8 @@ class ConstructionOrganizationWorkTypeRepository:
         ).subquery()
         latest = ranked.c
         statement = select(
-            page, latest.version_id, latest.version, latest.name, latest.status, latest.published_at,
+            page, latest.version_id, latest.version, latest.name, latest.source_language, latest.status, latest.published_at,
+            latest.survey_phase_code, latest.category_code,
         ).select_from(page.outerjoin(
             ranked,
             (latest.tenant_id == page.c.tenant_id)

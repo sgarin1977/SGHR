@@ -10,6 +10,8 @@ from api.routes.construction_organization_templates import (
     OrganizationTemplateVersionData,
     TemplateTranslatedBatchEnvelope,
 )
+from services.construction.construction_api_client import ConstructionApiClientError
+from services.construction.construction_work_catalog_bot_api import WorkCatalogBotApi
 from services.construction.construction_onboarding_bot_api import OnboardingBotApi
 from services.construction.construction_language_bot_api import problem
 
@@ -17,6 +19,86 @@ PATH = "construction/settings/measurement-templates"
 
 
 class OrganizationTemplatesBotApi(OnboardingBotApi):
+    async def pinned_work(self, question, *, expected_language, **binding):
+        catalog = WorkCatalogBotApi(self.entry)
+        source = question["work_type_source"]
+        ids = {
+            "work_type_id": UUID(question["work_type_id"]),
+            "version_id": UUID(question["pinned_work_type_version_id"]),
+        }
+        try:
+            if source == "MASTER":
+                result = await catalog.get_master_type(**ids, **binding)
+            elif source == "ORGANIZATION":
+                result = await catalog.get_org_type(status="PUBLISHED", **ids, **binding)
+            else:
+                raise problem()
+        except ConstructionApiClientError as error:
+            if error.status_code == 404:
+                return None
+            raise
+        if result["language"] != expected_language:
+            raise problem(409, "LANGUAGE_CONTEXT_CHANGED")
+        version = result["version"]
+        name = result.get("localized_name") or version["name"]
+        number = version["version"]
+        if not name.strip() or type(number) is not int or number < 1:
+            raise problem()
+        return f"{name} · v{number}"
+
+    async def published_work_binding(self, question, *, expected_language, cursor=None, **binding):
+        source = question["work_type_source"]
+        policy = question["work_type_version_policy"]
+        if source not in ("MASTER", "ORGANIZATION"):
+            raise problem()
+        if policy == "PINNED":
+            if cursor is not None or not question.get("pinned_work_type_version_id"):
+                raise problem()
+            label = await self.pinned_work(question, expected_language=expected_language, **binding)
+            return {"label": label, "next_cursor": None}
+        if policy != "CURRENT_PUBLISHED" or question.get("pinned_work_type_version_id") is not None:
+            raise problem()
+
+        work_id = UUID(question["work_type_id"])
+        catalog = WorkCatalogBotApi(self.entry)
+        seen = set()
+        for _ in range(5):
+            if cursor in seen:
+                raise problem()
+            seen.add(cursor)
+            if source == "MASTER":
+                result = await catalog.list_master_types(cursor=cursor, **binding)
+            else:
+                result = await catalog.list_org_types(cursor=cursor, published_only=True, **binding)
+            if result["language"] != expected_language:
+                raise problem(409, "LANGUAGE_CONTEXT_CHANGED")
+            following = result["next_cursor"]
+            if following is not None and following in seen:
+                raise problem()
+            for item in result["items"]:
+                if source == "MASTER":
+                    if UUID(item["work_type_id"]) != work_id:
+                        continue
+                    if not item["settings"]["enabled"]:
+                        return {"label": None, "next_cursor": None}
+                    version = item
+                    name = item["settings"].get("label_override") or item.get("localized_name") or item["name"]
+                else:
+                    if UUID(item["work_type"]["id"]) != work_id:
+                        continue
+                    version = item["latest_version"]
+                    if not item["work_type"]["active"] or not version or version["status"] != "PUBLISHED":
+                        return {"label": None, "next_cursor": None}
+                    name = item.get("localized_name") or version["name"]
+                number = version["version"]
+                if not name.strip() or type(number) is not int or number < 1:
+                    raise problem()
+                return {"label": f"{name} · v{number}", "next_cursor": None}
+            if following is None:
+                return {"label": None, "next_cursor": None}
+            cursor = following
+        return {"label": None, "next_cursor": cursor}
+
     async def _texts(self, item, session, context):
         result = await self.entry.api.construction._request(
             "GET", PATH + "/versions/" + str(item.version_id) + "/translated-texts",
@@ -134,7 +216,9 @@ class OrganizationTemplatesBotApi(OnboardingBotApi):
             "next_after_version_id": None if following is None else str(following),
         }
 
-    async def get_template(self, *, version_id, **binding):
+    async def get_template(self, *, version_id, include_structure=False, **binding):
+        if type(include_structure) is not bool:
+            raise ValueError("Invalid template structure selector.")
         if not isinstance(version_id, UUID):
             raise ValueError("An exact template version UUID is required.")
         session, context = await self.context(**binding)
@@ -178,14 +262,12 @@ class OrganizationTemplatesBotApi(OnboardingBotApi):
                     total += 1
         except (ValueError, TypeError, KeyError, AttributeError):
             raise problem() from None
+        summary = item.model_dump(
+            mode="json", exclude={"definition", "section_references"},
+        ) | {"section_count": len(sections), "question_count": total}
+        if include_structure:
+            return {**context, "item": {**summary, "definition": payload}}
         localized = await self._texts(item, session, context)
-        return {
-            **context,
-            "item": item.model_dump(
-                mode="json", exclude={"definition", "section_references"},
-            ) | localized | {
-                "section_count": len(sections), "question_count": total,
-            },
-        }
+        return {**context, "item": {**summary, **localized}}
 
 # CON_031_TELEGRAM_SERVER_DRAFT_LIST_V1

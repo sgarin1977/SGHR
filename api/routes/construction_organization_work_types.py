@@ -24,6 +24,7 @@ from services.construction.construction_organization_work_type_workflow import (
 )
 from services.construction.construction_organization_work_types import (
     OrganizationWorkTypeCatalogItem, OrganizationWorkTypeCatalogPage,
+    OrganizationWorkTypeClassification,
     OrganizationWorkTypeCodeConflict, OrganizationWorkTypeDraftInput, OrganizationWorkTypeDraftNotFound,
     OrganizationWorkTypeDraftParameterState, OrganizationWorkTypeDraftVersionState,
     OrganizationWorkTypeIdentityState, OrganizationWorkTypeParameterCodeConflict,
@@ -143,6 +144,8 @@ class OrganizationWorkTypeCatalogPagination(Closed):
 
 class OrganizationWorkTypeCatalogMeta(Closed):
     pagination: OrganizationWorkTypeCatalogPagination
+    classifications: dict[UUID, OrganizationWorkTypeClassification] | None = None
+    localized_names: dict[UUID, StrictStr] | None = None
 
 
 class OrganizationWorkTypeCatalogEnvelope(Closed):
@@ -526,6 +529,7 @@ async def create_work_type_revision(
 
 @router.get(
     "", response_model=OrganizationWorkTypeCatalogEnvelope, dependencies=[Depends(permission)],
+    response_model_exclude_unset=True,
     description="List the current organization's work types and the highest visible version of each.",
 )
 async def list_organization_work_types(
@@ -533,10 +537,14 @@ async def list_organization_work_types(
     limit: int = Query(default=20, ge=1, le=100),
     cursor: str | None = Query(default=None, max_length=CATALOG_CURSOR_LENGTH),
     published_only: Literal["true", "false"] = Query(default="false"),
+    include_translations: Literal["true", "false"] = Query(default="false"),
+    include_classification: Literal["true", "false"] = Query(default="false"),
     actor=Depends(get_current_actor), service=Depends(get_draft_service),
 ):
     try:
-        if set(request.query_params) - {"limit", "cursor", "published_only"} or any(
+        if set(request.query_params) - {
+            "limit", "cursor", "published_only", "include_translations", "include_classification",
+        } or any(
             len(request.query_params.getlist(name)) != 1 for name in request.query_params
         ):
             raise ConstructionOnboardingValidationError("Invalid organization work-type catalog query.")
@@ -544,6 +552,8 @@ async def list_organization_work_types(
         result = await service.list_work_types(
             actor=actor, limit=limit, after_work_type_id=position,
             **({"published_only": True} if published_only == "true" else {}),
+            include_translations=include_translations == "true",
+            **({"include_classification": True} if include_classification == "true" else {}),
         )
         if not isinstance(result, OrganizationWorkTypeCatalogPage) or len(result.items) > limit:
             raise ValueError("Organization work-type catalog page differs.")
@@ -551,13 +561,20 @@ async def list_organization_work_types(
             len(result.items) != limit or result.next_position != result.items[-1].work_type.id
         ):
             raise ValueError("Organization work-type catalog continuation differs.")
+        version_ids = {
+            item.latest_version.version_id for item in result.items if item.latest_version is not None
+        }
+        if include_classification == "true" and set(result.classifications) != version_ids:
+            raise ValueError("Organization work-type classification differs.")
         next_cursor = encode_catalog_cursor(result.next_position, actor=actor)
     except Exception as error:
         raise operation_error(error) from None
     no_store(response)
     return success_envelope(
         data=list(result.items), request_id=request.state.request_id,
-        meta={"pagination": {"next_cursor": next_cursor}},
+        meta={"pagination": {"next_cursor": next_cursor},
+              **({"localized_names": result.localized_names} if result.localized_names else {}),
+              **({"classifications": result.classifications} if include_classification == "true" else {})},
     )
 
 # CON_039_TELEGRAM_QUESTION_BINDING_V1
